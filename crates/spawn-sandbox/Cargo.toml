@@ -1,0 +1,23 @@
+[package]
+name = "spawn-sandbox"
+description = "Unified sandbox profiles, isolation policies (userns, Landlock, seccomp, cgroups v2), and pluggable bwrap/microVM backend planners for Spawn."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+# Safe FD-pinning for MaskFile mounts: open the verified empty mask with
+# O_NOFOLLOW and clear FD_CLOEXEC via rustix so the raw descriptor number can
+# be handed to bwrap's `--ro-bind-data` across the Command spawn. Only the
+# Unix backend uses descriptor passing; the non-Unix path keeps path binds.
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,23 @@
+[package]
+name = "spawn-gate"
+description = "Typed Rust rewrite of Spawn's black-box gate engine: protected-path validation, spawn-check AST guards, deterministic base caching, red-before-green 3-of-3 scenario runner, and v1 JSON verdict writer."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+spawn-check.workspace = true
+spawn-sandbox.workspace = true
+thiserror.workspace = true
+# Exact locked spec used by spawn-check: parse + serde only, no default
+# features (no toml_writer/formatting stack). The gate audits Cargo.toml
+# build keys structurally instead of grepping raw lines.
+toml = { version = "1", default-features = false, features = ["parse", "serde"] }
+
+[lints]
+workspace = true

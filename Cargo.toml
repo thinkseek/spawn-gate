@@ -1,0 +1,66 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/spawn-gate",
+    "crates/spawn-check",
+    "crates/spawn-sandbox",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/thinkseek/spawn-gate"
+
+[workspace.dependencies]
+# Intra-workspace crates. spawn-gate composes the AST checker and the sandbox
+# planner; spawn-check and spawn-sandbox are leaf crates with no coupling back
+# to any other Spawn repository component.
+spawn-check = { path = "crates/spawn-check" }
+spawn-sandbox = { path = "crates/spawn-sandbox" }
+
+serde = { version = "1", features = ["derive"] }
+# `raw_value` lets generated FoldSpec event decoders capture each number's exact
+# JSON token before any f64 rounding, enforcing the safe-integer boundary exactly.
+serde_json = { version = "1", features = ["raw_value"] }
+thiserror = "2"
+# Deterministic content hashing for the gate cache.
+sha2 = "0.11"
+# Structural Cargo.toml audit (dotted keys / inline tables / exact spans);
+# parse+serde only, no toml_writer/formatting stack.
+toml = { version = "1", default-features = false, features = ["parse", "serde"] }
+# AST parsing for spawn-check.
+proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
+syn = { version = "3", default-features = false, features = ["full", "parsing", "printing", "visit", "visit-mut", "clone-impls"] }
+# Safe FD-pinning for MaskFile mounts (O_NOFOLLOW + descriptor passing).
+rustix = { version = "1", features = ["event", "fs", "net", "param", "process", "use-libc-auxv"] }
+
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "packed"
+
+# SCRAM-style / hash-heavy unit paths run unoptimised sha2 otherwise; keep the
+# hash crate at opt-level 3 in dev/test builds for fast feedback.
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.test]
+inherits = "dev"
+
+[profile.release]
+debug = false
+lto = "thin"
+codegen-units = 1
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+doc_markdown = "allow"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
