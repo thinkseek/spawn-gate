@@ -71,11 +71,13 @@ jobs:
           for b in target/x86_64-unknown-linux-musl/release/spawn-gate \
                    target/x86_64-unknown-linux-musl/release/spawn-check; do
             file "$b"
-            file "$b" | grep -qi 'statically linked'
+            # x86_64-musl + Rust 1.95 yields a static-PIE ("static-pie linked").
+            file "$b" | grep -Eqi 'statically linked|static-pie linked'
             if readelf -l "$b" | grep -q 'INTERP'; then
               echo "ERROR: $b carries a PT_INTERP (dynamic linker)"
               exit 1
             fi
+            echo "STATIC_LINK_OK $b"
           done
 
   # De-risk the aarch64 static-musl release matrix on every push: the release
@@ -114,9 +116,10 @@ jobs:
           for b in target/aarch64-unknown-linux-musl/release/spawn-gate \
                    target/aarch64-unknown-linux-musl/release/spawn-check; do
             file "$b"
-            file "$b" | grep -qi 'statically linked'
+            file "$b" | grep -Eqi 'statically linked|static-pie linked'
             if readelf -l "$b" | grep -q 'INTERP'; then
               echo "ERROR: $b carries a PT_INTERP (dynamic linker)"
               exit 1
             fi
+            echo "STATIC_LINK_OK $b"
           done
