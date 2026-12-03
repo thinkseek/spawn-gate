@@ -80,11 +80,16 @@ jobs:
             echo "== $b =="
             file "$b"
             ldd "$b" 2>&1 || true
-            file "$b" | grep -qi 'statically linked'
+            # Rust 1.95 x86_64-musl emits a static-PIE ("static-pie linked");
+            # aarch64-musl emits a plain static executable ("statically
+            # linked"). Both are fully static with no dynamic glibc; the
+            # PT_INTERP check below is the fail-closed gate.
+            file "$b" | grep -Eqi 'statically linked|static-pie linked'
             if readelf -l "$b" | grep -q 'INTERP'; then
               echo "ERROR: $b carries a PT_INTERP (dynamic linker); musl static build failed"
               exit 1
             fi
+            echo "STATIC_LINK_OK $b"
           done
 
       - name: Stage architecture artifacts
@@ -133,10 +138,11 @@ jobs:
           for b in dist/spawn-gate-linux-x86_64 dist/spawn-check-linux-x86_64 \
                    dist/spawn-gate-linux-aarch64 dist/spawn-check-linux-aarch64; do
             file "$b"
-            file "$b" | grep -qi 'statically linked'
+            file "$b" | grep -Eqi 'statically linked|static-pie linked'
             if readelf -l "$b" | grep -q 'INTERP'; then
               echo "ERROR: $b carries PT_INTERP"; exit 1
             fi
+            echo "STATIC_LINK_OK $b"
           done
           cd dist
           sha256sum \

@@ -35,15 +35,18 @@ build, test, and release as a standalone workspace with **no dependency on
 ## Prebuilt binaries
 
 Every [GitHub Release](https://github.com/thinkseek/spawn-gate/releases) ships
-four static-ish Linux binaries plus one unified checksum file:
+four **statically linked musl** Linux binaries plus one unified checksum file.
+The musl-static linkage means the assets do not depend on the host glibc and
+run on Debian 10 (glibc 2.28) and newer distributions alike — including the
+N252 verification host used during extraction:
 
-| Asset | Runner / target |
-| --- | --- |
-| `spawn-gate-linux-x86_64` | `ubuntu-24.04`, `x86_64-unknown-linux-gnu` |
-| `spawn-check-linux-x86_64` | `ubuntu-24.04`, `x86_64-unknown-linux-gnu` |
-| `spawn-gate-linux-aarch64` | `ubuntu-24.04-arm`, `aarch64-unknown-linux-gnu` |
-| `spawn-check-linux-aarch64` | `ubuntu-24.04-arm`, `aarch64-unknown-linux-gnu` |
-| `SHA256SUMS` | SHA--256 of all four binaries |
+| Asset | Runner / target | ELF linkage |
+| --- | --- | --- |
+| `spawn-gate-linux-x86_64` | `ubuntu-24.04`, `x86_64-unknown-linux-musl` | static-pie, no `PT_INTERP` |
+| `spawn-check-linux-x86_64` | `ubuntu-24.04`, `x86_64-unknown-linux-musl` | static-pie, no `PT_INTERP` |
+| `spawn-gate-linux-aarch64` | `ubuntu-24.04-arm`, `aarch64-unknown-linux-musl` | statically linked |
+| `spawn-check-linux-aarch64` | `ubuntu-24.04-arm`, `aarch64-unknown-linux-musl` | statically linked |
+| `SHA256SUMS` | SHA--256 of all four binaries | |
 
 Verify a download:
 
@@ -56,13 +59,18 @@ chmod +x spawn-gate-linux-x86_64 spawn-check-linux-x86_64
 ./spawn-gate-linux-x86_64 --help
 ```
 
-The CI binaries are built on `ubuntu-24.04` runners against the stock
-Ubuntu 24.04 glibc (2.39 for the x86_64 and aarch64 release assets), so
-they run on current Debian/Ubuntu/RHEL-family hosts with glibc ≥ 2.39.
-The repository's own N252 smoke builds (Debian 10, glibc 2.28, pinned
-Rust 1.95 toolchain) additionally prove the source and a local release
-build work on older glibc; build from source on such hosts with the pinned
-toolchain. The sandbox planner emits
+The release binaries are built natively on the two `ubuntu-24.04` runners
+against musl (`musl-tools`, with `RUSTFLAGS="-C target-feature=+crt-static"`).
+CI asserts with `file` and `readelf` that every asset is in the static
+linkage family (`statically linked` or `static-pie linked`) and carries no
+`PT_INTERP`; the release job repeats the check on the downloaded artifacts
+before writing `SHA256SUMS`. Because musl is linked statically, the binaries
+execute on Debian 10 / glibc 2.28 (the N252 extraction host) as well as on
+current Debian/Ubuntu/RHEL-family hosts; after each release the published
+x86_64 asset is downloaded on N252, checksum-verified and run with `--help`
+as the final compatibility proof. Building from source with the pinned
+Rust 1.95 toolchain on a glibc host also works — the workspace has no C or
+native-sys dependencies. The sandbox planner emits
 [`bubblewrap`](https://github.com/containers/bubblewrap) (`bwrap`) argv;
 install `bubblewrap` (and `uidmap` for unprivileged user namespaces) on the
 host where gate scenarios actually execute. Planning and static checking do
@@ -195,12 +203,16 @@ crates/
 ## CI / Release
 
 - [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — fmt, clippy
-  (`-D warnings`), full `cargo test --workspace --locked`, and release builds
-  on `ubuntu-24.04` plus a native aarch64 release build on
-  `ubuntu-24.04-arm`.
+  (`-D warnings`), full `cargo test --workspace --locked` on
+  `ubuntu-24.04`, plus static musl release builds for
+  `x86_64-unknown-linux-musl` (x86_64 runner) and
+  `aarch64-unknown-linux-musl` (`ubuntu-24.04-arm`, native), each gated by
+  `file`/`readelf` static-link assertions.
 - [`.github/workflows/release.yml`](.github/workflows/release.yml) — on
-  `v*` tags, a 2-runner matrix builds the four binaries, a final release job
-  assembles `SHA256SUMS`, runs `sha256sum -c`, and creates the GitHub Release.
+  `v*` tags (and via `workflow_dispatch` for pre-tag validation), a 2-runner
+  musl matrix builds and static-checks the four binaries; a final release job
+  re-checks ELF linkage, assembles the unified `SHA256SUMS`, runs
+  `sha256sum -c`, and creates the GitHub Release with exactly the five assets.
 
 ## License & attribution
 
