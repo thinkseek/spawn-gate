@@ -74,8 +74,108 @@ fn assert_hash_stdout(out: &Output, expected: &str) {
     );
 }
 
+fn assert_exit_2(out: &Output) {
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "expected usage exit 2; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn assert_stderr_contains(out: &Output, needle: &str) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(needle),
+        "expected `{needle}` in stderr: {stderr}"
+    );
+}
+
+fn assert_64_hex_stdout(out: &Output) {
+    assert!(
+        out.status.success(),
+        "expected rc0; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let hash = stdout.trim_end_matches('\n');
+    assert_eq!(hash.len(), 64, "hash must be 64 hex chars: {hash}");
+    assert!(
+        hash.chars().all(|c| c.is_ascii_hexdigit()),
+        "hash must be hex: {hash}"
+    );
+}
+
 fn rep(ch: char, n: usize) -> String {
     std::iter::repeat_n(ch, n).collect()
+}
+
+/// Common `cache-key --shell objective` argv in the legacy flag order.
+#[allow(clippy::too_many_arguments)]
+fn objective_argv<'a>(
+    base: &'a str,
+    scenario_blob: &'a str,
+    gate_key: &'a str,
+    toolchain_key: &'a str,
+    scenarios_key: &'a str,
+    binds_key: &'a str,
+    deps_file: Option<&'a str>,
+    runs_alone: bool,
+) -> Vec<&'a str> {
+    let mut args = vec![
+        "cache-key",
+        "--shell",
+        "objective",
+        "--base",
+        base,
+        "--scenario-blob",
+        scenario_blob,
+        "--gate-key",
+        gate_key,
+        "--toolchain-key",
+        toolchain_key,
+        "--scenarios-key",
+        scenarios_key,
+        "--binds-key",
+        binds_key,
+    ];
+    if runs_alone {
+        args.push("--runs-alone");
+    }
+    if let Some(deps) = deps_file {
+        args.extend(["--deps-file", deps]);
+    }
+    args
+}
+
+/// Common `cache-key --shell listing` argv with the shared cargo/libtest
+/// selector words used by the golden vectors.
+fn listing_argv<'a>(
+    base: &'a str,
+    tree: &'a str,
+    lock: &'a str,
+    gate_key: &'a str,
+    probe_file: &'a str,
+) -> Vec<&'a str> {
+    vec![
+        "cache-key",
+        "--shell",
+        "listing",
+        "--base",
+        base,
+        "--tree",
+        tree,
+        "--lock",
+        lock,
+        "--cargo-args",
+        "test --quiet --workspace",
+        "--libtest-args",
+        "--list --format terse",
+        "--gate-key",
+        gate_key,
+        "--probe-file",
+        probe_file,
+    ]
 }
 
 const PROBE: &str = "rustc 1.95.0 (abcdef0 2026-11-01)\n\
@@ -99,25 +199,16 @@ fn objective_basic_matches_live_shell_hash() {
     let ees = rep('e', 40);
     let gate_key = format!("gate {b36} gate-bin-lib {c36} gate-bin-sha256 {d40}");
 
-    let out = run(&[
-        "cache-key",
-        "--shell",
-        "objective",
-        "--base",
+    let out = run(&objective_argv(
         &ones,
-        "--scenario-blob",
         &aas,
-        "--gate-key",
         &gate_key,
-        "--toolchain-key",
         "rustc-1.95.0-x86_64-unknown-linux-gnu",
-        "--scenarios-key",
         &ees,
-        "--binds-key",
         "none",
-        "--deps-file",
-        deps.to_str().unwrap(),
-    ]);
+        Some(deps.to_str().unwrap()),
+        false,
+    ));
 
     assert_hash_stdout(
         &out,
@@ -138,26 +229,16 @@ fn objective_alone_with_deps_matches_live_shell_hash() {
         format!("{ones} controller/helper.sh\n{twos} rsi/pg-url.sh\nmissing controller/gone.sh\n");
     let deps = tmp.write("deps.key.lines", deps_content.as_bytes());
 
-    let out = run(&[
-        "cache-key",
-        "--shell",
-        "objective",
-        "--base",
+    let out = run(&objective_argv(
         &twos,
-        "--scenario-blob",
         &cc40,
-        "--gate-key",
         &format!("gate {d36}"),
-        "--toolchain-key",
         "toolchain-fingerprint-xyz",
-        "--scenarios-key",
         &ffs,
-        "--binds-key",
         &a_bind,
-        "--runs-alone",
-        "--deps-file",
-        deps.to_str().unwrap(),
-    ]);
+        Some(deps.to_str().unwrap()),
+        true,
+    ));
 
     assert_hash_stdout(
         &out,
@@ -178,25 +259,16 @@ fn objective_dash_base_commit_matches_live_shell_hash() {
         format!("{ones} controller/helper.sh\n{twos} rsi/pg-url.sh\nmissing controller/gone.sh\n");
     let deps = tmp.write("deps.key.lines", deps_content.as_bytes());
 
-    let out = run(&[
-        "cache-key",
-        "--shell",
-        "objective",
-        "--base",
+    let out = run(&objective_argv(
         "-",
-        "--scenario-blob",
         &cc40,
-        "--gate-key",
         &format!("gate {d36}"),
-        "--toolchain-key",
         "toolchain-fingerprint-xyz",
-        "--scenarios-key",
         &ffs,
-        "--binds-key",
         &a_bind,
-        "--deps-file",
-        deps.to_str().unwrap(),
-    ]);
+        Some(deps.to_str().unwrap()),
+        false,
+    ));
 
     assert_hash_stdout(
         &out,
@@ -215,25 +287,13 @@ fn listing_basic_matches_live_shell_hash() {
     let b36 = rep('b', 36);
     let d36 = rep('d', 36);
 
-    let out = run(&[
-        "cache-key",
-        "--shell",
-        "listing",
-        "--base",
+    let out = run(&listing_argv(
         &ones,
-        "--tree",
         &threes,
-        "--lock",
         &fours,
-        "--cargo-args",
-        "test --quiet --workspace",
-        "--libtest-args",
-        "--list --format terse",
-        "--gate-key",
         &format!("gate {b36} gate-bin-sha256 {d36}"),
-        "--probe-file",
         probe.to_str().unwrap(),
-    ]);
+    ));
 
     assert_hash_stdout(
         &out,
@@ -249,25 +309,13 @@ fn listing_no_lock_matches_live_shell_hash() {
     let twos = rep('2', 40);
     let fives = rep('5', 40);
 
-    let out = run(&[
-        "cache-key",
-        "--shell",
-        "listing",
-        "--base",
+    let out = run(&listing_argv(
         &twos,
-        "--tree",
         &fives,
-        "--lock",
         "none",
-        "--cargo-args",
-        "test --quiet --workspace",
-        "--libtest-args",
-        "--list --format terse",
-        "--gate-key",
         "gate z",
-        "--probe-file",
         probe.to_str().unwrap(),
-    ]);
+    ));
 
     assert_hash_stdout(
         &out,
@@ -277,61 +325,56 @@ fn listing_no_lock_matches_live_shell_hash() {
 
 #[test]
 fn shell_key_usage_and_io_errors_exit_2() {
-    // No mode at all.
-    let out = run(&["cache-key", "--shell"]);
-    assert_eq!(out.status.code(), Some(2));
-
-    // Unknown mode.
-    let out = run(&["cache-key", "--shell", "v3"]);
-    assert_eq!(out.status.code(), Some(2));
-
-    // Objective missing required flags.
-    let out = run(&["cache-key", "--shell", "objective", "--base", "abc"]);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("--scenario-blob"));
-
-    // Unknown flag.
-    let out = run(&[
-        "cache-key",
-        "--shell",
-        "listing",
-        "--base",
-        "x",
-        "--bogus",
-        "y",
-    ]);
-    assert_eq!(out.status.code(), Some(2));
-
-    // Flag without a value.
-    let out = run(&["cache-key", "--shell", "listing", "--base"]);
-    assert_eq!(out.status.code(), Some(2));
+    // Pure argv contract cases: no mode at all; unknown mode; objective
+    // missing required flags (the diagnostic names the flag); unknown flag;
+    // and a flag without its value.
+    let cases: &[(&[&str], Option<&str>)] = &[
+        (&["cache-key", "--shell"], None),
+        (&["cache-key", "--shell", "v3"], None),
+        (
+            &["cache-key", "--shell", "objective", "--base", "abc"],
+            Some("--scenario-blob"),
+        ),
+        (
+            &[
+                "cache-key",
+                "--shell",
+                "listing",
+                "--base",
+                "x",
+                "--bogus",
+                "y",
+            ],
+            None,
+        ),
+        (&["cache-key", "--shell", "listing", "--base"], None),
+    ];
+    for &(args, needle) in cases {
+        let out = run(args);
+        assert_exit_2(&out);
+        if let Some(needle) = needle {
+            assert_stderr_contains(&out, needle);
+        }
+    }
 
     // Unreadable deps file is a usage-class error (exit 2), not a panic.
     let tmp = TempDir::new("missing-deps");
     let missing = tmp.path().join("does-not-exist.deps");
-    let out = run(&[
-        "cache-key",
-        "--shell",
-        "objective",
-        "--base",
+    let out = run(&objective_argv(
         "1",
-        "--scenario-blob",
         "a",
-        "--gate-key",
         "g",
-        "--toolchain-key",
         "t",
-        "--scenarios-key",
         "s",
-        "--binds-key",
         "none",
-        "--deps-file",
-        missing.to_str().unwrap(),
-    ]);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("read deps file"));
+        Some(missing.to_str().unwrap()),
+        false,
+    ));
+    assert_exit_2(&out);
+    assert_stderr_contains(&out, "read deps file");
 
-    // Unreadable probe file likewise exits 2.
+    // Unreadable probe file likewise exits 2. This case keeps the short
+    // cargo/libtest selector words from the original acceptance vector.
     let missing_probe = tmp.path().join("no-probe");
     let out = run(&[
         "cache-key",
@@ -352,34 +395,14 @@ fn shell_key_usage_and_io_errors_exit_2() {
         "--probe-file",
         missing_probe.to_str().unwrap(),
     ]);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("read probe file"));
+    assert_exit_2(&out);
+    assert_stderr_contains(&out, "read probe file");
 }
 
 #[test]
 fn shell_key_empty_optional_files_still_hashes() {
     // No --deps-file / --probe-file at all: empty streams are legal and the
     // command still emits a 64-hex hash on stdout.
-    let out = run(&[
-        "cache-key",
-        "--shell",
-        "objective",
-        "--base",
-        "-",
-        "--scenario-blob",
-        "",
-        "--gate-key",
-        "",
-        "--toolchain-key",
-        "",
-        "--scenarios-key",
-        "",
-        "--binds-key",
-        "",
-    ]);
-    assert!(out.status.success());
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let hash = stdout.trim_end_matches('\n');
-    assert_eq!(hash.len(), 64);
-    assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
+    let out = run(&objective_argv("-", "", "", "", "", "", None, false));
+    assert_64_hex_stdout(&out);
 }

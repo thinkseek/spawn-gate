@@ -7,10 +7,10 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use spawn_gate::{StaticCheckInput, StaticCheckStage, run_static_checks};
+use spawn_gate::{StaticCheckInput, StaticCheckStage, StaticRejection, run_static_checks};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -49,7 +49,16 @@ fn write_file(root: &Path, rel: &str, content: &[u8]) {
     fs::write(&full, content).expect("write file");
 }
 
-fn run_build_keys(candidate: &Path) -> spawn_gate::StaticRejection {
+fn run_gate(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_spawn-gate"))
+        .args(args)
+        .output()
+        .expect("run spawn-gate binary")
+}
+
+/// Run the build-keys stage over a candidate tree; `None` means the stage
+/// found no build-key rejection.
+fn build_keys(candidate: &Path) -> Option<StaticRejection> {
     run_static_checks(
         StaticCheckStage::BuildKeys,
         &StaticCheckInput {
@@ -58,7 +67,23 @@ fn run_build_keys(candidate: &Path) -> spawn_gate::StaticRejection {
         },
     )
     .expect("build-keys runs")
-    .expect("expected a rejection")
+}
+
+fn run_build_keys(candidate: &Path) -> StaticRejection {
+    build_keys(candidate).expect("expected a rejection")
+}
+
+/// Run the lints-and-tests stage with explicit base/candidate trees.
+fn run_lints(base: &Path, candidate: &Path) -> Option<StaticRejection> {
+    run_static_checks(
+        StaticCheckStage::LintsAndTests,
+        &StaticCheckInput {
+            base_dir: Some(base),
+            candidate_dir: Some(candidate),
+            ..Default::default()
+        },
+    )
+    .expect("lints stage runs")
 }
 
 #[test]
@@ -130,14 +155,7 @@ fn watched_symlink_manifest_is_rejected_but_unwatched_symlink_is_not() {
     );
     symlink(candidate2.join("Cargo.toml"), candidate2.join("notes.txt"))
         .expect("create unwatched symlink");
-    let result = run_static_checks(
-        StaticCheckStage::BuildKeys,
-        &StaticCheckInput {
-            candidate_dir: Some(&candidate2),
-            ..Default::default()
-        },
-    )
-    .expect("build-keys runs");
+    let result = build_keys(&candidate2);
     assert_eq!(
         result, None,
         "unwatched symlink must not reject: {result:?}"
@@ -184,19 +202,15 @@ fn malformed_manifest_cli_exits_1_and_writes_reason_file() {
         b"[package]\nname = \"broken\"\n@@@ not toml\n",
     );
     let reason_file = tmp.path().join("static.reason");
-    let bin = env!("CARGO_BIN_EXE_spawn-gate");
-    let output = Command::new(bin)
-        .args([
-            "static-check",
-            "--stage",
-            "build-keys",
-            "--candidate-dir",
-            candidate.to_str().unwrap(),
-            "--reason-file",
-            reason_file.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run spawn-gate binary");
+    let output = run_gate(&[
+        "static-check",
+        "--stage",
+        "build-keys",
+        "--candidate-dir",
+        candidate.to_str().unwrap(),
+        "--reason-file",
+        reason_file.to_str().unwrap(),
+    ]);
 
     assert_eq!(
         output.status.code(),
@@ -214,88 +228,81 @@ fn malformed_manifest_cli_exits_1_and_writes_reason_file() {
 
 #[test]
 fn structural_build_key_detection_forms_and_negatives() {
-    // Commented-out key is not a build key.
-    let tmp = TempDir::new("build-comment");
-    let cand = tmp.path().join("candidate");
-    write_file(
-        &cand,
-        "Cargo.toml",
-        b"# build = \"gen.rs\"\n[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
-    );
-    assert_eq!(
-        run_static_checks(
-            StaticCheckStage::BuildKeys,
-            &StaticCheckInput {
-                candidate_dir: Some(&cand),
-                ..Default::default()
+    // Each row pins one TOML shape and the exact detection expectation for
+    // the structural build-key rule (`#386`).
+    enum Expect {
+        Clean,
+        RootBuild,
+        DottedBuild,
+        InlineBuild,
+    }
+
+    let cases: &[(&str, &[u8], Expect)] = &[
+        // Commented-out key is not a build key.
+        (
+            "build-comment",
+            b"# build = \"gen.rs\"\n[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+            Expect::Clean,
+        ),
+        // Root [package] build = ... hits and names the root manifest as Cargo.toml.
+        (
+            "build-root",
+            b"[package]\nname = \"x\"\nversion = \"0.1.0\"\nbuild = \"tools/gen.rs\"\n",
+            Expect::RootBuild,
+        ),
+        // Dotted package.build = ... is the same key at a nested table.
+        (
+            "build-dotted",
+            b"package.name = \"x\"\npackage.build = \"gen.rs\"\n",
+            Expect::DottedBuild,
+        ),
+        // Inline table with a quoted key.
+        (
+            "build-inline",
+            b"package = { name = \"x\", \"build\" = \"gen.rs\" }\n",
+            Expect::InlineBuild,
+        ),
+        // build-dependencies and profile.dev.build-override are NOT the build key.
+        (
+            "build-negative",
+            b"[package]\nname = \"x\"\nversion = \"0.1.0\"\n\n\
+              [build-dependencies]\ncc = \"1\"\n\n\
+              [profile.dev.build-override]\nopt-level = 1\n",
+            Expect::Clean,
+        ),
+    ];
+
+    for (prefix, toml, expect) in cases {
+        let tmp = TempDir::new(prefix);
+        let cand = tmp.path().join("candidate");
+        write_file(&cand, "Cargo.toml", toml);
+        match expect {
+            Expect::Clean => {
+                assert_eq!(build_keys(&cand), None, "{prefix} must stay clean");
             }
-        )
-        .unwrap(),
-        None
-    );
-
-    // Root [package] build = ... hits and names the root manifest as Cargo.toml.
-    let tmp = TempDir::new("build-root");
-    let cand = tmp.path().join("candidate");
-    write_file(
-        &cand,
-        "Cargo.toml",
-        b"[package]\nname = \"x\"\nversion = \"0.1.0\"\nbuild = \"tools/gen.rs\"\n",
-    );
-    let rej = run_build_keys(&cand);
-    assert_eq!(
-        rej.reason,
-        "candidate adds build-time code (a build key in Cargo.toml)"
-    );
-    assert!(
-        rej.stdout_lines[0].contains("| candidate names a build script in: Cargo.toml "),
-        "stdout: {:?}",
-        rej.stdout_lines
-    );
-
-    // Dotted package.build = ... is the same key at a nested table.
-    let tmp = TempDir::new("build-dotted");
-    let cand = tmp.path().join("candidate");
-    write_file(
-        &cand,
-        "Cargo.toml",
-        b"package.name = \"x\"\npackage.build = \"gen.rs\"\n",
-    );
-    let rej = run_build_keys(&cand);
-    assert!(rej.stdout_lines[0].contains("Cargo.toml"));
-
-    // Inline table with a quoted key.
-    let tmp = TempDir::new("build-inline");
-    let cand = tmp.path().join("candidate");
-    write_file(
-        &cand,
-        "Cargo.toml",
-        b"package = { name = \"x\", \"build\" = \"gen.rs\" }\n",
-    );
-    let rej = run_build_keys(&cand);
-    assert!(rej.reason.contains("build key"));
-
-    // build-dependencies and profile.dev.build-override are NOT the build key.
-    let tmp = TempDir::new("build-negative");
-    let cand = tmp.path().join("candidate");
-    write_file(
-        &cand,
-        "Cargo.toml",
-        b"[package]\nname = \"x\"\nversion = \"0.1.0\"\n\n\
-          [build-dependencies]\ncc = \"1\"\n\n\
-          [profile.dev.build-override]\nopt-level = 1\n",
-    );
-    assert_eq!(
-        run_static_checks(
-            StaticCheckStage::BuildKeys,
-            &StaticCheckInput {
-                candidate_dir: Some(&cand),
-                ..Default::default()
+            Expect::RootBuild => {
+                let rej = run_build_keys(&cand);
+                assert_eq!(
+                    rej.reason,
+                    "candidate adds build-time code (a build key in Cargo.toml)"
+                );
+                assert!(
+                    rej.stdout_lines[0]
+                        .contains("| candidate names a build script in: Cargo.toml "),
+                    "stdout: {:?}",
+                    rej.stdout_lines
+                );
             }
-        )
-        .unwrap(),
-        None
-    );
+            Expect::DottedBuild => {
+                let rej = run_build_keys(&cand);
+                assert!(rej.stdout_lines[0].contains("Cargo.toml"));
+            }
+            Expect::InlineBuild => {
+                let rej = run_build_keys(&cand);
+                assert!(rej.reason.contains("build key"));
+            }
+        }
+    }
 }
 
 fn lint_pair(root: &Path, lib_rs: &[u8]) {
@@ -336,15 +343,7 @@ fn commented_and_stringified_allow_attrs_are_not_lint_relaxation() {
                      //! The library.\n\npub fn answer() -> u32 { 42 }\n";
     lint_pair(&candidate, cand_lib);
 
-    let result = run_static_checks(
-        StaticCheckStage::LintsAndTests,
-        &StaticCheckInput {
-            base_dir: Some(&base),
-            candidate_dir: Some(&candidate),
-            ..Default::default()
-        },
-    )
-    .expect("lints stage runs");
+    let result = run_lints(&base, &candidate);
     assert_eq!(
         result, None,
         "commented/stringified allows must not count as relaxation: {result:?}"
@@ -371,16 +370,7 @@ fn real_new_allow_attr_is_flagged_with_crate_path() {
           //! The library.\n\npub fn answer() -> u32 { 42 }\n",
     );
 
-    let rej = run_static_checks(
-        StaticCheckStage::LintsAndTests,
-        &StaticCheckInput {
-            base_dir: Some(&base),
-            candidate_dir: Some(&candidate),
-            ..Default::default()
-        },
-    )
-    .expect("lints stage runs")
-    .expect("real allow must reject");
+    let rej = run_lints(&base, &candidate).expect("real allow must reject");
 
     assert_eq!(rej.reason, "candidate relaxes crate-level lints");
     assert!(
