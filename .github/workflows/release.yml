@@ -120,6 +120,12 @@ jobs:
     runs-on: ubuntu-24.04
 
     steps:
+      # The publish step runs `gh release create --generate-notes`, which
+      # invokes git for release-note context; without a checkout the job
+      # workspace has no .git and gh fails with "failed to run git: not a
+      # git repository". Check out the triggering tag ref first.
+      - uses: actions/checkout@v4
+
       - name: Download all architecture artifacts
         uses: actions/download-artifact@v4
         with:
