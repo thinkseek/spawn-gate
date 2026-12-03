@@ -26,69 +26,24 @@
 
 #![allow(missing_docs)]
 
+mod common;
+
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{Output, Stdio};
 
 use serde_json::{Value, json};
 use spawn_sandbox::{BwrapBackend, SandboxBackend, SandboxError, SandboxProfile};
 
-static SEQ: AtomicU64 = AtomicU64::new(0);
+use common::{TempDir, spawn_gate_command};
 
 const BASE: &str = "1111111111111111111111111111111111111111";
 const CAND: &str = "2222222222222222222222222222222222222222";
 const PROTECTED: &str = "rsi/\nscripts/\nweb/\n!web/src/\n!web/test/\nrust-toolchain.toml\n";
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "spawn-gate-runspec-{label}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn join(&self, rel: &str) -> PathBuf {
-        self.path.join(rel)
-    }
-
-    fn mkdir(&self, rel: &str) -> PathBuf {
-        let p = self.path.join(rel);
-        fs::create_dir_all(&p).expect("create dir");
-        p
-    }
-
-    fn write(&self, rel: &str, bytes: &[u8]) -> PathBuf {
-        let p = self.path.join(rel);
-        if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent).expect("create parent");
-        }
-        fs::write(&p, bytes).expect("write file");
-        p
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-fn bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_spawn-gate"))
-}
-
 fn run(args: &[&str]) -> Output {
-    Command::new(bin())
+    spawn_gate_command()
         .args(args)
         .env_remove("SPAWN_GATE_VERDICT")
         .output()
@@ -96,7 +51,7 @@ fn run(args: &[&str]) -> Output {
 }
 
 fn run_stdin(args: &[&str], input: &[u8]) -> Output {
-    let mut child = Command::new(bin())
+    let mut child = spawn_gate_command()
         .args(args)
         .env_remove("SPAWN_GATE_VERDICT")
         .stdin(Stdio::piped())
@@ -531,7 +486,7 @@ fn run_spec_invalid_scenario_basename_exits_2_before_execution() {
             spec["request"]["task_scenario"] = task_scenario_json("");
         }
         let file_name = format!("spec-{label}.json").replace(' ', "-");
-        let spec_path = tmp.write(&file_name, &serde_json::to_vec(&spec).unwrap());
+        let spec_path = tmp.write(&file_name, serde_json::to_vec(&spec).unwrap());
         let out = run(&["run", "--spec", spec_path.to_str().unwrap()]);
         assert_eq!(
             out.status.code(),

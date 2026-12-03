@@ -8,56 +8,11 @@
 //! prove the argv parsing, file ingestion and stdout framing that
 //! `scripts/rsi/gate.sh` relies on after the Phase-2 cut-over.
 
-use std::fs;
-use std::path::PathBuf;
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
+mod common;
 
-static SEQ: AtomicU64 = AtomicU64::new(0);
+use std::process::Output;
 
-/// Per-test scratch directory under the system temp dir, removed on drop.
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "spawn-gate-cache-cli-{label}-{}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &std::path::Path {
-        &self.path
-    }
-
-    fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
-        let p = self.path.join(name);
-        fs::write(&p, bytes).expect("write fixture file");
-        p
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-fn bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_spawn-gate"))
-}
-
-fn run(args: &[&str]) -> Output {
-    Command::new(bin())
-        .args(args)
-        .output()
-        .expect("run spawn-gate binary")
-}
+use common::{TempDir, assert_exit_code, assert_stderr_contains, run_gate as run};
 
 fn assert_hash_stdout(out: &Output, expected: &str) {
     assert!(
@@ -71,23 +26,6 @@ fn assert_hash_stdout(out: &Output, expected: &str) {
         out.stdout,
         format!("{expected}\n").into_bytes(),
         "stdout framing mismatch"
-    );
-}
-
-fn assert_exit_2(out: &Output) {
-    assert_eq!(
-        out.status.code(),
-        Some(2),
-        "expected usage exit 2; stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
-fn assert_stderr_contains(out: &Output, needle: &str) {
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains(needle),
-        "expected `{needle}` in stderr: {stderr}"
     );
 }
 
@@ -351,7 +289,7 @@ fn shell_key_usage_and_io_errors_exit_2() {
     ];
     for &(args, needle) in cases {
         let out = run(args);
-        assert_exit_2(&out);
+        assert_exit_code(&out, 2);
         if let Some(needle) = needle {
             assert_stderr_contains(&out, needle);
         }
@@ -370,7 +308,7 @@ fn shell_key_usage_and_io_errors_exit_2() {
         Some(missing.to_str().unwrap()),
         false,
     ));
-    assert_exit_2(&out);
+    assert_exit_code(&out, 2);
     assert_stderr_contains(&out, "read deps file");
 
     // Unreadable probe file likewise exits 2. This case keeps the short
@@ -395,7 +333,7 @@ fn shell_key_usage_and_io_errors_exit_2() {
         "--probe-file",
         missing_probe.to_str().unwrap(),
     ]);
-    assert_exit_2(&out);
+    assert_exit_code(&out, 2);
     assert_stderr_contains(&out, "read probe file");
 }
 

@@ -14,67 +14,13 @@
 //!   unwritable destination) exit `3` and logs are decoded lossily so
 //!   non-UTF-8 bytes never cause an I/O failure.
 
+mod common;
+
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
+use std::process::Output;
 
-static SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "spawn-gate-fail-cli-{label}-{}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn write(&self, name: &str, content: &str) -> PathBuf {
-        let p = self.path.join(name);
-        fs::write(&p, content.as_bytes()).expect("write fixture");
-        p
-    }
-
-    fn write_bytes(&self, name: &str, content: &[u8]) -> PathBuf {
-        let p = self.path.join(name);
-        fs::write(&p, content).expect("write byte fixture");
-        p
-    }
-
-    fn mkdir(&self, name: &str) -> PathBuf {
-        let p = self.path.join(name);
-        fs::create_dir_all(&p).expect("create fixture dir");
-        p
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.path.join(name)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-fn bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_spawn-gate"))
-}
-
-fn run(args: &[&str]) -> Output {
-    Command::new(bin())
-        .args(args)
-        .output()
-        .expect("run spawn-gate binary")
-}
+use common::{TempDir, assert_exit_code, assert_stderr_contains, run_gate as run};
 
 /// Run `classify-failures <mode>` with the given input/destination paths.
 /// Paths are rendered as lossy strings exactly like the CLI's argv intake.
@@ -86,23 +32,6 @@ fn classify(mode: &str, paths: &[&Path]) -> Output {
     let mut args: Vec<&str> = vec!["classify-failures", mode];
     args.extend(rendered.iter().map(String::as_str));
     run(&args)
-}
-
-fn assert_code(out: &Output, code: i32) {
-    assert_eq!(
-        out.status.code(),
-        Some(code),
-        "exit code mismatch; stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
-fn assert_stderr_contains(out: &Output, needle: &str) {
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains(needle),
-        "expected `{needle}` in stderr: {stderr}"
-    );
 }
 
 #[test]
@@ -118,7 +47,7 @@ fn new_classifier_frames_dedupes_and_marks_missing_marker() {
 
     let out = classify("new", &[&red, &out1, &out2, &out3]);
 
-    assert_code(&out, 0);
+    assert_exit_code(&out, 0);
     assert_eq!(out.stdout, b"new_one\n(no FAILED line)\n");
 }
 
@@ -132,7 +61,7 @@ fn new_classifier_empty_stream_when_all_failures_are_main_own() {
     );
 
     let out = classify("new", &[&red, &cand]);
-    assert_code(&out, 0);
+    assert_exit_code(&out, 0);
     assert!(
         out.stdout.is_empty(),
         "expected zero bytes, got {:?}",
@@ -143,17 +72,17 @@ fn new_classifier_empty_stream_when_all_failures_are_main_own() {
 #[test]
 fn new_classifier_missing_files_exit_3() {
     let tmp = TempDir::new("new-io");
-    let missing_red = tmp.path("no-red.txt");
+    let missing_red = tmp.join("no-red.txt");
     let cand = tmp.write("cand.log", "FAILED a: b\n");
 
     let out = classify("new", &[&missing_red, &cand]);
-    assert_code(&out, 3);
+    assert_exit_code(&out, 3);
     assert_stderr_contains(&out, "cannot read");
 
     let red = tmp.write("red.txt", "FAILED a: b\n");
-    let missing_out = tmp.path("no-out.log");
+    let missing_out = tmp.join("no-out.log");
     let out = classify("new", &[&red, &missing_out]);
-    assert_code(&out, 3);
+    assert_exit_code(&out, 3);
     assert_stderr_contains(&out, "cannot read");
 }
 
@@ -170,7 +99,7 @@ fn crashed_classifier_dedupes_full_lines_with_lf_framing() {
     );
 
     let out = classify("crashed", &[&out1, &out2]);
-    assert_code(&out, 0);
+    assert_exit_code(&out, 0);
     assert_eq!(
         out.stdout,
         b"CRASHED /tmp/t1: signal 6\nCRASHED /tmp/t2: abort\nCRASHED /tmp/t3: segv\n"
@@ -180,7 +109,7 @@ fn crashed_classifier_dedupes_full_lines_with_lf_framing() {
 #[test]
 fn crashed_requires_at_least_one_output() {
     let out = run(&["classify-failures", "crashed"]);
-    assert_code(&out, 2);
+    assert_exit_code(&out, 2);
 }
 
 #[test]
@@ -199,7 +128,7 @@ fn names_preview_is_first_five_space_joined_without_trailing_newline() {
     );
 
     let out = classify("names", &[&log]);
-    assert_code(&out, 0);
+    assert_exit_code(&out, 0);
     // Exactly five names; the `weird:name:` awk token loses one trailing
     // colon; no trailing LF (shell printf framing).
     assert_eq!(out.stdout, b"a weird:name b c d");
@@ -212,16 +141,16 @@ fn names_argument_contract() {
 
     // No path.
     let out = run(&["classify-failures", "names"]);
-    assert_code(&out, 2);
+    assert_exit_code(&out, 2);
 
     // Two paths (names takes exactly one).
     let two = tmp.write("two.log", "FAILED b: y\n");
     let out = classify("names", &[&log, &two]);
-    assert_code(&out, 2);
+    assert_exit_code(&out, 2);
 
     // Unreadable file -> infrastructure exit 3 (fail closed).
-    let out = classify("names", &[&tmp.path("missing.log")]);
-    assert_code(&out, 3);
+    let out = classify("names", &[&tmp.join("missing.log")]);
+    assert_exit_code(&out, 3);
     assert_stderr_contains(&out, "cannot read");
 }
 
@@ -233,10 +162,10 @@ fn shared_writes_verbatim_first_lines_and_exit_reflects_nonempty() {
         "FAILED alpha: first message\nFAILED beta: b1\nFAILED alpha: duplicate\n",
     );
     let second = tmp.write("second.log", "FAILED alpha: base msg\nFAILED gamma: g\n");
-    let dest = tmp.path("main-red");
+    let dest = tmp.join("main-red");
 
     let out = classify("shared", &[&first, &second, &dest]);
-    assert_code(&out, 0);
+    assert_exit_code(&out, 0);
     assert!(out.stdout.is_empty());
     // One selected line per shared test name, first-run verbatim, LF-framed.
     assert_eq!(fs::read(&dest).unwrap(), b"FAILED alpha: first message\n");
@@ -247,10 +176,10 @@ fn shared_no_common_failure_creates_empty_dest_and_exits_1() {
     let tmp = TempDir::new("shared-empty");
     let first = tmp.write("first.log", "FAILED alpha: x\n");
     let second = tmp.write("second.log", "FAILED gamma: y\n");
-    let dest = tmp.path("main-red");
+    let dest = tmp.join("main-red");
 
     let out = classify("shared", &[&first, &second, &dest]);
-    assert_code(&out, 1);
+    assert_exit_code(&out, 1);
     assert!(
         dest.exists(),
         "destination must still be created (shell redirect)"
@@ -266,12 +195,12 @@ fn shared_argument_and_io_contracts() {
 
     // Wrong arg counts -> 2 (missing destination; one extra path).
     let out = classify("shared", &[&first, &second]);
-    assert_code(&out, 2);
+    assert_exit_code(&out, 2);
     let out = classify(
         "shared",
-        &[&first, &second, &tmp.path("d1"), &tmp.path("extra")],
+        &[&first, &second, &tmp.join("d1"), &tmp.join("extra")],
     );
-    assert_code(&out, 2);
+    assert_exit_code(&out, 2);
 
     // Unreadable second input -> infrastructure exit 3 (never a silent empty
     // intersection that the shell could mistake for a disjoint flake).
@@ -279,11 +208,11 @@ fn shared_argument_and_io_contracts() {
         "shared",
         &[
             &tmp.write("f.log", "FAILED a: x\n"),
-            &tmp.path("missing-second.log"),
-            &tmp.path("d2"),
+            &tmp.join("missing-second.log"),
+            &tmp.join("d2"),
         ],
     );
-    assert_code(&out, 3);
+    assert_exit_code(&out, 3);
     assert_stderr_contains(&out, "cannot read");
 
     // Destination parent missing -> create failure is infrastructure exit 3.
@@ -292,10 +221,10 @@ fn shared_argument_and_io_contracts() {
         &[
             &tmp.write("f2.log", "FAILED a: x\n"),
             &tmp.write("s2.log", "FAILED a: y\n"),
-            &tmp.path("no-such-dir").join("dest"),
+            &tmp.join("no-such-dir").join("dest"),
         ],
     );
-    assert_code(&out, 3);
+    assert_exit_code(&out, 3);
     assert_stderr_contains(&out, "cannot create");
 
     // Destination is an existing directory -> File::create fails EISDIR -> 3.
@@ -308,15 +237,15 @@ fn shared_argument_and_io_contracts() {
             &dir_dest,
         ],
     );
-    assert_code(&out, 3);
+    assert_exit_code(&out, 3);
     assert_stderr_contains(&out, "cannot create");
 }
 
 #[test]
 fn crashed_classifier_missing_input_exits_3() {
     let tmp = TempDir::new("crashed-io");
-    let out = classify("crashed", &[&tmp.path("missing-run.log")]);
-    assert_code(&out, 3);
+    let out = classify("crashed", &[&tmp.join("missing-run.log")]);
+    assert_exit_code(&out, 3);
     assert_stderr_contains(&out, "cannot read");
 }
 
@@ -325,25 +254,25 @@ fn classifiers_decode_non_utf8_logs_lossily_instead_of_failing() {
     let tmp = TempDir::new("non-utf8");
     // Invalid UTF-8 bytes ride along inside message text; the ASCII marker
     // and test token are intact and must still classify.
-    let cand = tmp.write_bytes("cand.log", b"FAILED a: \xff\xfe bad bytes\n");
+    let cand = tmp.write("cand.log", b"FAILED a: \xff\xfe bad bytes\n");
 
     // `names` extracts the token `a` with rc 0 and no trailing newline.
     let out = classify("names", &[&cand]);
-    assert_code(&out, 0);
+    assert_exit_code(&out, 0);
     assert_eq!(out.stdout, b"a");
 
     // `new` against a red baseline that does not name `a` prints `a`.
     let red = tmp.write("red.txt", "FAILED other: baseline\n");
     let out = classify("new", &[&red, &cand]);
-    assert_code(&out, 0);
+    assert_exit_code(&out, 0);
     assert_eq!(out.stdout, b"a\n");
 
     // `shared` intersects on `a` and writes the lossy first-run line verbatim
     // in framing (invalid bytes replaced by U+FFFD, not dropped or errored).
-    let second = tmp.write_bytes("second.log", b"FAILED a: base \xc3\x28\n");
-    let dest = tmp.path("shared-dest");
+    let second = tmp.write("second.log", b"FAILED a: base \xc3\x28\n");
+    let dest = tmp.join("shared-dest");
     let out = classify("shared", &[&cand, &second, &dest]);
-    assert_code(&out, 0);
+    assert_exit_code(&out, 0);
     let written = fs::read(&dest).expect("dest written");
     let text = String::from_utf8_lossy(&written);
     assert!(
@@ -368,7 +297,7 @@ fn classify_unknown_and_missing_subcommand_exit_2() {
     ];
     for &(args, needle) in cases {
         let out = run(args);
-        assert_code(&out, 2);
+        assert_exit_code(&out, 2);
         if let Some(needle) = needle {
             assert_stderr_contains(&out, needle);
         }

@@ -29,8 +29,10 @@
 
 #![allow(missing_docs)]
 
+mod common;
+
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -39,6 +41,8 @@ use spawn_gate::{
     build_scenario_profile_with_fhs, run_acked_prepared_launch, validate_scenario_basename,
 };
 use spawn_sandbox::{BwrapBackend, MountSpec, SandboxBackend, SandboxProfile};
+
+use common::{TempDir, write_file};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -139,41 +143,6 @@ fn write_bwrap_stub(tmp: &TempDir) -> PathBuf {
     fs::write(&stub, BWRAP_STUB_SCRIPT).expect("write bwrap stub double");
     fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).expect("chmod bwrap stub 0755");
     stub
-}
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "spawn-gate-sandbox-{prefix}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-fn write_file(root: &Path, rel: &str, content: &[u8]) {
-    let full = root.join(rel);
-    if let Some(parent) = full.parent() {
-        fs::create_dir_all(parent).expect("create parent dirs");
-    }
-    fs::write(&full, content).expect("write file");
 }
 
 /// Build a hermetic [`ProcessExecutor`] over fresh temp tree/home/scenarios
