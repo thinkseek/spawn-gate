@@ -1816,13 +1816,14 @@ pub trait SandboxBackend {
     fn plan(&self, profile: &SandboxProfile) -> Result<ExecutionPlan, SandboxError>;
 }
 
+/// Shared lossless test mechanics for the inline `r7_backend_tests` and
+/// `r8_backend_tests` suites. The moved helpers keep their exact bodies and
+/// doc comments; the new constructors/assertions only consolidate blocks that
+/// were duplicated verbatim across the two suites or across process tests.
+/// Every test name, assertion message and scenario comment remains in the
+/// test modules unchanged.
 #[cfg(all(test, unix))]
-mod r7_backend_tests {
-    //! Codex R7 P2-3/P2-4/P2-6 unit coverage: scope-remint gating and prefix
-    //! bound, the arity-aware bwrap argv scanner and index-less mask rewrite,
-    //! and the backward-compatible `Option<bool>` cargo-exception inference
-    //! for pre-R5/R6 serialized plans.
-
+mod n_slim_support {
     use super::*;
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::fs::PermissionsExt;
@@ -1836,7 +1837,7 @@ mod r7_backend_tests {
     /// diverge from the path the pin validator canonicalizes). The short
     /// `n252-r7b-` prefix also keeps deep fixture paths under the
     /// `ENAMETOOLONG` limit.
-    fn r7_scratch(label: &str) -> PathBuf {
+    pub fn r7_scratch(label: &str) -> PathBuf {
         let ordinal = R7_BACKEND_NEXT.fetch_add(1, Ordering::Relaxed);
         let temp_root =
             std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
@@ -1847,11 +1848,11 @@ mod r7_backend_tests {
         dir
     }
 
-    fn os_words(words: &[&str]) -> Vec<OsString> {
+    pub fn os_words(words: &[&str]) -> Vec<OsString> {
         words.iter().map(|word| OsString::from(*word)).collect()
     }
 
-    fn arg_strings(command: &std::process::Command) -> Vec<String> {
+    pub fn arg_strings(command: &std::process::Command) -> Vec<String> {
         command
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -1862,7 +1863,7 @@ mod r7_backend_tests {
     /// the F2 wake-poll test never leaks a `sleep 30` process. The crate's
     /// `forbid` lint denies raw process-pointer APIs, so the guard shells out
     /// to the absolute `/bin/kill` instead of constructing a rustix `Pid`.
-    struct KillGuard(i32);
+    pub struct KillGuard(pub i32);
 
     impl Drop for KillGuard {
         fn drop(&mut self) {
@@ -1875,13 +1876,13 @@ mod r7_backend_tests {
     }
 
     /// Stringify an argv slice (e.g. [`PreparedLaunch::target_args`]).
-    fn os_strings(args: &[OsString]) -> Vec<String> {
+    pub fn os_strings(args: &[OsString]) -> Vec<String> {
         args.iter()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect()
     }
 
-    fn minimal_plan(argv: Vec<OsString>, cgroup: Option<CgroupV2Plan>) -> ExecutionPlan {
+    pub fn minimal_plan(argv: Vec<OsString>, cgroup: Option<CgroupV2Plan>) -> ExecutionPlan {
         ExecutionPlan {
             program: PathBuf::from("/usr/bin/bwrap"),
             argv,
@@ -1894,7 +1895,7 @@ mod r7_backend_tests {
         }
     }
 
-    fn cgroup_plan(scope_name: &str) -> CgroupV2Plan {
+    pub fn cgroup_plan(scope_name: &str) -> CgroupV2Plan {
         CgroupV2Plan {
             scope_name: scope_name.to_string(),
             properties: Vec::new(),
@@ -1904,7 +1905,7 @@ mod r7_backend_tests {
     }
 
     /// Create a real empty `0444` mask file and return `(path, identity)`.
-    fn r7_mask_file(scratch: &Path, label: &str) -> (PathBuf, (u64, u64, u32, u32)) {
+    pub fn r7_mask_file(scratch: &Path, label: &str) -> (PathBuf, (u64, u64, u32, u32)) {
         let mask = scratch.join(format!("{label}-empty-mask"));
         std::fs::write(&mask, b"").expect("create empty mask file");
         std::fs::set_permissions(&mask, std::fs::Permissions::from_mode(0o444))
@@ -1915,7 +1916,7 @@ mod r7_backend_tests {
         (mask, (meta.dev(), meta.ino(), meta.uid(), meta.mode()))
     }
 
-    fn mask_pin(
+    pub fn mask_pin(
         src: PathBuf,
         dst: PathBuf,
         identity: (u64, u64, u32, u32),
@@ -1933,6 +1934,170 @@ mod r7_backend_tests {
             argv_index,
         }
     }
+
+    /// Build a `.cargo/bin` tree with a nonempty `cargo` shim and return the
+    /// `(cargo_bin_path, dev, ino)` identity of the bin directory.
+    pub fn r7_cargo_bin_fixture(label: &str) -> (PathBuf, u64, u64) {
+        let scratch = r7_scratch(label);
+        let cargo_bin = scratch.join(".cargo").join("bin");
+        std::fs::create_dir_all(&cargo_bin).expect("create .cargo/bin");
+        std::fs::write(
+            cargo_bin.join("cargo"),
+            b"#!/bin/sh\nexec /data00/spawn-toolchain/bin/cargo \"$@\"\n",
+        )
+        .expect("write cargo shim");
+        let meta = std::fs::symlink_metadata(&cargo_bin).expect("lstat cargo bin");
+        (cargo_bin, meta.dev(), meta.ino())
+    }
+
+    pub fn plan_json(argv_json: &str, dir_json: &str) -> String {
+        format!(
+            r#"{{
+  "program": "/usr/bin/bwrap",
+  "argv": {argv_json},
+  "env": {{}},
+  "workdir": null,
+  "cgroup": null,
+  "notes": [],
+  "pinned_mounts": [],
+  "audited_dirs": [{dir_json}]
+}}"#
+        )
+    }
+
+    /// Encode an argv vector in the native `Vec<OsString>` serde wire format.
+    ///
+    /// serde 1.0.229 encodes a Unix [`OsString`] as the newtype-variant enum
+    /// `{"Unix":[<raw bytes…>]}` (unlike [`PathBuf`], which deserializes from
+    /// a plain JSON string). The legacy compatibility under test here is the
+    /// missing `kind`/`allow_cargo_exception` fields of `AuditedDir`; the argv
+    /// words use the exact encoding this crate's own `Serialize` derive emits.
+    pub fn os_argv_json(words: &[&str]) -> String {
+        let elements: Vec<String> = words
+            .iter()
+            .map(|word| serde_json::to_string(&OsString::from(*word)).expect("encode OsString"))
+            .collect();
+        format!("[{}]", elements.join(","))
+    }
+
+    pub fn dir_json_legacy(cargo_bin: &Path, dev: u64, ino: u64) -> String {
+        format!(
+            r#"{{
+  "src": "{src}",
+  "dst": "/opt/r7-cargo/bin",
+  "dev": {dev},
+  "ino": {ino},
+  "is_gate": true,
+  "known_sockets": [],
+  "shield_roots": [],
+  "approved_root": null,
+  "check_sockets": true
+}}"#,
+            src = cargo_bin.display(),
+            dev = dev,
+            ino = ino
+        )
+    }
+
+    /// Build the canonical legacy-directory `AuditedDir` fixture shared by the
+    /// R8 guard/scanner tests and the R9/R10 cargo-inference tests.
+    pub fn legacy_directory(src: &str, dst: &str, is_gate: bool) -> AuditedDir {
+        AuditedDir {
+            src: PathBuf::from(src),
+            dst: PathBuf::from(dst),
+            kind: AuditedSourceKind::LegacyDirectory,
+            dev: 0,
+            ino: 0,
+            is_gate,
+            known_sockets: Vec::new(),
+            shield_roots: Vec::new(),
+            approved_root: None,
+            check_sockets: true,
+            allow_cargo_exception: None,
+        }
+    }
+
+    /// Collect the scanner's recorded `(absolute index, canonical option)`
+    /// pairs from a [`BwrapArgvScan`].
+    pub fn recorded_options(scan: &BwrapArgvScan) -> Vec<(usize, &'static str)> {
+        scan.options
+            .iter()
+            .map(|(index, name)| (*index, *name))
+            .collect()
+    }
+
+    /// Read a shell-written `$!` pidfile and parse the recorded integer pid.
+    pub fn read_pidfile_pid(pidfile: &Path, what: &str) -> i32 {
+        let pid_text = std::fs::read_to_string(pidfile)
+            .unwrap_or_else(|err| panic!("{what} pidfile written by shell: {err}"));
+        pid_text
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("{what} pid is an integer: {pid_text:?}"))
+    }
+
+    /// Send SIGTERM to a pid through the absolute `/bin/kill` binary (the
+    /// crate's `unsafe_code = "forbid"` lint denies raw process APIs).
+    pub fn send_kill_term(pid: i32) -> std::process::ExitStatus {
+        std::process::Command::new("/bin/kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .expect("send TERM to orphan holder")
+    }
+
+    /// Assert the R11 fd probe emitted one `R11_F1_FD_<n>_OK` marker for each
+    /// deterministic mask fd `3..=14` plus the twelve-fd proof marker.
+    pub fn assert_twelve_fd_markers(stdout: &str) {
+        for fd in 3..=14 {
+            assert!(
+                stdout.contains(&format!("R11_F1_FD_{fd}_OK")),
+                "fd {fd} not proven:\n{stdout}"
+            );
+        }
+        assert!(stdout.contains("R11_F1_12_FD_PROOF_OK"), "{stdout}");
+    }
+
+    /// Standard `/bin/sh -c <workload>` plan with an empty environment and no
+    /// mounts or cgroup, used by the wake-poll/drain process tests.
+    pub fn sh_c_plan(workload: &str) -> ExecutionPlan {
+        ExecutionPlan {
+            program: PathBuf::from("/bin/sh"),
+            argv: os_words(&["-c", workload]),
+            env: BTreeMap::new(),
+            workdir: None,
+            cgroup: None,
+            notes: Vec::new(),
+            pinned_mounts: Vec::new(),
+            audited_dirs: Vec::new(),
+        }
+    }
+
+    /// Pipe both child streams so `PreparedLaunch::status` exercises the
+    /// concurrent stdout/stderr drain path.
+    pub fn pipe_captured(prepared: &mut PreparedLaunch) {
+        prepared.stdout(Stdio::piped());
+        prepared.stderr(Stdio::piped());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod r7_backend_tests {
+    //! Codex R7 P2-3/P2-4/P2-6 unit coverage: scope-remint gating and prefix
+    //! bound, the arity-aware bwrap argv scanner and index-less mask rewrite,
+    //! and the backward-compatible `Option<bool>` cargo-exception inference
+    //! for pre-R5/R6 serialized plans.
+
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::Ordering;
+
+    use super::n_slim_support::{
+        KillGuard, arg_strings, assert_twelve_fd_markers, cgroup_plan, dir_json_legacy,
+        legacy_directory, mask_pin, minimal_plan, os_argv_json, os_strings, os_words,
+        pipe_captured, plan_json, r7_cargo_bin_fixture, r7_mask_file, r7_scratch, read_pidfile_pid,
+        recorded_options, send_kill_term, sh_c_plan,
+    };
 
     // ---- F3 (P2-1): scope remint gating + prefix bound --------------------
 
@@ -2092,11 +2257,7 @@ mod r7_backend_tests {
             "/dst/real",
         ]);
         let scan = super::bwrap_option_positions(&argv, false);
-        let recorded: Vec<(usize, &str)> = scan
-            .options
-            .iter()
-            .map(|(index, name)| (*index, *name))
-            .collect();
+        let recorded = recorded_options(&scan);
         assert!(recorded.contains(&(0, "--die-with-parent")));
         assert!(recorded.contains(&(1, "--setenv")));
         assert!(recorded.contains(&(4, "--setenv")));
@@ -2140,11 +2301,7 @@ mod r7_backend_tests {
             "workload-example",
         ]);
         let scan = super::bwrap_option_positions(&argv, true);
-        let recorded: Vec<(usize, &str)> = scan
-            .options
-            .iter()
-            .map(|(index, name)| (*index, *name))
-            .collect();
+        let recorded = recorded_options(&scan);
         assert_eq!(
             recorded,
             vec![(4, "--die-with-parent"), (5, "--setenv"), (8, "--ro-bind"),]
@@ -2319,70 +2476,6 @@ mod r7_backend_tests {
     }
 
     // ---- F8 (P2-6): Option<bool> cargo exception backward compat ----------
-
-    /// Build a `.cargo/bin` tree with a nonempty `cargo` shim and return the
-    /// `(cargo_bin_path, dev, ino)` identity of the bin directory.
-    fn r7_cargo_bin_fixture(label: &str) -> (PathBuf, u64, u64) {
-        let scratch = r7_scratch(label);
-        let cargo_bin = scratch.join(".cargo").join("bin");
-        std::fs::create_dir_all(&cargo_bin).expect("create .cargo/bin");
-        std::fs::write(
-            cargo_bin.join("cargo"),
-            b"#!/bin/sh\nexec /data00/spawn-toolchain/bin/cargo \"$@\"\n",
-        )
-        .expect("write cargo shim");
-        let meta = std::fs::symlink_metadata(&cargo_bin).expect("lstat cargo bin");
-        (cargo_bin, meta.dev(), meta.ino())
-    }
-
-    fn plan_json(argv_json: &str, dir_json: &str) -> String {
-        format!(
-            r#"{{
-  "program": "/usr/bin/bwrap",
-  "argv": {argv_json},
-  "env": {{}},
-  "workdir": null,
-  "cgroup": null,
-  "notes": [],
-  "pinned_mounts": [],
-  "audited_dirs": [{dir_json}]
-}}"#
-        )
-    }
-
-    /// Encode an argv vector in the native `Vec<OsString>` serde wire format.
-    ///
-    /// serde 1.0.229 encodes a Unix [`OsString`] as the newtype-variant enum
-    /// `{"Unix":[<raw bytes…>]}` (unlike [`PathBuf`], which deserializes from
-    /// a plain JSON string). The legacy compatibility under test here is the
-    /// missing `kind`/`allow_cargo_exception` fields of `AuditedDir`; the argv
-    /// words use the exact encoding this crate's own `Serialize` derive emits.
-    fn os_argv_json(words: &[&str]) -> String {
-        let elements: Vec<String> = words
-            .iter()
-            .map(|word| serde_json::to_string(&OsString::from(*word)).expect("encode OsString"))
-            .collect();
-        format!("[{}]", elements.join(","))
-    }
-
-    fn dir_json_legacy(cargo_bin: &Path, dev: u64, ino: u64) -> String {
-        format!(
-            r#"{{
-  "src": "{src}",
-  "dst": "/opt/r7-cargo/bin",
-  "dev": {dev},
-  "ino": {ino},
-  "is_gate": true,
-  "known_sockets": [],
-  "shield_roots": [],
-  "approved_root": null,
-  "check_sockets": true
-}}"#,
-            src = cargo_bin.display(),
-            dev = dev,
-            ino = ino
-        )
-    }
 
     #[test]
     fn r7_p2_6_pre_r5_json_with_ro_bind_infers_cargo_exception_and_verifies() {
@@ -2576,19 +2669,7 @@ mod r7_backend_tests {
             "expected BackendValidation for the missing slot, got {error:?}"
         );
 
-        let dir = AuditedDir {
-            src: PathBuf::from("/src"),
-            dst: PathBuf::from("/opt/r9-f1/cargo-bin"),
-            kind: AuditedSourceKind::LegacyDirectory,
-            dev: 0,
-            ino: 0,
-            is_gate: true,
-            known_sockets: Vec::new(),
-            shield_roots: Vec::new(),
-            approved_root: None,
-            check_sockets: true,
-            allow_cargo_exception: None,
-        };
+        let dir = legacy_directory("/src", "/opt/r9-f1/cargo-bin", true);
         let plan = ExecutionPlan {
             program: PathBuf::from("/usr/bin/bwrap"),
             argv,
@@ -3137,13 +3218,7 @@ print("R11_F1_12_FD_PROOF_OK tokens=3..14")
             String::from_utf8_lossy(&out.stderr)
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
-        for fd in 3..=14 {
-            assert!(
-                stdout.contains(&format!("R11_F1_FD_{fd}_OK")),
-                "fd {fd} not proven:\n{stdout}"
-            );
-        }
-        assert!(stdout.contains("R11_F1_12_FD_PROOF_OK"), "{stdout}");
+        assert_twelve_fd_markers(&stdout);
         println!("{stdout}");
     }
 
@@ -3176,13 +3251,7 @@ print("R11_F1_12_FD_PROOF_OK tokens=3..14")
             String::from_utf8_lossy(&out.stderr)
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
-        for fd in 3..=14 {
-            assert!(
-                stdout.contains(&format!("R11_F1_FD_{fd}_OK")),
-                "fd {fd} not proven:\n{stdout}"
-            );
-        }
-        assert!(stdout.contains("R11_F1_12_FD_PROOF_OK"), "{stdout}");
+        assert_twelve_fd_markers(&stdout);
         println!("R11_F1_PYTHON_12_FD_PROOF_OK");
     }
 
@@ -3455,19 +3524,9 @@ print("R11_F1_12_FD_PROOF_OK tokens=3..14")
         // The direct shell exits immediately after backgrounding an absolute
         // sleep that inherits the piped stdout/stderr write ends.
         let workload = format!("/bin/sleep 30 & echo $! > {pidfile_arg}; exit 0");
-        let plan = ExecutionPlan {
-            program: PathBuf::from("/bin/sh"),
-            argv: os_words(&["-c", &workload]),
-            env: BTreeMap::new(),
-            workdir: None,
-            cgroup: None,
-            notes: Vec::new(),
-            pinned_mounts: Vec::new(),
-            audited_dirs: Vec::new(),
-        };
+        let plan = sh_c_plan(&workload);
         let mut prepared = plan.prepare_launch().expect("prepare orphan plan");
-        prepared.stdout(Stdio::piped());
-        prepared.stderr(Stdio::piped());
+        pipe_captured(&mut prepared);
 
         let started = std::time::Instant::now();
         let status = prepared
@@ -3483,13 +3542,9 @@ print("R11_F1_12_FD_PROOF_OK tokens=3..14")
 
         // Reap the orphan with absolute /bin/kill (the unit crate's forbid
         // lint denies raw process APIs, so rustix Pid::from_raw is unavailable).
-        let pid_text = std::fs::read_to_string(&pidfile).expect("pidfile written by shell");
-        let pid: i32 = pid_text.trim().parse().expect("sleep pid is an integer");
+        let pid = read_pidfile_pid(&pidfile, "orphan sleep");
         let guard = KillGuard(pid);
-        let term = std::process::Command::new("/bin/kill")
-            .args(["-TERM", &pid.to_string()])
-            .status()
-            .expect("send TERM to orphan sleep");
+        let term = send_kill_term(pid);
         assert!(term.success(), "TERM delivery to sleep pid {pid} failed");
         std::thread::sleep(std::time::Duration::from_millis(100));
         drop(guard);
@@ -3529,19 +3584,9 @@ print("R11_F1_12_FD_PROOF_OK tokens=3..14")
             "/bin/dd if=/dev/zero bs=1048576 status=none & echo $! > {pidfile_arg}; \
              sleep 0.5; exit 0"
         );
-        let plan = ExecutionPlan {
-            program: PathBuf::from("/bin/sh"),
-            argv: os_words(&["-c", &workload]),
-            env: BTreeMap::new(),
-            workdir: None,
-            cgroup: None,
-            notes: Vec::new(),
-            pinned_mounts: Vec::new(),
-            audited_dirs: Vec::new(),
-        };
+        let plan = sh_c_plan(&workload);
         let mut prepared = plan.prepare_launch().expect("prepare r12 drain plan");
-        prepared.stdout(Stdio::piped());
-        prepared.stderr(Stdio::piped());
+        pipe_captured(&mut prepared);
 
         let started = std::time::Instant::now();
         let status = prepared
@@ -3557,14 +3602,9 @@ print("R11_F1_12_FD_PROOF_OK tokens=3..14")
         // Reap the bounded writer via its recorded pid (absolute /bin/kill;
         // KillGuard sends SIGKILL on drop). If the reader closed and the
         // writer already died from SIGPIPE, the TERM/KILL are harmless.
-        let pid_text = std::fs::read_to_string(&pidfile).expect("pidfile written by shell");
-        let pid: i32 = pid_text.trim().parse().expect("writer pid is an integer");
+        let pid = read_pidfile_pid(&pidfile, "continuous writer");
         let guard = KillGuard(pid);
-        let term = std::process::Command::new("/bin/kill")
-            .args(["-TERM", &pid.to_string()])
-            .status()
-            .expect("send TERM to continuous writer");
-        let _ = term;
+        let _ = send_kill_term(pid);
         std::thread::sleep(std::time::Duration::from_millis(100));
         drop(guard);
         let _ = std::fs::remove_dir_all(&scratch);
@@ -3761,23 +3801,10 @@ print("R11_F1_12_FD_PROOF_OK tokens=3..14")
 
     #[test]
     fn r10_f4_status_drains_large_piped_stdout_and_stderr_without_deadlock() {
-        let argv = os_words(&[
-            "-c",
-            "/usr/bin/head -c 300000 /dev/zero; /usr/bin/head -c 300000 /dev/zero >&2",
-        ]);
-        let plan = ExecutionPlan {
-            program: PathBuf::from("/bin/sh"),
-            argv,
-            env: BTreeMap::new(),
-            workdir: None,
-            cgroup: None,
-            notes: Vec::new(),
-            pinned_mounts: Vec::new(),
-            audited_dirs: Vec::new(),
-        };
+        let plan =
+            sh_c_plan("/usr/bin/head -c 300000 /dev/zero; /usr/bin/head -c 300000 /dev/zero >&2");
         let mut prepared = plan.prepare_launch().expect("prepare drain plan");
-        prepared.stdout(Stdio::piped());
-        prepared.stderr(Stdio::piped());
+        pipe_captured(&mut prepared);
         let started = std::time::Instant::now();
         let status = prepared.status().expect("status with concurrent drains");
         assert!(status.success());
@@ -3819,19 +3846,7 @@ print("R11_F1_12_FD_PROOF_OK tokens=3..14")
 
         // The cargo-exception inference must not read the following words as
         // the bind source.
-        let dir = AuditedDir {
-            src: PathBuf::from("/src"),
-            dst: PathBuf::from("/dst"),
-            kind: AuditedSourceKind::LegacyDirectory,
-            dev: 0,
-            ino: 0,
-            is_gate: false,
-            known_sockets: Vec::new(),
-            shield_roots: Vec::new(),
-            approved_root: None,
-            check_sockets: true,
-            allow_cargo_exception: None,
-        };
+        let dir = legacy_directory("/src", "/dst", false);
         let plan = minimal_plan(argv.clone(), None);
         assert!(
             !plan.effective_cargo_exception(&dir),
@@ -3942,35 +3957,15 @@ print("R11_F1_12_FD_PROOF_OK tokens=3..14")
 /// Codex R8 P1-2 launch-guard and P2-3 implicit-workload-boundary coverage.
 #[cfg(all(test, unix))]
 mod r8_backend_tests {
+    use super::n_slim_support::{os_strings, os_words as r8_os_words, recorded_options};
     use super::*;
 
-    fn r8_os_words(words: &[&str]) -> Vec<OsString> {
-        words.iter().map(|word| OsString::from(*word)).collect()
-    }
-
     fn r8_cgroup() -> CgroupV2Plan {
-        CgroupV2Plan {
-            scope_name: "r8-guard-scope".to_string(),
-            properties: Vec::new(),
-            delegated: false,
-            slice: None,
-        }
+        super::n_slim_support::cgroup_plan("r8-guard-scope")
     }
 
     fn r8_legacy_cargo_dir(src: &str) -> AuditedDir {
-        AuditedDir {
-            src: PathBuf::from(src),
-            dst: PathBuf::from("/opt/r8-cargo/bin"),
-            kind: AuditedSourceKind::LegacyDirectory,
-            dev: 0,
-            ino: 0,
-            is_gate: true,
-            known_sockets: Vec::new(),
-            shield_roots: Vec::new(),
-            approved_root: None,
-            check_sockets: true,
-            allow_cargo_exception: None,
-        }
+        super::n_slim_support::legacy_directory(src, "/opt/r8-cargo/bin", true)
     }
 
     // ---- R8 P1-2: unresolved bare scoped launcher guard --------------------
@@ -4151,11 +4146,7 @@ mod r8_backend_tests {
             "/r8/dst",
         ]);
         let scan = super::bwrap_option_positions(&argv, false);
-        let recorded: Vec<(usize, &str)> = scan
-            .options
-            .iter()
-            .map(|(index, name)| (*index, *name))
-            .collect();
+        let recorded = recorded_options(&scan);
         assert_eq!(recorded, vec![(0, "--ro-bind")]);
         assert_eq!(scan.bwrap_dashdash, None);
     }
@@ -4173,11 +4164,7 @@ mod r8_backend_tests {
             "/r8/dst",
         ]);
         let scan = super::bwrap_option_positions(&argv, false);
-        let recorded: Vec<(usize, &str)> = scan
-            .options
-            .iter()
-            .map(|(index, name)| (*index, *name))
-            .collect();
+        let recorded = recorded_options(&scan);
         assert_eq!(recorded, vec![(0, "--die-with-parent")]);
         assert_eq!(scan.bwrap_dashdash, None);
     }
@@ -4201,11 +4188,7 @@ mod r8_backend_tests {
             "/r8/wd",
         ]);
         let scan = super::bwrap_option_positions(&argv, true);
-        let recorded: Vec<(usize, &str)> = scan
-            .options
-            .iter()
-            .map(|(index, name)| (*index, *name))
-            .collect();
+        let recorded = recorded_options(&scan);
         assert_eq!(recorded, vec![(4, "--ro-bind")]);
         assert_eq!(scan.bwrap_dashdash, None);
     }
@@ -4245,10 +4228,7 @@ mod r8_backend_tests {
         ]);
         super::rewrite_mask_slot_to_fd(&mut argv, &src, &dst, 42, false)
             .expect("the leading real --ro-bind slot must rewrite");
-        let words: Vec<String> = argv
-            .iter()
-            .map(|word| word.to_string_lossy().into_owned())
-            .collect();
+        let words = os_strings(&argv);
         assert_eq!(words[0], "--perms");
         assert_eq!(words[1], "0444");
         assert_eq!(words[2], "--ro-bind-data");
@@ -4289,10 +4269,7 @@ mod r8_backend_tests {
         ]);
         super::rewrite_mask_slot_to_fd(&mut argv, &src, &dst, 7, false)
             .expect("leading slot rewrites across the FOO=bar boundary");
-        let words: Vec<String> = argv
-            .iter()
-            .map(|word| word.to_string_lossy().into_owned())
-            .collect();
+        let words = os_strings(&argv);
         assert_eq!(words[2], "--ro-bind-data");
         assert_eq!(words[3], "7");
         assert_eq!(words[5], "FOO=bar");
