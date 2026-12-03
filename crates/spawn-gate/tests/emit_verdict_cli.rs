@@ -86,6 +86,38 @@ fn run_env(args: &[&str], envs: &[(&str, &str)]) -> Output {
     cmd.output().expect("run spawn-gate binary")
 }
 
+/// Append `(flag, value)` pairs in CLI argv order to `args`.
+fn push_pairs<'a>(args: &mut Vec<&'a str>, pairs: &[(&'a str, &'a str)]) {
+    for &(flag, value) in pairs {
+        args.push(flag);
+        args.push(value);
+    }
+}
+
+/// Run any `spawn-gate <subcommand>` with `(flag, value)` pairs flattened
+/// into the interleaved argv shape the CLI parses.
+fn run_cli_pairs(subcommand: &str, pairs: &[(&str, &str)]) -> Output {
+    let mut args: Vec<&str> = vec![subcommand];
+    push_pairs(&mut args, pairs);
+    run(&args)
+}
+
+/// Run `emit-verdict <kind>` with the pinned `--base BASE --candidate CAND`
+/// prefix plus the kind-specific `(flag, value)` pairs.
+fn run_emit_pairs(kind: &str, pairs: &[(&str, &str)]) -> Output {
+    let mut args: Vec<&str> = vec!["emit-verdict", kind, "--base", BASE, "--candidate", CAND];
+    push_pairs(&mut args, pairs);
+    run(&args)
+}
+
+/// Same as [`run_emit_pairs`] but with explicit environment variables
+/// (used for the `SPAWN_GATE_VERDICT` destination precedence tests).
+fn run_emit_pairs_env(kind: &str, pairs: &[(&str, &str)], envs: &[(&str, &str)]) -> Output {
+    let mut args: Vec<&str> = vec!["emit-verdict", kind, "--base", BASE, "--candidate", CAND];
+    push_pairs(&mut args, pairs);
+    run_env(&args, envs)
+}
+
 fn hex_nibble(b: u8) -> u8 {
     match b {
         b'0'..=b'9' => b - b'0',
@@ -125,26 +157,142 @@ fn assert_json_line(out: &Output, expected_line_without_lf: &str) {
     );
 }
 
+/// Pin the process exit code with the captured stderr in the panic message.
+fn assert_exit(out: &Output, code: i32) {
+    assert_eq!(
+        out.status.code(),
+        Some(code),
+        "exit code mismatch; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Parse the single stdout JSON line (trailing LF stripped) into a value.
+fn json_stdout(out: &Output) -> Value {
+    serde_json::from_slice(&out.stdout[..out.stdout.len() - 1]).expect("parse stdout JSON")
+}
+
+fn assert_stderr_contains(out: &Output, needle: &str) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(needle),
+        "expected {needle:?} in stderr: {stderr}"
+    );
+}
+
+/// Assert an exact raw JSON line (no `v`:1 wrapper) plus its trailing LF.
+fn assert_raw_json_line(out: &Output, line: &[u8]) {
+    let mut expected = line.to_vec();
+    expected.push(b'\n');
+    assert_eq!(
+        out.stdout,
+        expected,
+        "raw JSON line mismatch; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Wrap the verdict-specific field sequence (the fields before `base`) with
+/// the pinned v1 framing and the common base/candidate tail, which are always
+/// the final two fields in the byte-exact lines.
+fn v1_line(fields: &str) -> String {
+    format!(r#"{{"v":1,{fields},"base":"{BASE}","candidate":"{CAND}"}}"#)
+}
+
+// Minimal exact-byte cases shared by the accepted / host-fault /
+// cannot-judge / no-room sections. One parenthesized row per original named
+// test; the macro emits the exact inventory `#[test] fn <name>` with the
+// shared body.
+macro_rules! exact_verdict_line_case {
+    (
+        $(
+            (
+                $name:ident,
+                $kind:literal,
+                $exit:literal,
+                [ $( ($flag:expr, $value:expr) ),* $(,)? ],
+                $fields:literal
+            )
+        )*
+    ) => {
+        $(
+            #[test]
+            fn $name() {
+                let out = run_emit_pairs($kind, &[ $( ($flag, $value) ),* ]);
+                assert_exit(&out, $exit);
+                assert_json_line(&out, &v1_line($fields));
+            }
+        )*
+    };
+}
+
+exact_verdict_line_case! {
+    (
+        accepted_minimal_exact_line_and_exit_0,
+        "accepted",
+        0,
+        [],
+        r#""verdict":"accepted""#
+    )
+    (
+        host_fault_minimal_exact_bytes_exit_6,
+        "host-fault",
+        6,
+        [
+            ("--scenario", "001.sh"),
+            ("--on", "base"),
+            ("--runs", "2"),
+            ("--reason", "base run aborted"),
+        ],
+        r#""host_fault":true,"scenario":"001.sh","on":"base","runs":"2","reason":"base run aborted""#
+    )
+    (
+        cannot_judge_minimal_exact_bytes_exit_6,
+        "cannot-judge",
+        6,
+        [
+            ("--scenario", "001.sh"),
+            ("--runs", "2"),
+        ],
+        r#""cannot_judge":true,"scenario":"001.sh","runs":"2""#
+    )
+    (
+        no_room_slot_shape_exact_bytes_exit_5,
+        "no-room",
+        5,
+        [
+            ("--check", "host scenario slot"),
+            ("--waited-ms", "30000"),
+            ("--budget", "60000"),
+            ("--scenario", "007-slot.sh"),
+        ],
+        r#""no_room":true,"check":"host scenario slot","waited_ms":30000,"budget":60000,"scenario":"007-slot.sh""#
+    )
+}
+
+/// Run each raw argv row and pin the usage-error exit code 2. Rows are
+/// compact data cases (one malformed invocation per row, comments kept); the
+/// shared expansion owns the identical exit assertion and diagnostic.
+macro_rules! assert_usage_error_rows {
+    (
+        $(
+            ( $args:expr )
+        )*
+    ) => {{
+        let cases: &[&[&str]] = &[ $( $args ),* ];
+        for args in cases {
+            assert_eq!(
+                run(args).status.code(),
+                Some(2),
+                "usage error expected for args {args:?}"
+            );
+        }
+    }};
+}
+
 // ---------------------------------------------------------------------------
 // accepted / rejected
 // ---------------------------------------------------------------------------
-
-#[test]
-fn accepted_minimal_exact_line_and_exit_0() {
-    let out = run(&[
-        "emit-verdict",
-        "accepted",
-        "--base",
-        BASE,
-        "--candidate",
-        CAND,
-    ]);
-    assert_eq!(out.status.code(), Some(0));
-    assert_json_line(
-        &out,
-        &format!(r#"{{"v":1,"verdict":"accepted","base":"{BASE}","candidate":"{CAND}"}}"#),
-    );
-}
 
 #[test]
 fn rejected_full_lists_exact_field_order_and_sentinel_parity() {
@@ -156,38 +304,21 @@ fn rejected_full_lists_exact_field_order_and_sentinel_parity() {
     let quarantined = tmp.write_str("list-quar", "quar-001.sh\n");
     let main_red = tmp.write_str("list-red-scenarios", "main-red-scenario.sh\n");
 
-    let out = run(&[
-        "emit-verdict",
+    let out = run_emit_pairs(
         "rejected",
-        "--base",
-        BASE,
-        "--candidate",
-        CAND,
-        "--reason",
-        SENTINEL,
-        "--metric",
-        "METRIC w3_task ms=42",
-        "--flakes-file",
-        flakes.to_str().unwrap(),
-        "--passed-file",
-        passed.to_str().unwrap(),
-        "--reused-file",
-        reused.to_str().unwrap(),
-        "--validator-defects-file",
-        validator.to_str().unwrap(),
-        "--quarantined-file",
-        quarantined.to_str().unwrap(),
-        "--main-red-file",
-        main_red.to_str().unwrap(),
-        "--base-check",
-        "check-tests.sh",
-    ]);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+        &[
+            ("--reason", SENTINEL),
+            ("--metric", "METRIC w3_task ms=42"),
+            ("--flakes-file", flakes.to_str().unwrap()),
+            ("--passed-file", passed.to_str().unwrap()),
+            ("--reused-file", reused.to_str().unwrap()),
+            ("--validator-defects-file", validator.to_str().unwrap()),
+            ("--quarantined-file", quarantined.to_str().unwrap()),
+            ("--main-red-file", main_red.to_str().unwrap()),
+            ("--base-check", "check-tests.sh"),
+        ],
     );
+    assert_exit(&out, 0);
 
     let expected = format!(
         r#"{{"v":1,"verdict":"rejected","reason":"{SENTINEL}","metric":"METRIC w3_task ms=42","flakes":["flaky-001.sh","flaky-002.sh"],"passed":["check-tests.sh"],"reused":["cached-001.sh"],"validator_defects":["bad-validator.sh"],"quarantined":["quar-001.sh"],"base_check":"check-tests.sh","main_red_scenarios":["main-red-scenario.sh"],"base":"{BASE}","candidate":"{CAND}"}}"#
@@ -196,7 +327,7 @@ fn rejected_full_lists_exact_field_order_and_sentinel_parity() {
 
     // decision.rs parity: the reason decodes to the exact sentinel that
     // crates/spawn-cli/src/gate/decision.rs compares with `reason.trim()`.
-    let value: Value = serde_json::from_slice(&out.stdout[..out.stdout.len() - 1]).unwrap();
+    let value = json_stdout(&out);
     assert_eq!(value["verdict"], "rejected");
     assert_eq!(value["reason"].as_str(), Some(SENTINEL));
     assert_eq!(value["base"].as_str(), Some(BASE));
@@ -211,112 +342,40 @@ fn reason_escaping_matches_legacy_json_string_vectors() {
     let controls_input = hex_decode("6101620763086409650a660b670d681f697f6a");
     let controls_token = hex_decode("616263645c74655c6e666768697f6a");
     let reason = String::from_utf8(controls_input).unwrap();
-    let out = run(&[
-        "emit-verdict",
-        "rejected",
-        "--base",
-        BASE,
-        "--candidate",
-        CAND,
-        "--reason",
-        &reason,
-    ]);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let out = run_emit_pairs("rejected", &[("--reason", &reason)]);
+    assert_exit(&out, 0);
     assert_eq!(out.stdout, rejected_stdout_with_token(&controls_token));
 
-    // Quote escaping: check-"q".sh -> check-\"q\".sh
-    let out = run(&[
-        "emit-verdict",
-        "rejected",
-        "--base",
-        BASE,
-        "--candidate",
-        CAND,
-        "--reason",
-        "check-\"q\".sh",
-    ]);
-    assert_eq!(
-        out.stdout,
-        rejected_stdout_with_token(b"check-\\\"q\\\".sh")
-    );
-
-    // Backslash escaping: a\b -> a\\b
-    let out = run(&[
-        "emit-verdict",
-        "rejected",
-        "--base",
-        BASE,
-        "--candidate",
-        CAND,
-        "--reason",
-        "a\\b",
-    ]);
-    assert_eq!(out.stdout, rejected_stdout_with_token(b"a\\\\b"));
-
-    // TAB -> backslash-t (two bytes).
-    let out = run(&[
-        "emit-verdict",
-        "rejected",
-        "--base",
-        BASE,
-        "--candidate",
-        CAND,
-        "--reason",
-        "tab\there",
-    ]);
-    assert_eq!(out.stdout, rejected_stdout_with_token(b"tab\\there"));
-
-    // LF -> backslash-n.
-    let out = run(&[
-        "emit-verdict",
-        "rejected",
-        "--base",
-        BASE,
-        "--candidate",
-        CAND,
-        "--reason",
-        "line1\nline2",
-    ]);
-    assert_eq!(out.stdout, rejected_stdout_with_token(b"line1\\nline2"));
-
-    // Mixed authoritative vector:
-    // input  6d697820227122205c20780920790a7a
-    // output 6d6978205c22715c22205c5c20785c7420795c6e7a
-    let mixed_input = hex_decode("6d697820227122205c20780920790a7a");
-    let mixed_token = hex_decode("6d6978205c22715c22205c5c20785c7420795c6e7a");
-    let reason = String::from_utf8(mixed_input).unwrap();
-    let out = run(&[
-        "emit-verdict",
-        "rejected",
-        "--base",
-        BASE,
-        "--candidate",
-        CAND,
-        "--reason",
-        &reason,
-    ]);
-    assert_eq!(out.stdout, rejected_stdout_with_token(&mixed_token));
-
-    // UTF-8 and DEL pass through unchanged (serde does not escape U+007F).
-    let out = run(&[
-        "emit-verdict",
-        "rejected",
-        "--base",
-        BASE,
-        "--candidate",
-        CAND,
-        "--reason",
-        "unicode-café-☃",
-    ]);
-    assert_eq!(
-        out.stdout,
-        rejected_stdout_with_token("unicode-café-☃".as_bytes())
-    );
+    // The remaining legacy escaping vectors. Each row is (reason bytes
+    // delivered through `--reason`, expected serialized JSON string-body
+    // token bytes); the shared body runs the binary and pins exact bytes.
+    let vectors: Vec<(Vec<u8>, Vec<u8>)> = vec![
+        // Quote escaping: check-"q".sh -> check-\"q\".sh
+        (b"check-\"q\".sh".to_vec(), b"check-\\\"q\\\".sh".to_vec()),
+        // Backslash escaping: a\b -> a\\b
+        (b"a\\b".to_vec(), b"a\\\\b".to_vec()),
+        // TAB -> backslash-t (two bytes).
+        (b"tab\there".to_vec(), b"tab\\there".to_vec()),
+        // LF -> backslash-n.
+        (b"line1\nline2".to_vec(), b"line1\\nline2".to_vec()),
+        // Mixed authoritative vector:
+        // input  6d697820227122205c20780920790a7a
+        // output 6d6978205c22715c22205c5c20785c7420795c6e7a
+        (
+            hex_decode("6d697820227122205c20780920790a7a"),
+            hex_decode("6d6978205c22715c22205c5c20785c7420795c6e7a"),
+        ),
+        // UTF-8 and DEL pass through unchanged (serde does not escape U+007F).
+        (
+            "unicode-café-☃".as_bytes().to_vec(),
+            "unicode-café-☃".as_bytes().to_vec(),
+        ),
+    ];
+    for (reason_bytes, token) in &vectors {
+        let reason = std::str::from_utf8(reason_bytes).unwrap();
+        let out = run_emit_pairs("rejected", &[("--reason", reason)]);
+        assert_eq!(out.stdout, rejected_stdout_with_token(token));
+    }
 }
 
 #[test]
@@ -325,46 +384,18 @@ fn control_chars_in_list_files_nul_and_vt_are_deleted() {
     // Authoritative nul-pipe vector: 78 00 79 0b 7a -> xyz. NUL cannot ride
     // argv, so it arrives through a one-name list file read as bytes.
     let passed = tmp.write("passed-nul", &[0x78, 0x00, 0x79, 0x0b, 0x7a]);
-    let out = run(&[
-        "emit-verdict",
-        "accepted",
-        "--base",
-        BASE,
-        "--candidate",
-        CAND,
-        "--passed-file",
-        passed.to_str().unwrap(),
-    ]);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_json_line(
-        &out,
-        &format!(
-            r#"{{"v":1,"verdict":"accepted","passed":["xyz"],"base":"{BASE}","candidate":"{CAND}"}}"#
-        ),
-    );
+    let out = run_emit_pairs("accepted", &[("--passed-file", passed.to_str().unwrap())]);
+    assert_exit(&out, 0);
+    assert_json_line(&out, &v1_line(r#""verdict":"accepted","passed":["xyz"]"#));
 
     // Blank lines are dropped; a line with controls is sanitized.
     let flakes = tmp.write(
         "flakes-controls",
         b"\nflaky\x01-one.sh\n\nflaky-two.sh\x0d\n",
     );
-    let out = run(&[
-        "emit-verdict",
-        "accepted",
-        "--base",
-        BASE,
-        "--candidate",
-        CAND,
-        "--flakes-file",
-        flakes.to_str().unwrap(),
-    ]);
-    assert_eq!(out.status.code(), Some(0));
-    let value: Value = serde_json::from_slice(&out.stdout[..out.stdout.len() - 1]).unwrap();
+    let out = run_emit_pairs("accepted", &[("--flakes-file", flakes.to_str().unwrap())]);
+    assert_exit(&out, 0);
+    let value = json_stdout(&out);
     assert_eq!(
         value["flakes"],
         Value::Array(vec![
@@ -379,38 +410,6 @@ fn control_chars_in_list_files_nul_and_vt_are_deleted() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn host_fault_minimal_exact_bytes_exit_6() {
-    let out = run(&[
-        "emit-verdict",
-        "host-fault",
-        "--base",
-        BASE,
-        "--candidate",
-        CAND,
-        "--scenario",
-        "001.sh",
-        "--on",
-        "base",
-        "--runs",
-        "2",
-        "--reason",
-        "base run aborted",
-    ]);
-    assert_eq!(
-        out.status.code(),
-        Some(6),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_json_line(
-        &out,
-        &format!(
-            r#"{{"v":1,"host_fault":true,"scenario":"001.sh","on":"base","runs":"2","reason":"base run aborted","base":"{BASE}","candidate":"{CAND}"}}"#
-        ),
-    );
-}
-
-#[test]
 fn host_fault_full_exact_field_order_exit_6() {
     let tmp = TempDir::new("host-full");
     let failures = tmp.write_str(
@@ -420,40 +419,22 @@ fn host_fault_full_exact_field_order_exit_6() {
     let validator = tmp.write_str("validator.list", "check-tests.sh\n");
     let main_red = tmp.write_str("red-scenarios.list", "009-red.sh\n");
 
-    let out = run(&[
-        "emit-verdict",
+    let out = run_emit_pairs(
         "host-fault",
-        "--base",
-        BASE,
-        "--candidate",
-        CAND,
-        "--scenario",
-        "002-task.sh",
-        "--on",
-        "candidate and base",
-        "--runs",
-        "1,1",
-        "--reason",
-        "both runs failed identically",
-        "--failures-file",
-        failures.to_str().unwrap(),
-        "--evidence",
-        "validator_defect",
-        "--tree",
-        "candidate",
-        "--validator-defects-file",
-        validator.to_str().unwrap(),
-        "--base-check",
-        "check-tests.sh",
-        "--main-red-file",
-        main_red.to_str().unwrap(),
-    ]);
-    assert_eq!(
-        out.status.code(),
-        Some(6),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+        &[
+            ("--scenario", "002-task.sh"),
+            ("--on", "candidate and base"),
+            ("--runs", "1,1"),
+            ("--reason", "both runs failed identically"),
+            ("--failures-file", failures.to_str().unwrap()),
+            ("--evidence", "validator_defect"),
+            ("--tree", "candidate"),
+            ("--validator-defects-file", validator.to_str().unwrap()),
+            ("--base-check", "check-tests.sh"),
+            ("--main-red-file", main_red.to_str().unwrap()),
+        ],
     );
+    assert_exit(&out, 6);
 
     let expected = format!(
         r#"{{"v":1,"host_fault":true,"scenario":"002-task.sh","on":"candidate and base","runs":"1,1","reason":"both runs failed identically","failures":[{{"test":"test_alpha","message":"assertion failed"}},{{"test":"test_beta","message":"segfault at 0x0"}}],"evidence":"validator_defect","tree":"candidate","validator_defects":["check-tests.sh"],"base_check":"check-tests.sh","main_red_scenarios":["009-red.sh"],"base":"{BASE}","candidate":"{CAND}"}}"#
@@ -470,26 +451,15 @@ fn main_red_default_template_explicit_reason_and_failures() {
     );
 
     // Default reason template is built by the CLI when --reason is absent.
-    let out = run(&[
-        "emit-verdict",
+    let out = run_emit_pairs(
         "main-red",
-        "--base",
-        BASE,
-        "--candidate",
-        CAND,
-        "--scenario",
-        "check-schema-upgrade.sh",
-        "--runs",
-        "1",
-        "--failures-file",
-        failures.to_str().unwrap(),
-    ]);
-    assert_eq!(
-        out.status.code(),
-        Some(6),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+        &[
+            ("--scenario", "check-schema-upgrade.sh"),
+            ("--runs", "1"),
+            ("--failures-file", failures.to_str().unwrap()),
+        ],
     );
+    assert_exit(&out, 6);
     let expected_default = format!(
         r#"{{"v":1,"host_fault":true,"scenario":"check-schema-upgrade.sh","on":"main","runs":"1","reason":"check-schema-upgrade.sh fails on the base twice (1), with the same failing tests: main is red on it, not a verdict on the candidate","failures":[{{"test":"test_schema_roundtrip","message":"assertion failed at schema.sql:42"}}],"base":"{BASE}","candidate":"{CAND}"}}"#
     );
@@ -497,24 +467,17 @@ fn main_red_default_template_explicit_reason_and_failures() {
 
     // Explicit --reason (the cut-over wrapper passes the identical template)
     // wins and is still JSON-escaped.
-    let out = run(&[
-        "emit-verdict",
+    let out = run_emit_pairs(
         "main-red",
-        "--base",
-        BASE,
-        "--candidate",
-        CAND,
-        "--scenario",
-        "check-schema-upgrade.sh",
-        "--runs",
-        "1",
-        "--reason",
-        "main is already red",
-        "--failures-file",
-        failures.to_str().unwrap(),
-    ]);
-    assert_eq!(out.status.code(), Some(6));
-    let value: Value = serde_json::from_slice(&out.stdout[..out.stdout.len() - 1]).unwrap();
+        &[
+            ("--scenario", "check-schema-upgrade.sh"),
+            ("--runs", "1"),
+            ("--reason", "main is already red"),
+            ("--failures-file", failures.to_str().unwrap()),
+        ],
+    );
+    assert_exit(&out, 6);
+    let value = json_stdout(&out);
     assert_eq!(value["on"], "main");
     assert_eq!(value["reason"], "main is already red");
     assert!(value.get("evidence").is_none());
@@ -534,29 +497,17 @@ fn main_red_failures_capped_at_20_and_non_failed_lines_filtered() {
     content.push_str("FAILED test_after_noise: kept\n");
     let failures = tmp.write_str("many.fail", &content);
 
-    let out = run(&[
-        "emit-verdict",
+    let out = run_emit_pairs(
         "main-red",
-        "--base",
-        BASE,
-        "--candidate",
-        CAND,
-        "--scenario",
-        "s.sh",
-        "--runs",
-        "1",
-        "--reason",
-        "r",
-        "--failures-file",
-        failures.to_str().unwrap(),
-    ]);
-    assert_eq!(
-        out.status.code(),
-        Some(6),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+        &[
+            ("--scenario", "s.sh"),
+            ("--runs", "1"),
+            ("--reason", "r"),
+            ("--failures-file", failures.to_str().unwrap()),
+        ],
     );
-    let value: Value = serde_json::from_slice(&out.stdout[..out.stdout.len() - 1]).unwrap();
+    assert_exit(&out, 6);
+    let value = json_stdout(&out);
     let arr = value["failures"].as_array().unwrap();
     // `head -n 20` semantics: only the first 20 parsed FAILED records.
     assert_eq!(arr.len(), 20);
@@ -569,29 +520,6 @@ fn main_red_failures_capped_at_20_and_non_failed_lines_filtered() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn cannot_judge_minimal_exact_bytes_exit_6() {
-    let out = run(&[
-        "emit-verdict",
-        "cannot-judge",
-        "--base",
-        BASE,
-        "--candidate",
-        CAND,
-        "--scenario",
-        "001.sh",
-        "--runs",
-        "2",
-    ]);
-    assert_eq!(out.status.code(), Some(6));
-    assert_json_line(
-        &out,
-        &format!(
-            r#"{{"v":1,"cannot_judge":true,"scenario":"001.sh","runs":"2","base":"{BASE}","candidate":"{CAND}"}}"#
-        ),
-    );
-}
-
-#[test]
 fn cannot_judge_full_with_jsonl_exact_bytes_exit_6() {
     let tmp = TempDir::new("cannot-full");
     let jsonl = tmp.write_str(
@@ -601,34 +529,19 @@ fn cannot_judge_full_with_jsonl_exact_bytes_exit_6() {
     );
     let main_red = tmp.write_str("red.list", "009-red.sh\n");
 
-    let out = run(&[
-        "emit-verdict",
+    let out = run_emit_pairs(
         "cannot-judge",
-        "--base",
-        BASE,
-        "--candidate",
-        CAND,
-        "--scenario",
-        "001-task.sh",
-        "--runs",
-        "2",
-        "--prerequisite",
-        "bwrap",
-        "--reason",
-        "host slot timeout",
-        "--load-sensitive-file",
-        jsonl.to_str().unwrap(),
-        "--base-check",
-        "check-tests.sh",
-        "--main-red-file",
-        main_red.to_str().unwrap(),
-    ]);
-    assert_eq!(
-        out.status.code(),
-        Some(6),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+        &[
+            ("--scenario", "001-task.sh"),
+            ("--runs", "2"),
+            ("--prerequisite", "bwrap"),
+            ("--reason", "host slot timeout"),
+            ("--load-sensitive-file", jsonl.to_str().unwrap()),
+            ("--base-check", "check-tests.sh"),
+            ("--main-red-file", main_red.to_str().unwrap()),
+        ],
     );
+    assert_exit(&out, 6);
 
     let expected = format!(
         r#"{{"v":1,"cannot_judge":true,"scenario":"001-task.sh","runs":"2","prerequisite":"bwrap","reason":"host slot timeout","load_sensitive":[{{"scenario":"002-load.sh","runs":"loaded at 2 jobs at a time; 1 solo alone","base":"base runs 2","solo_ms":1234,"base_ms":[1000,1100]}},{{"scenario":"003-load.sh","runs":"1","base":"1","solo_ms":900,"base_ms":[800]}}],"base_check":"check-tests.sh","main_red_scenarios":["009-red.sh"],"base":"{BASE}","candidate":"{CAND}"}}"#
@@ -640,114 +553,53 @@ fn cannot_judge_full_with_jsonl_exact_bytes_exit_6() {
 fn cannot_judge_bad_jsonl_and_missing_file_exit_2() {
     let tmp = TempDir::new("cannot-bad");
     let bad = tmp.write_str("bad.jsonl", "{not json}\n");
-    let out = run(&[
-        "emit-verdict",
+    let out = run_emit_pairs(
         "cannot-judge",
-        "--base",
-        BASE,
-        "--candidate",
-        CAND,
-        "--scenario",
-        "s.sh",
-        "--runs",
-        "2",
-        "--load-sensitive-file",
-        bad.to_str().unwrap(),
-    ]);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid load-sensitive JSON"));
+        &[
+            ("--scenario", "s.sh"),
+            ("--runs", "2"),
+            ("--load-sensitive-file", bad.to_str().unwrap()),
+        ],
+    );
+    assert_exit(&out, 2);
+    assert_stderr_contains(&out, "invalid load-sensitive JSON");
 
     let missing = tmp.path("missing.jsonl");
-    let out = run(&[
-        "emit-verdict",
+    let out = run_emit_pairs(
         "cannot-judge",
-        "--base",
-        BASE,
-        "--candidate",
-        CAND,
-        "--scenario",
-        "s.sh",
-        "--runs",
-        "2",
-        "--load-sensitive-file",
-        missing.to_str().unwrap(),
-    ]);
-    assert_eq!(out.status.code(), Some(2));
-}
-
-#[test]
-fn no_room_slot_shape_exact_bytes_exit_5() {
-    let out = run(&[
-        "emit-verdict",
-        "no-room",
-        "--base",
-        BASE,
-        "--candidate",
-        CAND,
-        "--check",
-        "host scenario slot",
-        "--waited-ms",
-        "30000",
-        "--budget",
-        "60000",
-        "--scenario",
-        "007-slot.sh",
-    ]);
-    assert_eq!(
-        out.status.code(),
-        Some(5),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+        &[
+            ("--scenario", "s.sh"),
+            ("--runs", "2"),
+            ("--load-sensitive-file", missing.to_str().unwrap()),
+        ],
     );
-    assert_json_line(
-        &out,
-        &format!(
-            r#"{{"v":1,"no_room":true,"check":"host scenario slot","waited_ms":30000,"budget":60000,"scenario":"007-slot.sh","base":"{BASE}","candidate":"{CAND}"}}"#
-        ),
-    );
+    assert_exit(&out, 2);
 }
 
 #[test]
 fn no_room_disk_fields_order_and_usage_errors() {
-    let out = run(&[
-        "emit-verdict",
+    let out = run_emit_pairs(
         "no-room",
-        "--base",
-        BASE,
-        "--candidate",
-        CAND,
-        "--free-kb",
-        "1024",
-        "--min-gb",
-        "20",
-        "--tmpdir",
-        "/var/tmp/spawn",
-    ]);
-    assert_eq!(out.status.code(), Some(5));
+        &[
+            ("--free-kb", "1024"),
+            ("--min-gb", "20"),
+            ("--tmpdir", "/var/tmp/spawn"),
+        ],
+    );
+    assert_exit(&out, 5);
     assert_json_line(
         &out,
-        &format!(
-            r#"{{"v":1,"no_room":true,"free_kb":1024,"min_gb":20,"tmpdir":"/var/tmp/spawn","base":"{BASE}","candidate":"{CAND}"}}"#
-        ),
+        &v1_line(r#""no_room":true,"free_kb":1024,"min_gb":20,"tmpdir":"/var/tmp/spawn""#),
     );
 
     // Every kind requires base+candidate at the CLI boundary (the disk-only
-    // preflight line stays shell-produced in gate.sh).
-    let out = run(&["emit-verdict", "no-room", "--free-kb", "1"]);
-    assert_eq!(out.status.code(), Some(2));
+    // preflight line stays shell-produced in gate.sh). This invocation
+    // deliberately omits them and must fail at the boundary with rc2.
+    assert_exit(&run(&["emit-verdict", "no-room", "--free-kb", "1"]), 2);
 
     // Non-numeric u64 flags.
-    let out = run(&[
-        "emit-verdict",
-        "no-room",
-        "--base",
-        BASE,
-        "--candidate",
-        CAND,
-        "--waited-ms",
-        "soon",
-    ]);
-    assert_eq!(out.status.code(), Some(2));
+    let out = run_emit_pairs("no-room", &[("--waited-ms", "soon")]);
+    assert_exit(&out, 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -759,22 +611,8 @@ fn out_flag_writes_atomic_file_byte_identical_to_stdout() {
     let tmp = TempDir::new("out-flag");
     let verdict_path = tmp.path("verdict.json");
 
-    let out = run(&[
-        "emit-verdict",
-        "accepted",
-        "--base",
-        BASE,
-        "--candidate",
-        CAND,
-        "--out",
-        verdict_path.to_str().unwrap(),
-    ]);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let out = run_emit_pairs("accepted", &[("--out", verdict_path.to_str().unwrap())]);
+    assert_exit(&out, 0);
 
     let file_bytes = fs::read(&verdict_path).expect("verdict file written");
     assert_eq!(
@@ -797,38 +635,22 @@ fn spawn_gate_verdict_env_is_destination_and_out_flag_wins() {
     let flag_path = tmp.path("flag-verdict.json");
 
     // No --out: SPAWN_GATE_VERDICT receives the line.
-    let out = run_env(
-        &[
-            "emit-verdict",
-            "rejected",
-            "--base",
-            BASE,
-            "--candidate",
-            CAND,
-            "--reason",
-            SENTINEL,
-        ],
+    let out = run_emit_pairs_env(
+        "rejected",
+        &[("--reason", SENTINEL)],
         &[("SPAWN_GATE_VERDICT", env_path.to_str().unwrap())],
     );
-    assert_eq!(out.status.code(), Some(0));
+    assert_exit(&out, 0);
     assert!(env_path.exists(), "env destination must be written");
     assert_eq!(fs::read(&env_path).unwrap(), out.stdout);
 
     // Explicit --out overrides the environment.
-    let out = run_env(
-        &[
-            "emit-verdict",
-            "accepted",
-            "--base",
-            BASE,
-            "--candidate",
-            CAND,
-            "--out",
-            flag_path.to_str().unwrap(),
-        ],
+    let out = run_emit_pairs_env(
+        "accepted",
+        &[("--out", flag_path.to_str().unwrap())],
         &[("SPAWN_GATE_VERDICT", env_path.to_str().unwrap())],
     );
-    assert_eq!(out.status.code(), Some(0));
+    assert_exit(&out, 0);
     assert!(flag_path.exists());
     assert_eq!(fs::read(&flag_path).unwrap(), out.stdout);
     // The env path keeps the previous rejected line untouched.
@@ -842,28 +664,20 @@ fn out_write_failure_exits_3_but_still_prints_fact_line() {
     let tmp = TempDir::new("out-bad");
     let bad_out = tmp.path("no-such-dir").join("verdict.json");
 
-    let out = run(&[
-        "emit-verdict",
+    let out = run_emit_pairs(
         "host-fault",
-        "--base",
-        BASE,
-        "--candidate",
-        CAND,
-        "--scenario",
-        "s.sh",
-        "--on",
-        "base",
-        "--runs",
-        "1",
-        "--reason",
-        "fault",
-        "--out",
-        bad_out.to_str().unwrap(),
-    ]);
+        &[
+            ("--scenario", "s.sh"),
+            ("--on", "base"),
+            ("--runs", "1"),
+            ("--reason", "fault"),
+            ("--out", bad_out.to_str().unwrap()),
+        ],
+    );
     // P1-2: a failed verdict write is infrastructure rc3, never the fact's
     // own exit 6 (and never 0, which would let spawn-cli read a stale file).
-    assert_eq!(out.status.code(), Some(3));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot write verdict"));
+    assert_exit(&out, 3);
+    assert_stderr_contains(&out, "cannot write verdict");
     // The fact line is still framed on stdout for diagnostics.
     assert!(out.stdout.starts_with(b"{\"v\":1,\"host_fault\":true"));
     // Nothing was written at the bad destination.
@@ -877,19 +691,13 @@ fn verdict_env_destination_write_failure_exits_3() {
 
     // `SPAWN_GATE_VERDICT` is the destination the shell exports and
     // spawn-cli reads; an unwritable parent must fail closed with rc3.
-    let out = run_env(
-        &[
-            "emit-verdict",
-            "accepted",
-            "--base",
-            BASE,
-            "--candidate",
-            CAND,
-        ],
+    let out = run_emit_pairs_env(
+        "accepted",
+        &[],
         &[("SPAWN_GATE_VERDICT", bad_env.to_str().unwrap())],
     );
-    assert_eq!(out.status.code(), Some(3));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot write verdict"));
+    assert_exit(&out, 3);
+    assert_stderr_contains(&out, "cannot write verdict");
     assert!(out.stdout.starts_with(b"{\"v\":1,\"verdict\":\"accepted\""));
     assert!(!bad_env.exists());
 }
@@ -900,81 +708,36 @@ fn verdict_out_is_an_existing_directory_exits_3() {
     let dir_dest = tmp.path("is-a-dir");
     fs::create_dir_all(&dir_dest).unwrap();
 
-    let out = run(&[
-        "emit-verdict",
-        "accepted",
-        "--base",
-        BASE,
-        "--candidate",
-        CAND,
-        "--out",
-        dir_dest.to_str().unwrap(),
-    ]);
-    assert_eq!(out.status.code(), Some(3));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot write verdict"));
+    let out = run_emit_pairs("accepted", &[("--out", dir_dest.to_str().unwrap())]);
+    assert_exit(&out, 3);
+    assert_stderr_contains(&out, "cannot write verdict");
 }
 
 #[test]
 fn emit_argument_errors_exit_2() {
-    // No kind.
-    let out = run(&["emit-verdict"]);
-    assert_eq!(out.status.code(), Some(2));
-
-    // Unknown kind.
-    let out = run(&["emit-verdict", "bogus", "--base", BASE, "--candidate", CAND]);
-    assert_eq!(out.status.code(), Some(2));
-
-    // Unknown flag.
-    let out = run(&[
-        "emit-verdict",
-        "accepted",
-        "--base",
-        BASE,
-        "--candidate",
-        CAND,
-        "--nope",
-        "x",
-    ]);
-    assert_eq!(out.status.code(), Some(2));
-
-    // Flag without value.
-    let out = run(&["emit-verdict", "accepted", "--base"]);
-    assert_eq!(out.status.code(), Some(2));
-
-    // Accepted missing --candidate.
-    let out = run(&["emit-verdict", "accepted", "--base", BASE]);
-    assert_eq!(out.status.code(), Some(2));
-
-    // Host-fault missing required --reason.
-    let out = run(&[
-        "emit-verdict",
-        "host-fault",
-        "--base",
-        BASE,
-        "--candidate",
-        CAND,
-        "--scenario",
-        "s",
-        "--on",
-        "base",
-        "--runs",
-        "1",
-    ]);
-    assert_eq!(out.status.code(), Some(2));
-
-    // Missing list file.
     let tmp = TempDir::new("emit-missing-list");
-    let out = run(&[
-        "emit-verdict",
-        "accepted",
-        "--base",
-        BASE,
-        "--candidate",
-        CAND,
-        "--passed-file",
-        tmp.path("absent.list").to_str().unwrap(),
-    ]);
-    assert_eq!(out.status.code(), Some(2));
+    let absent_path = tmp.path("absent.list");
+    let absent_list = absent_path.to_str().unwrap();
+
+    // Every row is one CLI boundary violation; each invocation must fail
+    // with the usage-error exit code 2 before any verdict is emitted. The
+    // argv is kept raw here because several rows omit required values.
+    assert_usage_error_rows! {
+        // No kind.
+        ( &["emit-verdict"] )
+        // Unknown kind.
+        ( &["emit-verdict", "bogus", "--base", BASE, "--candidate", CAND] )
+        // Unknown flag.
+        ( &["emit-verdict", "accepted", "--base", BASE, "--candidate", CAND, "--nope", "x"] )
+        // Flag without value.
+        ( &["emit-verdict", "accepted", "--base"] )
+        // Accepted missing --candidate.
+        ( &["emit-verdict", "accepted", "--base", BASE] )
+        // Host-fault missing required --reason.
+        ( &["emit-verdict", "host-fault", "--base", BASE, "--candidate", CAND, "--scenario", "s", "--on", "base", "--runs", "1"] )
+        // Missing list file.
+        ( &["emit-verdict", "accepted", "--base", BASE, "--candidate", CAND, "--passed-file", absent_list] )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -983,49 +746,34 @@ fn emit_argument_errors_exit_2() {
 
 #[test]
 fn load_sensitive_record_exact_line_and_escaping() {
-    let out = run(&[
+    let out = run_cli_pairs(
         "load-sensitive-record",
-        "--scenario",
-        "002-load.sh",
-        "--runs",
-        "loaded at 2 jobs at a time; 1 solo alone",
-        "--base",
-        "base runs 2",
-        "--solo-ms",
-        "1234",
-        "--base-ms",
-        "1000,1100",
-    ]);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+        &[
+            ("--scenario", "002-load.sh"),
+            ("--runs", "loaded at 2 jobs at a time; 1 solo alone"),
+            ("--base", "base runs 2"),
+            ("--solo-ms", "1234"),
+            ("--base-ms", "1000,1100"),
+        ],
     );
-    assert_eq!(
-        out.stdout,
-        br#"{"scenario":"002-load.sh","runs":"loaded at 2 jobs at a time; 1 solo alone","base":"base runs 2","solo_ms":1234,"base_ms":[1000,1100]}"#
-            .iter()
-            .chain(std::iter::once(&b'\n'))
-            .copied()
-            .collect::<Vec<u8>>()
+    assert_exit(&out, 0);
+    assert_raw_json_line(
+        &out,
+        br#"{"scenario":"002-load.sh","runs":"loaded at 2 jobs at a time; 1 solo alone","base":"base runs 2","solo_ms":1234,"base_ms":[1000,1100]}"#,
     );
 
     // Empty --base-ms yields an empty array; a quoted scenario is escaped.
-    let out = run(&[
+    let out = run_cli_pairs(
         "load-sensitive-record",
-        "--scenario",
-        "a\"b",
-        "--runs",
-        "1",
-        "--base",
-        "",
-        "--solo-ms",
-        "0",
-        "--base-ms",
-        "",
-    ]);
-    assert_eq!(out.status.code(), Some(0));
+        &[
+            ("--scenario", "a\"b"),
+            ("--runs", "1"),
+            ("--base", ""),
+            ("--solo-ms", "0"),
+            ("--base-ms", ""),
+        ],
+    );
+    assert_exit(&out, 0);
     assert_eq!(
         out.stdout,
         b"{\"scenario\":\"a\\\"b\",\"runs\":\"1\",\"base\":\"\",\"solo_ms\":0,\"base_ms\":[]}\n"
@@ -1034,61 +782,17 @@ fn load_sensitive_record_exact_line_and_escaping() {
 
 #[test]
 fn load_sensitive_record_argument_errors_exit_2() {
-    let out = run(&["load-sensitive-record"]);
-    assert_eq!(out.status.code(), Some(2));
-
-    let out = run(&[
-        "load-sensitive-record",
-        "--scenario",
-        "s.sh",
-        "--runs",
-        "1",
-        "--base",
-        "1",
-        "--solo-ms",
-        "fast",
-    ]);
-    assert_eq!(out.status.code(), Some(2));
-
-    let out = run(&[
-        "load-sensitive-record",
-        "--scenario",
-        "s.sh",
-        "--runs",
-        "1",
-        "--base",
-        "1",
-        "--solo-ms",
-        "10",
-        "--base-ms",
-        "1,x",
-    ]);
-    assert_eq!(out.status.code(), Some(2));
-
-    let out = run(&[
-        "load-sensitive-record",
-        "--scenario",
-        "s.sh",
-        "--runs",
-        "1",
-        "--base",
-        "1",
-        "--solo-ms",
-        "10",
-        "--unknown",
-        "x",
-    ]);
-    assert_eq!(out.status.code(), Some(2));
-
-    // Missing required --solo-ms.
-    let out = run(&[
-        "load-sensitive-record",
-        "--scenario",
-        "s.sh",
-        "--runs",
-        "1",
-        "--base",
-        "1",
-    ]);
-    assert_eq!(out.status.code(), Some(2));
+    // Raw argv rows: each is one malformed `load-sensitive-record` invocation
+    // that must hit the usage-error exit code 2.
+    assert_usage_error_rows! {
+        ( &["load-sensitive-record"] )
+        // Non-numeric --solo-ms.
+        ( &["load-sensitive-record", "--scenario", "s.sh", "--runs", "1", "--base", "1", "--solo-ms", "fast"] )
+        // Non-numeric entry in --base-ms.
+        ( &["load-sensitive-record", "--scenario", "s.sh", "--runs", "1", "--base", "1", "--solo-ms", "10", "--base-ms", "1,x"] )
+        // Unknown flag.
+        ( &["load-sensitive-record", "--scenario", "s.sh", "--runs", "1", "--base", "1", "--solo-ms", "10", "--unknown", "x"] )
+        // Missing required --solo-ms.
+        ( &["load-sensitive-record", "--scenario", "s.sh", "--runs", "1", "--base", "1"] )
+    }
 }
