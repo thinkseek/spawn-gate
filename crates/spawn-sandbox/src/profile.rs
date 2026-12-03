@@ -857,7 +857,9 @@ pub fn default_fhs_roots() -> Vec<PathBuf> {
 ///
 /// Returns [`SandboxError::InvalidPath`] when any root is empty, relative,
 /// contains a NUL byte, or contains a lexical `..` component.
-pub(crate) fn fhs_read_only_mounts_for(fhs_roots: &[PathBuf]) -> Result<Vec<MountSpec>, SandboxError> {
+pub(crate) fn fhs_read_only_mounts_for(
+    fhs_roots: &[PathBuf],
+) -> Result<Vec<MountSpec>, SandboxError> {
     fhs_roots
         .iter()
         .map(|root| {
@@ -868,12 +870,6 @@ pub(crate) fn fhs_read_only_mounts_for(fhs_roots: &[PathBuf]) -> Result<Vec<Moun
             })
         })
         .collect()
-}
-
-/// The production default FHS read-only mount set.
-pub(crate) fn fhs_read_only_mounts() -> Vec<MountSpec> {
-    fhs_read_only_mounts_for(&default_fhs_roots())
-        .expect("DEFAULT_FHS_ROOTS are absolute, NUL-free, `..`-free paths")
 }
 
 /// Lexically normalize an absolute sandbox path without touching the filesystem.

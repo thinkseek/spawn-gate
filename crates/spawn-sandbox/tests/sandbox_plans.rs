@@ -572,20 +572,242 @@ impl Drop for TempMaskFile {
     }
 }
 
+/// The eight FHS root directory names (relative to a synthetic root's `fhs/`
+/// directory), in the exact production order of
+/// [`spawn_sandbox::DEFAULT_FHS_ROOTS`].
+const SYNTH_FHS_NAMES: &[&str] = &[
+    "usr", "bin", "sbin", "lib", "lib64", "lib32", "libx32", "etc",
+];
+
+/// A controlled, fully host-independent FHS + home + workspace tree for gate
+/// profile planning tests.
+///
+/// The production gate presets bind the eight real FHS roots (`/usr`, `/etc`,
+/// …) and the planner recursively audits every mounted tree for Unix sockets
+/// and unreadable directories. On polluted hosts those real trees contain
+/// root-owned `0711` agent directories (for example `/usr/local/tao/agent`)
+/// that the unprivileged test user cannot read, so planning correctly fails
+/// closed with EACCES — which is the production security behavior, not a
+/// planner bug. Tests that assert argv shape therefore build profiles against
+/// a synthetic tree where every root is a small controlled directory. The
+/// genuine permission-denied fail-closed path is exercised separately with a
+/// dedicated [`SynthFhs`] carrying an explicit `chmod 0111` child
+/// (see `gate_build_synthetic_fhs_unreadable_0111_dir_fails_closed`).
+struct SynthFhs {
+    root: PathBuf,
+}
+
+impl SynthFhs {
+    /// Create a fresh unique synthetic tree under the OS temp directory.
+    fn fresh(label: &str) -> Self {
+        let ordinal = R2_SCRATCH_NEXT.fetch_add(1, Ordering::Relaxed);
+        let temp_root =
+            std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        let root = temp_root.join(format!(
+            "spawn-gate-synth-fhs-{label}-{}-{ordinal}",
+            std::process::id()
+        ));
+        let synth = Self { root };
+        for dir in synth.all_dirs() {
+            std::fs::create_dir_all(&dir).expect("create synthetic FHS directory");
+        }
+        synth
+    }
+
+    /// The process-shared, idempotent fixture tree backing
+    /// [`gate_build_fixture`]. A stable path is reused across tests and test
+    /// runs; the tree contains only empty controlled directories.
+    fn shared() -> &'static SynthFhs {
+        static SHARED: std::sync::OnceLock<SynthFhs> = std::sync::OnceLock::new();
+        SHARED.get_or_init(|| {
+            let temp_root = std::fs::canonicalize(std::env::temp_dir())
+                .unwrap_or_else(|_| std::env::temp_dir());
+            let synth = SynthFhs {
+                root: temp_root.join("spawn-gate-sandbox-plans-shared-fhs"),
+            };
+            for dir in synth.all_dirs() {
+                std::fs::create_dir_all(&dir).expect("create shared synthetic FHS directory");
+            }
+            synth
+        })
+    }
+
+    fn all_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = SYNTH_FHS_NAMES
+            .iter()
+            .map(|name| self.fhs_root(name))
+            .collect();
+        dirs.push(self.home());
+        dirs.push(self.registry());
+        dirs.push(self.rustup());
+        dirs.push(self.work());
+        dirs
+    }
+
+    fn fhs_root(&self, name: &str) -> PathBuf {
+        self.root.join("fhs").join(name)
+    }
+
+    /// The eight synthetic FHS root paths in production order.
+    fn roots(&self) -> Vec<PathBuf> {
+        SYNTH_FHS_NAMES
+            .iter()
+            .map(|name| self.fhs_root(name))
+            .collect()
+    }
+
+    fn home(&self) -> PathBuf {
+        self.root.join("home").join("owner")
+    }
+
+    fn registry(&self) -> PathBuf {
+        self.home().join(".cargo").join("registry")
+    }
+
+    fn rustup(&self) -> PathBuf {
+        self.home().join(".rustup")
+    }
+
+    fn work(&self) -> PathBuf {
+        self.root.join("work").join("candidate")
+    }
+
+    /// Build a gate-build profile against this synthetic tree.
+    fn gate_build_profile(&self, command: Vec<String>) -> SandboxProfile {
+        SandboxProfile::gate_build_with_fhs(
+            &self.roots(),
+            &self.work(),
+            &self.home(),
+            &[],
+            &self.registry(),
+            &self.rustup(),
+            command,
+        )
+        .expect("synthetic gate build profile")
+    }
+
+    /// Build a gate-scenario profile against this synthetic tree.
+    fn gate_scenario_profile(
+        &self,
+        pg_socket: Option<&Path>,
+        delegate_cgroup_subtree: Option<String>,
+        command: Vec<String>,
+    ) -> SandboxProfile {
+        SandboxProfile::gate_scenario_with_fhs(
+            &self.roots(),
+            &self.work(),
+            &self.home(),
+            &[],
+            pg_socket,
+            delegate_cgroup_subtree,
+            command,
+        )
+        .expect("synthetic gate scenario profile")
+    }
+}
+
+impl Drop for SynthFhs {
+    fn drop(&mut self) {
+        // Restore search/read bits on any mode-restricted child so the tree
+        // can be removed; the dedicated 0111 test also installs its own guard.
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Restores `0o755` permissions on a path when dropped, so a `chmod 0111`
+/// fixture child never blocks [`SynthFhs`] tree removal.
+#[cfg(unix)]
+struct ModeRestore<'a> {
+    path: &'a Path,
+}
+
+#[cfg(unix)]
+impl Drop for ModeRestore<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(self.path, PermissionsExt::from_mode(0o755));
+    }
+}
+
 fn gate_build_fixture() -> SandboxProfile {
-    SandboxProfile::gate_build(
+    SynthFhs::shared().gate_build_profile(vec!["cargo".into(), "test".into(), "--workspace".into()])
+}
+
+/// Pin the PRODUCTION default FHS contract without walking the host trees:
+/// the public default roots are exactly the eight canonical FHS paths and the
+/// default gate-build profile emits them as same-path `--ro-bind-try` triples
+/// through the pure argv emitter (no filesystem audit).
+#[test]
+fn gate_build_default_fhs_roots_match_canonical_eight_and_emit_triples() {
+    assert_eq!(
+        spawn_sandbox::DEFAULT_FHS_ROOTS,
+        [
+            "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32", "/etc",
+        ]
+    );
+    let profile = SandboxProfile::gate_build(
         Path::new("/tmp/gate/candidate"),
         Path::new("/home/owner"),
         &[],
         Path::new("/home/owner/.cargo/registry"),
         Path::new("/home/owner/.rustup"),
-        vec!["cargo".into(), "test".into(), "--workspace".into()],
+        vec!["cargo".into(), "test".into()],
     )
-    .expect("gate build profile")
+    .expect("default gate build profile");
+    let mut args: Vec<OsString> = Vec::new();
+    spawn_sandbox::emit_mount_args_os(&profile.mounts, &mut args).expect("emit default mount args");
+    for root in spawn_sandbox::default_fhs_roots() {
+        let root_s = root.to_string_lossy().into_owned();
+        assert!(
+            triple_index(&args, "--ro-bind-try", &root_s, &root_s).is_some(),
+            "default FHS root {root_s} must emit --ro-bind-try {root_s} {root_s}"
+        );
+    }
+    assert!(
+        !args
+            .windows(3)
+            .any(|w| window_eq(w, &["--ro-bind", "/", "/"])),
+        "default profile must not carry a wholesale `--ro-bind / /`: {:?}",
+        os_strings(&args)
+    );
+}
+
+/// The security-critical fail-closed permission check is preserved and tested
+/// on a CONTROLLED tree: a synthetic FHS root containing a `chmod 0111`
+/// directory (searchable but unreadable by the unprivileged test user) makes
+/// the plan-time recursive audit fail with the EACCES diagnostic instead of
+/// silently skipping the tree.
+#[cfg(unix)]
+#[test]
+fn gate_build_synthetic_fhs_unreadable_0111_dir_fails_closed() {
+    let fhs = SynthFhs::fresh("unreadable-0111");
+    let denied = fhs.fhs_root("etc").join("agent-boundary-denied");
+    std::fs::create_dir_all(&denied).expect("create denied dir");
+    std::fs::set_permissions(&denied, PermissionsExt::from_mode(0o111))
+        .expect("chmod 0111 denied dir");
+    // Restore permissions before the temp tree is removed even on assertion
+    // failure.
+    let _restore = ModeRestore { path: &denied };
+
+    let profile = fhs.gate_build_profile(vec!["cargo".into(), "test".into()]);
+    let backend = BwrapBackend::default();
+    let err = backend
+        .plan(&profile)
+        .expect_err("an unreadable FHS subtree must fail the plan closed");
+    let detail = err.to_string();
+    assert!(
+        detail.contains("permission denied") || detail.contains("Permission denied"),
+        "expected an EACCES permission-denied audit error, got: {detail}"
+    );
+    assert!(
+        detail.contains(&denied.display().to_string()),
+        "error must name the controlled unreadable directory `{}`: {detail}",
+        denied.display()
+    );
 }
 
 #[test]
 fn gate_build_and_scenario_compile_deterministic_bwrap_plans() {
+    let fhs = SynthFhs::shared();
     let profile = gate_build_fixture();
     let backend = BwrapBackend::default();
     let plan = backend.plan(&profile).expect("gate build plan");
@@ -600,13 +822,16 @@ fn gate_build_and_scenario_compile_deterministic_bwrap_plans() {
         plan.argv
     );
     // P1-2 (Codex R3): the wholesale `RoBind { /, / }` is replaced by the
-    // eight immutable FHS roots as `--ro-bind-try` mounts.
-    for root in [
-        "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32", "/etc",
-    ] {
+    // eight immutable FHS roots as `--ro-bind-try` mounts. In this
+    // host-independent fixture the roots are the controlled synthetic trees
+    // (same order and same-path shape as the production DEFAULT_FHS_ROOTS;
+    // the production literal contract is pinned by
+    // `gate_build_default_fhs_roots_match_canonical_eight_and_emit_triples`).
+    for root in fhs.roots() {
+        let root_s = root.to_string_lossy().into_owned();
         assert!(
-            triple_index(&plan.argv, "--ro-bind-try", root, root).is_some(),
-            "FHS root {root} must be emitted as --ro-bind-try {root} {root}"
+            triple_index(&plan.argv, "--ro-bind-try", &root_s, &root_s).is_some(),
+            "FHS root {root_s} must be emitted as --ro-bind-try {root_s} {root_s}"
         );
     }
     assert!(
@@ -619,13 +844,9 @@ fn gate_build_and_scenario_compile_deterministic_bwrap_plans() {
     );
     // The synthetic fixture carries no MaskFile/UnixSocket pins.
     assert!(plan.pinned_mounts.is_empty());
-    let tree_bind = triple_index(
-        &plan.argv,
-        "--bind",
-        "/tmp/gate/candidate",
-        "/tmp/gate/candidate",
-    )
-    .expect("workspace rw bind emitted");
+    let work_s = fhs.work().to_string_lossy().into_owned();
+    let tree_bind =
+        triple_index(&plan.argv, "--bind", &work_s, &work_s).expect("workspace rw bind emitted");
     assert!(
         tree_bind > pair_index(&plan.argv, "--tmpfs", "/tmp").unwrap(),
         "workspace subdir bind must stack after the /tmp tmpfs shield"
@@ -633,7 +854,8 @@ fn gate_build_and_scenario_compile_deterministic_bwrap_plans() {
 
     // P1-2/R2: all four runtime-directory shields are emitted before the home
     // shield and every later sub-path bind. Order: /tmp, /var/tmp, /run,
-    // /var/run, then the host home tmpfs.
+    // /var/run, then the host home tmpfs. Shield destinations are the fixed
+    // production FHS/runtime paths regardless of the synthetic root layout.
     let tmp_shield = pair_index(&plan.argv, "--tmpfs", "/tmp").expect("/tmp shield");
     let var_tmp_shield = pair_index(&plan.argv, "--tmpfs", "/var/tmp").expect("/var/tmp shield");
     let run_shield = pair_index(&plan.argv, "--tmpfs", "/run").expect("/run shield");
@@ -644,23 +866,20 @@ fn gate_build_and_scenario_compile_deterministic_bwrap_plans() {
 
     // P1-2: the host home is shielded with a tmpfs before the toolchain
     // read-only binds are stacked on top, and HOME is the private sandbox home.
-    let shield =
-        pair_index(&plan.argv, "--tmpfs", "/home/owner").expect("home tmpfs shield emitted");
+    let home_s = fhs.home().to_string_lossy().into_owned();
+    let shield = pair_index(&plan.argv, "--tmpfs", &home_s).expect("home tmpfs shield emitted");
     assert!(
         var_run_shield < shield,
         "runtime shields must precede the home shield"
     );
-    let rustup_bind = triple_index(
-        &plan.argv,
-        "--ro-bind",
-        "/home/owner/.rustup",
-        "/home/owner/.rustup",
-    )
-    .expect("rustup read-only bind emitted");
+    let rustup_s = fhs.rustup().to_string_lossy().into_owned();
+    let rustup_bind = triple_index(&plan.argv, "--ro-bind", &rustup_s, &rustup_s)
+        .expect("rustup read-only bind emitted");
+    let registry_src_s = fhs.registry().to_string_lossy().into_owned();
     let registry_bind = triple_index(
         &plan.argv,
         "--ro-bind",
-        "/home/owner/.cargo/registry",
+        &registry_src_s,
         "/tmp/cargo-home/registry",
     )
     .expect("cargo registry bind emitted");
@@ -690,15 +909,9 @@ fn gate_scenario_stacks_runtime_shields_before_limited_systemd_scope() {
     // everywhere; the scenario happy path carries mutated memory/CPU/PID
     // limits instead and the planner renders exact systemd properties with
     // no `Delegate=yes`.
-    let mut scenario = SandboxProfile::gate_scenario(
-        Path::new("/tmp/gate/candidate"),
-        Path::new("/home/owner"),
-        &[],
-        None,
-        None,
-        vec!["sh".into(), "rsi/scenarios/029.sh".into()],
-    )
-    .expect("gate scenario profile");
+    let fhs = SynthFhs::fresh("scenario-shields");
+    let mut scenario =
+        fhs.gate_scenario_profile(None, None, vec!["sh".into(), "rsi/scenarios/029.sh".into()]);
     scenario.limits = ResourceLimits {
         memory_max_bytes: Some(512 * 1024 * 1024),
         cpu_quota_us: Some((12_340, 100_000)),
@@ -750,18 +963,15 @@ fn gate_scenario_stacks_runtime_shields_before_limited_systemd_scope() {
     let s_run_shield = pair_index(&s_plan.argv, "--tmpfs", "/run").expect("/run shield");
     let s_var_run_shield =
         pair_index(&s_plan.argv, "--tmpfs", "/var/run").expect("/var/run shield");
-    let s_shield = pair_index(&s_plan.argv, "--tmpfs", "/home/owner").expect("home shield");
+    let home_s = fhs.home().to_string_lossy().into_owned();
+    let s_shield = pair_index(&s_plan.argv, "--tmpfs", &home_s).expect("home shield");
     assert!(s_tmp_shield < s_var_tmp_shield);
     assert!(s_var_tmp_shield < s_run_shield);
     assert!(s_run_shield < s_var_run_shield);
     assert!(s_var_run_shield < s_shield);
-    let ws_bind = triple_index(
-        &s_plan.argv,
-        "--bind",
-        "/tmp/gate/candidate",
-        "/tmp/gate/candidate",
-    )
-    .expect("workspace rw bind emitted");
+    let work_s = fhs.work().to_string_lossy().into_owned();
+    let ws_bind =
+        triple_index(&s_plan.argv, "--bind", &work_s, &work_s).expect("workspace rw bind emitted");
     assert!(
         s_tmp_shield < ws_bind,
         "workspace bind stacks after /tmp shield"
@@ -1077,8 +1287,12 @@ fn p1_2_home_tmpfs_shield_precedes_approved_toolchain_binds() {
     for dir in [&host_home, &tree, &approved_extra, &rustup, &registry] {
         std::fs::create_dir_all(dir).expect("create fixture dir");
     }
+    // Host-independent FHS roots (the test's own home/toolchain tree above
+    // stays the coordinate under assertion).
+    let fhs = SynthFhs::fresh("p1-2-home-fhs");
 
-    let profile = SandboxProfile::gate_build(
+    let profile = SandboxProfile::gate_build_with_fhs(
+        &fhs.roots(),
         &tree,
         &host_home,
         std::slice::from_ref(&approved_extra),
@@ -1121,7 +1335,8 @@ fn p1_2_home_tmpfs_shield_precedes_approved_toolchain_binds() {
     );
 
     // Scenario constructor applies the same shield contract.
-    let scenario = SandboxProfile::gate_scenario(
+    let scenario = SandboxProfile::gate_scenario_with_fhs(
+        &fhs.roots(),
         &tree,
         &host_home,
         std::slice::from_ref(&approved_extra),
@@ -2528,15 +2743,12 @@ fn r3_p1_2_socket_in_mounted_tree_rejected_but_later_tmpfs_covers() {
 #[test]
 fn r3_p1_3_real_pg_socket_pin_verifies_and_build_command() {
     let sock = TempUnixSocket::new("r3-pg-pin");
-    let scenario = SandboxProfile::gate_scenario(
-        Path::new("/tmp/gate/candidate"),
-        Path::new("/home/owner"),
-        &[],
+    let fhs = SynthFhs::fresh("r3-pg-pin-fhs");
+    let scenario = fhs.gate_scenario_profile(
         Some(sock.path()),
         None,
         vec!["sh".into(), "-c".into(), "true".into()],
-    )
-    .expect("gate scenario with a real PostgreSQL-style socket");
+    );
     let plan = BwrapBackend::default()
         .plan(&scenario)
         .expect("scenario plan with identity-pinned socket");
@@ -2671,15 +2883,8 @@ fn r3_p1_4_mask_inode_swap_fails_verify_and_build_command() {
 #[test]
 fn r3_p1_4_socket_inode_swap_fails_verify() {
     let mut sock = TempUnixSocket::new("r3-sock-swap");
-    let scenario = SandboxProfile::gate_scenario(
-        Path::new("/tmp/gate/candidate"),
-        Path::new("/home/owner"),
-        &[],
-        Some(sock.path()),
-        None,
-        vec!["sh".into()],
-    )
-    .expect("scenario with a pinned socket");
+    let fhs = SynthFhs::fresh("r3-sock-swap-fhs");
+    let scenario = fhs.gate_scenario_profile(Some(sock.path()), None, vec!["sh".into()]);
     let plan = BwrapBackend::default()
         .plan(&scenario)
         .expect("socket plan with pin");
@@ -3548,8 +3753,12 @@ fn r4_p2_3_gate_build_preserves_non_utf8_rustup_home_bytes() {
     let raw_name = OsString::from_vec(b"rustup-\xff".to_vec());
     let raw_rustup = root.join(PathBuf::from(raw_name));
     std::fs::create_dir_all(&raw_rustup).expect("raw-byte rustup home directory");
+    // Controlled synthetic FHS roots keep the recursive audit host-independent;
+    // the raw-byte rustup coordinate under test is unchanged.
+    let fhs = SynthFhs::fresh("r4-p2-3-fhs");
 
-    let profile = SandboxProfile::gate_build(
+    let profile = SandboxProfile::gate_build_with_fhs(
+        &fhs.roots(),
         Path::new("/tmp/gate/candidate"),
         Path::new("/home/owner"),
         &[],
@@ -4839,10 +5048,23 @@ fn r5_p1_5_canonical_same_path_etc_robind_try_is_the_only_exempt_shape() {
     // Codex R5 P1-5 positive: the narrow exemption is exactly
     // RoBind/RoBindTry with normalized src == dst equal to one of the eight
     // FHS roots. The canonical same-path `/etc` RoBindTry plans and produces
-    // NO AuditedDir record (the FHS root is still socket-walked but not
-    // launch-recorded); the `--ro-bind-try /etc /etc` words are emitted.
+    // NO AuditedDir record (the FHS root is still socket-walked when masking
+    // is on, but not launch-recorded); the `--ro-bind-try /etc /etc` words
+    // are emitted.
+    //
+    // Hermetic split: the exhaustive shape truth table (all eight roots,
+    // RoBind/RoBindTry vs RwBind/relocated/non-FHS look-alikes) lives in the
+    // `fhs_canonical_same_path_exempt_truth_table` unit test in bwrap.rs,
+    // because the predicate is keyed on the literal canonical host paths.
+    // This integration test pins the plan-level consequence with the socket
+    // mask OFF so the real host `/etc` tree is never recursively walked: on
+    // polluted verification hosts a searchable-but-unreadable `/etc` child
+    // correctly fails the strict EACCES dot-probe (that fail-closed path is
+    // covered by `gate_build_synthetic_fhs_unreadable_0111_dir_fails_closed`
+    // and the r5/r6 audit matrices). With masking off a GateBuild profile
+    // still classifies and records every NON-exempt generic bind.
     let root = r2_scratch("r5-p1-5-etc-exempt");
-    let profile = r5_gate_profile(
+    let profile = r6_gate_profile_mask_off(
         "r5-p1-5-canonical-etc",
         vec![
             MountSpec::RoBindTry {
@@ -5306,7 +5528,12 @@ fn r5_p2_5_approved_cargo_bin_stub_leads_path_and_resolves_bare_cargo() {
     let tree = root.join("workspace");
     std::fs::create_dir_all(&tree).expect("workspace tree");
 
-    let profile = SandboxProfile::gate_build(
+    // Synthetic eight-root FHS set keeps the plan-time recursive socket
+    // audit host-independent; the test's own scratch HOME/cargo stub layout
+    // below remains the approved toolchain coordinates under test.
+    let fhs = SynthFhs::fresh("r5-p2-5-fhs");
+    let profile = SandboxProfile::gate_build_with_fhs(
+        &fhs.roots(),
         &tree,
         &home,
         std::slice::from_ref(&cargo_bin),
@@ -5366,13 +5593,14 @@ fn r5_p2_5_approved_cargo_bin_stub_leads_path_and_resolves_bare_cargo() {
         "the resolved cargo must be the R5 stub: {stdout}"
     );
 
-    // The OsString PATH reaches the bwrap argv as a --setenv triple. The full
-    // gate profile walks the canonical FHS roots for socket/credential audits;
-    // on hosts with restrictive monitoring dirs this plan is run under the
-    // R4 faithful rootless runner (which shields those paths).
+    // The OsString PATH reaches the bwrap argv as a --setenv triple. The
+    // profile's FHS roots are the controlled synthetic trees above, so the
+    // full gate plan (including the socket/credential audits) is deterministic
+    // on any verification host regardless of restrictive monitoring dirs in
+    // the real `/etc` or `/usr`.
     let plan = BwrapBackend::default()
         .plan(&profile)
-        .expect("the real gate_build profile plans through the FHS/socket audits");
+        .expect("the synthetic-FHS gate_build profile plans through the audits");
     assert!(
         plan.argv.windows(3).any(|w| {
             w[0] == OsStr::new("--setenv")

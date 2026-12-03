@@ -5124,3 +5124,98 @@ mod r11_systemd_gate_tests {
         );
     }
 }
+
+#[cfg(all(test, unix))]
+mod r5_p1_5_exemption_predicate_tests {
+    // Exhaustive truth table for the Codex R5 P1-5 narrow FHS exemption
+    // shape. The integration test `r5_p1_5_canonical_same_path_etc_robind_try_
+    // is_the_only_exempt_shape` pins the plan-level argv/record consequence;
+    // this module owns the predicate contract itself so it stays hermetic on
+    // hosts whose real `/etc` tree contains searchable-but-unreadable dirs.
+    use std::path::Path;
+
+    use crate::profile::{MountSpec, normalize_abs_path};
+
+    use super::{FHS_AUDIT_ROOTS, fhs_canonical_same_path_exempt};
+
+    fn normalized(lexical: &str) -> std::path::PathBuf {
+        normalize_abs_path(Path::new(lexical)).expect("absolute fixture path normalizes")
+    }
+
+    #[test]
+    fn every_canonical_fhs_root_is_exempt_for_both_read_only_shapes() {
+        for root in FHS_AUDIT_ROOTS {
+            let path = normalized(root);
+            let binds = [
+                MountSpec::RoBind {
+                    src: path.clone(),
+                    dst: path.clone(),
+                },
+                MountSpec::RoBindTry {
+                    src: path.clone(),
+                    dst: path.clone(),
+                },
+            ];
+            for mount in &binds {
+                assert!(
+                    fhs_canonical_same_path_exempt(mount, &path, &path),
+                    "canonical same-path {root} must be exempt for {mount:?}"
+                );
+            }
+        }
+        assert_eq!(FHS_AUDIT_ROOTS.len(), 8);
+    }
+
+    #[test]
+    fn read_write_bind_of_fhs_root_is_not_exempt() {
+        let path = normalized("/etc");
+        let mount = MountSpec::RwBind {
+            src: path.clone(),
+            dst: path.clone(),
+        };
+        assert!(!fhs_canonical_same_path_exempt(&mount, &path, &path));
+    }
+
+    #[test]
+    fn relocated_read_only_fhs_bind_is_not_exempt() {
+        let src = normalized("/etc");
+        let dst = normalized("/sandbox/etc");
+        let binds = [
+            MountSpec::RoBind {
+                src: src.clone(),
+                dst: dst.clone(),
+            },
+            MountSpec::RoBindTry {
+                src: src.clone(),
+                dst: dst.clone(),
+            },
+        ];
+        for mount in &binds {
+            assert!(
+                !fhs_canonical_same_path_exempt(mount, &src, &dst),
+                "relocated FHS bind must run the full audit: {mount:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn same_path_non_fhs_root_is_not_exempt() {
+        let path = normalized("/opt/spawn-agent");
+        let mount = MountSpec::RoBindTry {
+            src: path.clone(),
+            dst: path.clone(),
+        };
+        assert!(!fhs_canonical_same_path_exempt(&mount, &path, &path));
+    }
+
+    #[test]
+    fn component_prefix_lookalike_etc2_is_not_exempt() {
+        // Path equality is component-wise: `/etc2` must not match `/etc`.
+        let path = normalized("/etc2");
+        let mount = MountSpec::RoBindTry {
+            src: path.clone(),
+            dst: path.clone(),
+        };
+        assert!(!fhs_canonical_same_path_exempt(&mount, &path, &path));
+    }
+}
