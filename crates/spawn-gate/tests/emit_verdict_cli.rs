@@ -12,64 +12,20 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::path::PathBuf;
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
+mod common;
+
+use std::process::Output;
 
 use serde_json::Value;
 
-static SEQ: AtomicU64 = AtomicU64::new(0);
+use common::{TempDir, assert_exit_code, assert_stderr_contains, json_stdout, spawn_gate_command};
 
 const BASE: &str = "1111111111111111111111111111111111111111";
 const CAND: &str = "2222222222222222222222222222222222222222";
 const SENTINEL: &str = "regression: check-tests.sh fails on the candidate";
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "spawn-gate-emit-cli-{label}-{}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
-        let p = self.path.join(name);
-        fs::write(&p, bytes).expect("write fixture");
-        p
-    }
-
-    fn write_str(&self, name: &str, content: &str) -> PathBuf {
-        self.write(name, content.as_bytes())
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.path.join(name)
-    }
-
-    fn dir(&self) -> &std::path::Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-fn bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_spawn-gate"))
-}
-
 fn run(args: &[&str]) -> Output {
-    Command::new(bin())
+    spawn_gate_command()
         .args(args)
         // The harness environment must never leak a verdict destination.
         .env_remove("SPAWN_GATE_VERDICT")
@@ -78,7 +34,7 @@ fn run(args: &[&str]) -> Output {
 }
 
 fn run_env(args: &[&str], envs: &[(&str, &str)]) -> Output {
-    let mut cmd = Command::new(bin());
+    let mut cmd = spawn_gate_command();
     cmd.args(args).env_remove("SPAWN_GATE_VERDICT");
     for (key, value) in envs {
         cmd.env(key, value);
@@ -157,29 +113,6 @@ fn assert_json_line(out: &Output, expected_line_without_lf: &str) {
     );
 }
 
-/// Pin the process exit code with the captured stderr in the panic message.
-fn assert_exit(out: &Output, code: i32) {
-    assert_eq!(
-        out.status.code(),
-        Some(code),
-        "exit code mismatch; stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
-/// Parse the single stdout JSON line (trailing LF stripped) into a value.
-fn json_stdout(out: &Output) -> Value {
-    serde_json::from_slice(&out.stdout[..out.stdout.len() - 1]).expect("parse stdout JSON")
-}
-
-fn assert_stderr_contains(out: &Output, needle: &str) {
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains(needle),
-        "expected {needle:?} in stderr: {stderr}"
-    );
-}
-
 /// Assert an exact raw JSON line (no `v`:1 wrapper) plus its trailing LF.
 fn assert_raw_json_line(out: &Output, line: &[u8]) {
     let mut expected = line.to_vec();
@@ -219,7 +152,7 @@ macro_rules! exact_verdict_line_case {
             #[test]
             fn $name() {
                 let out = run_emit_pairs($kind, &[ $( ($flag, $value) ),* ]);
-                assert_exit(&out, $exit);
+                assert_exit_code(&out, $exit);
                 assert_json_line(&out, &v1_line($fields));
             }
         )*
@@ -318,7 +251,7 @@ fn rejected_full_lists_exact_field_order_and_sentinel_parity() {
             ("--base-check", "check-tests.sh"),
         ],
     );
-    assert_exit(&out, 0);
+    assert_exit_code(&out, 0);
 
     let expected = format!(
         r#"{{"v":1,"verdict":"rejected","reason":"{SENTINEL}","metric":"METRIC w3_task ms=42","flakes":["flaky-001.sh","flaky-002.sh"],"passed":["check-tests.sh"],"reused":["cached-001.sh"],"validator_defects":["bad-validator.sh"],"quarantined":["quar-001.sh"],"base_check":"check-tests.sh","main_red_scenarios":["main-red-scenario.sh"],"base":"{BASE}","candidate":"{CAND}"}}"#
@@ -343,7 +276,7 @@ fn reason_escaping_matches_legacy_json_string_vectors() {
     let controls_token = hex_decode("616263645c74655c6e666768697f6a");
     let reason = String::from_utf8(controls_input).unwrap();
     let out = run_emit_pairs("rejected", &[("--reason", &reason)]);
-    assert_exit(&out, 0);
+    assert_exit_code(&out, 0);
     assert_eq!(out.stdout, rejected_stdout_with_token(&controls_token));
 
     // The remaining legacy escaping vectors. Each row is (reason bytes
@@ -383,9 +316,9 @@ fn control_chars_in_list_files_nul_and_vt_are_deleted() {
     let tmp = TempDir::new("list-controls");
     // Authoritative nul-pipe vector: 78 00 79 0b 7a -> xyz. NUL cannot ride
     // argv, so it arrives through a one-name list file read as bytes.
-    let passed = tmp.write("passed-nul", &[0x78, 0x00, 0x79, 0x0b, 0x7a]);
+    let passed = tmp.write("passed-nul", [0x78, 0x00, 0x79, 0x0b, 0x7a]);
     let out = run_emit_pairs("accepted", &[("--passed-file", passed.to_str().unwrap())]);
-    assert_exit(&out, 0);
+    assert_exit_code(&out, 0);
     assert_json_line(&out, &v1_line(r#""verdict":"accepted","passed":["xyz"]"#));
 
     // Blank lines are dropped; a line with controls is sanitized.
@@ -394,7 +327,7 @@ fn control_chars_in_list_files_nul_and_vt_are_deleted() {
         b"\nflaky\x01-one.sh\n\nflaky-two.sh\x0d\n",
     );
     let out = run_emit_pairs("accepted", &[("--flakes-file", flakes.to_str().unwrap())]);
-    assert_exit(&out, 0);
+    assert_exit_code(&out, 0);
     let value = json_stdout(&out);
     assert_eq!(
         value["flakes"],
@@ -434,7 +367,7 @@ fn host_fault_full_exact_field_order_exit_6() {
             ("--main-red-file", main_red.to_str().unwrap()),
         ],
     );
-    assert_exit(&out, 6);
+    assert_exit_code(&out, 6);
 
     let expected = format!(
         r#"{{"v":1,"host_fault":true,"scenario":"002-task.sh","on":"candidate and base","runs":"1,1","reason":"both runs failed identically","failures":[{{"test":"test_alpha","message":"assertion failed"}},{{"test":"test_beta","message":"segfault at 0x0"}}],"evidence":"validator_defect","tree":"candidate","validator_defects":["check-tests.sh"],"base_check":"check-tests.sh","main_red_scenarios":["009-red.sh"],"base":"{BASE}","candidate":"{CAND}"}}"#
@@ -459,7 +392,7 @@ fn main_red_default_template_explicit_reason_and_failures() {
             ("--failures-file", failures.to_str().unwrap()),
         ],
     );
-    assert_exit(&out, 6);
+    assert_exit_code(&out, 6);
     let expected_default = format!(
         r#"{{"v":1,"host_fault":true,"scenario":"check-schema-upgrade.sh","on":"main","runs":"1","reason":"check-schema-upgrade.sh fails on the base twice (1), with the same failing tests: main is red on it, not a verdict on the candidate","failures":[{{"test":"test_schema_roundtrip","message":"assertion failed at schema.sql:42"}}],"base":"{BASE}","candidate":"{CAND}"}}"#
     );
@@ -476,7 +409,7 @@ fn main_red_default_template_explicit_reason_and_failures() {
             ("--failures-file", failures.to_str().unwrap()),
         ],
     );
-    assert_exit(&out, 6);
+    assert_exit_code(&out, 6);
     let value = json_stdout(&out);
     assert_eq!(value["on"], "main");
     assert_eq!(value["reason"], "main is already red");
@@ -506,7 +439,7 @@ fn main_red_failures_capped_at_20_and_non_failed_lines_filtered() {
             ("--failures-file", failures.to_str().unwrap()),
         ],
     );
-    assert_exit(&out, 6);
+    assert_exit_code(&out, 6);
     let value = json_stdout(&out);
     let arr = value["failures"].as_array().unwrap();
     // `head -n 20` semantics: only the first 20 parsed FAILED records.
@@ -541,7 +474,7 @@ fn cannot_judge_full_with_jsonl_exact_bytes_exit_6() {
             ("--main-red-file", main_red.to_str().unwrap()),
         ],
     );
-    assert_exit(&out, 6);
+    assert_exit_code(&out, 6);
 
     let expected = format!(
         r#"{{"v":1,"cannot_judge":true,"scenario":"001-task.sh","runs":"2","prerequisite":"bwrap","reason":"host slot timeout","load_sensitive":[{{"scenario":"002-load.sh","runs":"loaded at 2 jobs at a time; 1 solo alone","base":"base runs 2","solo_ms":1234,"base_ms":[1000,1100]}},{{"scenario":"003-load.sh","runs":"1","base":"1","solo_ms":900,"base_ms":[800]}}],"base_check":"check-tests.sh","main_red_scenarios":["009-red.sh"],"base":"{BASE}","candidate":"{CAND}"}}"#
@@ -561,10 +494,10 @@ fn cannot_judge_bad_jsonl_and_missing_file_exit_2() {
             ("--load-sensitive-file", bad.to_str().unwrap()),
         ],
     );
-    assert_exit(&out, 2);
+    assert_exit_code(&out, 2);
     assert_stderr_contains(&out, "invalid load-sensitive JSON");
 
-    let missing = tmp.path("missing.jsonl");
+    let missing = tmp.join("missing.jsonl");
     let out = run_emit_pairs(
         "cannot-judge",
         &[
@@ -573,7 +506,7 @@ fn cannot_judge_bad_jsonl_and_missing_file_exit_2() {
             ("--load-sensitive-file", missing.to_str().unwrap()),
         ],
     );
-    assert_exit(&out, 2);
+    assert_exit_code(&out, 2);
 }
 
 #[test]
@@ -586,7 +519,7 @@ fn no_room_disk_fields_order_and_usage_errors() {
             ("--tmpdir", "/var/tmp/spawn"),
         ],
     );
-    assert_exit(&out, 5);
+    assert_exit_code(&out, 5);
     assert_json_line(
         &out,
         &v1_line(r#""no_room":true,"free_kb":1024,"min_gb":20,"tmpdir":"/var/tmp/spawn""#),
@@ -595,11 +528,11 @@ fn no_room_disk_fields_order_and_usage_errors() {
     // Every kind requires base+candidate at the CLI boundary (the disk-only
     // preflight line stays shell-produced in gate.sh). This invocation
     // deliberately omits them and must fail at the boundary with rc2.
-    assert_exit(&run(&["emit-verdict", "no-room", "--free-kb", "1"]), 2);
+    assert_exit_code(&run(&["emit-verdict", "no-room", "--free-kb", "1"]), 2);
 
     // Non-numeric u64 flags.
     let out = run_emit_pairs("no-room", &[("--waited-ms", "soon")]);
-    assert_exit(&out, 2);
+    assert_exit_code(&out, 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -609,10 +542,10 @@ fn no_room_disk_fields_order_and_usage_errors() {
 #[test]
 fn out_flag_writes_atomic_file_byte_identical_to_stdout() {
     let tmp = TempDir::new("out-flag");
-    let verdict_path = tmp.path("verdict.json");
+    let verdict_path = tmp.join("verdict.json");
 
     let out = run_emit_pairs("accepted", &[("--out", verdict_path.to_str().unwrap())]);
-    assert_exit(&out, 0);
+    assert_exit_code(&out, 0);
 
     let file_bytes = fs::read(&verdict_path).expect("verdict file written");
     assert_eq!(
@@ -621,7 +554,7 @@ fn out_flag_writes_atomic_file_byte_identical_to_stdout() {
     );
 
     // Atomic rename leaves no temp siblings.
-    let entries: Vec<String> = fs::read_dir(tmp.dir())
+    let entries: Vec<String> = fs::read_dir(tmp.path())
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
@@ -631,8 +564,8 @@ fn out_flag_writes_atomic_file_byte_identical_to_stdout() {
 #[test]
 fn spawn_gate_verdict_env_is_destination_and_out_flag_wins() {
     let tmp = TempDir::new("out-env");
-    let env_path = tmp.path("env-verdict.json");
-    let flag_path = tmp.path("flag-verdict.json");
+    let env_path = tmp.join("env-verdict.json");
+    let flag_path = tmp.join("flag-verdict.json");
 
     // No --out: SPAWN_GATE_VERDICT receives the line.
     let out = run_emit_pairs_env(
@@ -640,7 +573,7 @@ fn spawn_gate_verdict_env_is_destination_and_out_flag_wins() {
         &[("--reason", SENTINEL)],
         &[("SPAWN_GATE_VERDICT", env_path.to_str().unwrap())],
     );
-    assert_exit(&out, 0);
+    assert_exit_code(&out, 0);
     assert!(env_path.exists(), "env destination must be written");
     assert_eq!(fs::read(&env_path).unwrap(), out.stdout);
 
@@ -650,7 +583,7 @@ fn spawn_gate_verdict_env_is_destination_and_out_flag_wins() {
         &[("--out", flag_path.to_str().unwrap())],
         &[("SPAWN_GATE_VERDICT", env_path.to_str().unwrap())],
     );
-    assert_exit(&out, 0);
+    assert_exit_code(&out, 0);
     assert!(flag_path.exists());
     assert_eq!(fs::read(&flag_path).unwrap(), out.stdout);
     // The env path keeps the previous rejected line untouched.
@@ -662,7 +595,7 @@ fn spawn_gate_verdict_env_is_destination_and_out_flag_wins() {
 #[test]
 fn out_write_failure_exits_3_but_still_prints_fact_line() {
     let tmp = TempDir::new("out-bad");
-    let bad_out = tmp.path("no-such-dir").join("verdict.json");
+    let bad_out = tmp.join("no-such-dir").join("verdict.json");
 
     let out = run_emit_pairs(
         "host-fault",
@@ -676,7 +609,7 @@ fn out_write_failure_exits_3_but_still_prints_fact_line() {
     );
     // P1-2: a failed verdict write is infrastructure rc3, never the fact's
     // own exit 6 (and never 0, which would let spawn-cli read a stale file).
-    assert_exit(&out, 3);
+    assert_exit_code(&out, 3);
     assert_stderr_contains(&out, "cannot write verdict");
     // The fact line is still framed on stdout for diagnostics.
     assert!(out.stdout.starts_with(b"{\"v\":1,\"host_fault\":true"));
@@ -687,7 +620,7 @@ fn out_write_failure_exits_3_but_still_prints_fact_line() {
 #[test]
 fn verdict_env_destination_write_failure_exits_3() {
     let tmp = TempDir::new("env-out-bad");
-    let bad_env = tmp.path("no-such-dir").join("verdict.json");
+    let bad_env = tmp.join("no-such-dir").join("verdict.json");
 
     // `SPAWN_GATE_VERDICT` is the destination the shell exports and
     // spawn-cli reads; an unwritable parent must fail closed with rc3.
@@ -696,7 +629,7 @@ fn verdict_env_destination_write_failure_exits_3() {
         &[],
         &[("SPAWN_GATE_VERDICT", bad_env.to_str().unwrap())],
     );
-    assert_exit(&out, 3);
+    assert_exit_code(&out, 3);
     assert_stderr_contains(&out, "cannot write verdict");
     assert!(out.stdout.starts_with(b"{\"v\":1,\"verdict\":\"accepted\""));
     assert!(!bad_env.exists());
@@ -705,18 +638,18 @@ fn verdict_env_destination_write_failure_exits_3() {
 #[test]
 fn verdict_out_is_an_existing_directory_exits_3() {
     let tmp = TempDir::new("out-dir");
-    let dir_dest = tmp.path("is-a-dir");
+    let dir_dest = tmp.join("is-a-dir");
     fs::create_dir_all(&dir_dest).unwrap();
 
     let out = run_emit_pairs("accepted", &[("--out", dir_dest.to_str().unwrap())]);
-    assert_exit(&out, 3);
+    assert_exit_code(&out, 3);
     assert_stderr_contains(&out, "cannot write verdict");
 }
 
 #[test]
 fn emit_argument_errors_exit_2() {
     let tmp = TempDir::new("emit-missing-list");
-    let absent_path = tmp.path("absent.list");
+    let absent_path = tmp.join("absent.list");
     let absent_list = absent_path.to_str().unwrap();
 
     // Every row is one CLI boundary violation; each invocation must fail
@@ -756,7 +689,7 @@ fn load_sensitive_record_exact_line_and_escaping() {
             ("--base-ms", "1000,1100"),
         ],
     );
-    assert_exit(&out, 0);
+    assert_exit_code(&out, 0);
     assert_raw_json_line(
         &out,
         br#"{"scenario":"002-load.sh","runs":"loaded at 2 jobs at a time; 1 solo alone","base":"base runs 2","solo_ms":1234,"base_ms":[1000,1100]}"#,
@@ -773,7 +706,7 @@ fn load_sensitive_record_exact_line_and_escaping() {
             ("--base-ms", ""),
         ],
     );
-    assert_exit(&out, 0);
+    assert_exit_code(&out, 0);
     assert_eq!(
         out.stdout,
         b"{\"scenario\":\"a\\\"b\",\"runs\":\"1\",\"base\":\"\",\"solo_ms\":0,\"base_ms\":[]}\n"

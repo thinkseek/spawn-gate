@@ -6,67 +6,12 @@
 
 #![allow(missing_docs)]
 
+mod common;
+
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 
-static SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "spawn-gate-cli-{prefix}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-fn gate_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_spawn-gate"))
-}
-
-fn run_gate(args: &[&str]) -> Output {
-    Command::new(gate_bin())
-        .args(args)
-        .output()
-        .expect("run spawn-gate binary")
-}
-
-fn stdout_lossy(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
-
-fn stderr_lossy(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stderr).into_owned()
-}
-
-fn assert_exit_code(out: &Output, code: i32) {
-    assert_eq!(
-        out.status.code(),
-        Some(code),
-        "exit code mismatch; stderr: {}",
-        stderr_lossy(out)
-    );
-}
+use common::{TempDir, assert_exit_code, run_gate, stderr_lossy, stdout_lossy};
 
 #[test]
 fn unknown_subcommand_exits_2_and_prints_usage_to_stderr() {

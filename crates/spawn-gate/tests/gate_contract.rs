@@ -1,48 +1,14 @@
 #![allow(missing_docs)]
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::Output;
 
 use spawn_gate::{StaticCheckInput, StaticCheckStage, StaticRejection, run_static_checks};
 
-static SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "spawn-gate-contract-{prefix}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-fn write_file(root: &Path, rel: &str, content: &[u8]) {
-    let full = root.join(rel);
-    if let Some(parent) = full.parent() {
-        fs::create_dir_all(parent).expect("create parent dirs");
-    }
-    fs::write(&full, content).expect("write file");
-}
+use common::{TempDir, assert_stderr_contains, run_gate, spawn_gate_command, write_file};
 
 fn setup_base_pair(tmp: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     let changed_nul = tmp.join("changed.nul");
@@ -144,23 +110,9 @@ fn assert_first_stdout_starts_with(rej: &StaticRejection, prefix: &str) {
     );
 }
 
-/// Path to the real `spawn-gate` binary built for this integration target.
-fn gate_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_spawn-gate")
-}
-
-fn gate_cmd() -> Command {
-    Command::new(gate_bin())
-}
-
-/// Run the spawn-gate CLI with plain UTF-8 arguments.
-fn run_gate(args: &[&str]) -> Output {
-    gate_cmd().args(args).output().expect("run spawn-gate CLI")
-}
-
 /// Run the spawn-gate CLI with the child working directory set to `cwd`.
 fn run_gate_in(cwd: &Path, args: &[&str]) -> Output {
-    let mut cmd = gate_cmd();
+    let mut cmd = spawn_gate_command();
     cmd.current_dir(cwd);
     cmd.args(args).output().expect("run spawn-gate CLI")
 }
@@ -173,14 +125,6 @@ fn assert_exit_code(out: &Output, code: i32, scenario: &str) {
         "{scenario}: stdout={} stderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
-    );
-}
-
-fn assert_stderr_contains(out: &Output, fragment: &str) {
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        err.contains(fragment),
-        "stderr must contain {fragment:?}: {err}"
     );
 }
 
@@ -204,7 +148,7 @@ fn assert_stdout_contains(out: &Output, fragment: &str) {
 /// child process working directory set to `cwd` (the gate invokes the CLI as
 /// `audit-rust --crate-root .` from inside the crate).
 fn run_audit_crate_root(cwd: Option<&Path>, root_arg: &str) -> Output {
-    let mut cmd = gate_cmd();
+    let mut cmd = spawn_gate_command();
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -306,8 +250,7 @@ fn run_r7_exclude_matrix_case(
             R7_BARE_RS
         },
     );
-    let bin = env!("CARGO_BIN_EXE_spawn-gate");
-    Command::new(bin)
+    spawn_gate_command()
         .args([
             "audit-rust",
             "--crate-root",
@@ -904,7 +847,7 @@ fn cli_cache_key_v2_flags_change_with_dep_bytes_and_reject_unreadable_dep() {
     fs::write(&dep, b"echo helper v1\n").expect("dep v1");
 
     let run_key = || {
-        gate_cmd()
+        spawn_gate_command()
             .args([
                 "cache-key",
                 "--base",
@@ -949,7 +892,7 @@ fn cli_cache_key_v2_flags_change_with_dep_bytes_and_reject_unreadable_dep() {
     // The four environment fingerprints are complete here so the run reaches
     // dependency reading (empty fingerprints are rejected separately).
     let missing_dep = "/no/such/spawn-gate-dep-helper-7f3a9c.sh";
-    let bad = gate_cmd()
+    let bad = spawn_gate_command()
         .args([
             "cache-key",
             "--base",
