@@ -529,6 +529,219 @@ fn window_eq(window: &[OsString], expected: &[&str]) -> bool {
             .all(|(arg, word)| arg == OsStr::new(word))
 }
 
+// ---------------------------------------------------------------------------
+// Slimming toolkit (Assignment A): small shared fixture/assertion helpers that
+// replace repeated inline setup and substring sequences. Every helper keeps
+// the original success/failure condition; the exact asserted substrings stay
+// as data at each call site/row so no diagnostic contract is weakened.
+// ---------------------------------------------------------------------------
+
+/// Create a directory tree (including all parents), panicking with the path.
+fn fs_mkdir_all(path: &Path) {
+    std::fs::create_dir_all(path)
+        .unwrap_or_else(|e| panic!("create_dir_all {} failed: {e}", path.display()));
+}
+
+/// Write `bytes` to `path`, creating parent directories as needed.
+fn fs_write_bytes(path: &Path, bytes: &[u8]) {
+    if let Some(parent) = path.parent() {
+        fs_mkdir_all(parent);
+    }
+    std::fs::write(path, bytes).unwrap_or_else(|e| panic!("write {} failed: {e}", path.display()));
+}
+
+/// Set a raw Unix permission mode on `path`.
+#[cfg(unix)]
+fn fs_chmod(path: &Path, mode: u32) {
+    std::fs::set_permissions(path, PermissionsExt::from_mode(mode))
+        .unwrap_or_else(|e| panic!("chmod {mode:o} {} failed: {e}", path.display()));
+}
+
+/// Create a symbolic link `dst -> src`.
+#[cfg(unix)]
+fn fs_symlink(src: &Path, dst: &Path) {
+    std::os::unix::fs::symlink(src, dst)
+        .unwrap_or_else(|e| panic!("symlink {} -> {} failed: {e}", dst.display(), src.display()));
+}
+
+/// Assert `text` contains every needle (the original per-substring asserts,
+/// factored so each test keeps its full needle list as data).
+fn assert_text_contains(text: &str, needles: &[&str]) {
+    for needle in needles {
+        assert!(
+            text.contains(needle),
+            "expected substring `{needle}` in text: {text}"
+        );
+    }
+}
+
+/// Assert `text` contains none of the needles.
+fn assert_text_absent(text: &str, needles: &[&str]) {
+    for needle in needles {
+        assert!(
+            !text.contains(needle),
+            "unexpected substring `{needle}` in text: {text}"
+        );
+    }
+}
+
+/// Assert a plan error is the fail-closed `UnsupportedOnHost` variant.
+fn assert_unsupported_on_host(error: &SandboxError) {
+    assert!(
+        matches!(error, SandboxError::UnsupportedOnHost(_)),
+        "expected UnsupportedOnHost, got {error:?}"
+    );
+}
+
+/// Assert a plan error is the `InvalidLimits` variant.
+fn assert_invalid_limits(error: &SandboxError) {
+    assert!(
+        matches!(error, SandboxError::InvalidLimits(_)),
+        "expected InvalidLimits, got {error:?}"
+    );
+}
+
+/// Plan `profile` with the default backend and assert the mandatory-secret
+/// tier rejected it with `SecretEnvLeak { key: expected_key }` (the exact
+/// un-bypassable contract shared by every secret-key row).
+fn assert_secret_env_leak(profile: &SandboxProfile, expected_key: &str) {
+    let error = BwrapBackend::default().plan(profile).expect_err(&format!(
+        "{expected_key} must be blocked even when allow-listed"
+    ));
+    match error {
+        SandboxError::SecretEnvLeak { key: leaked } => assert_eq!(leaked, expected_key),
+        other => panic!("expected SecretEnvLeak for {expected_key}, got {other:?}"),
+    }
+}
+
+/// Assert a Display error's text contains every needle.
+fn assert_err_contains<E: std::fmt::Display>(error: &E, needles: &[&str]) {
+    assert_text_contains(&error.to_string(), needles);
+}
+
+/// The explicit direct (no systemd scope) bwrap backend used by the
+/// limit-fail-closed tests: bare program words and an empty outer env.
+fn direct_bwrap_backend() -> BwrapBackend {
+    BwrapBackend {
+        bwrap_program: PathBuf::from("bwrap"),
+        systemd_run_program: PathBuf::from("systemd-run"),
+        systemd_scope: false,
+        systemd_user_env: BTreeMap::default(),
+    }
+}
+
+/// Find the spliced `--perms 0444 --ro-bind-data <fd> <dst>` five-token
+/// window in prepared target args (R11 F1 ordinal-fd coordinate).
+fn find_ro_bind_data_window<'a>(args: &'a [OsString], dst: &str) -> Option<&'a [OsString]> {
+    args.windows(5).find(|w| {
+        w[0] == OsStr::new("--perms")
+            && w[1] == OsStr::new("0444")
+            && w[2] == OsStr::new("--ro-bind-data")
+            && w[4] == OsStr::new(dst)
+    })
+}
+
+/// The five canonical real FHS same-path RoBind triples plus `Dev`/`Proc`
+/// used by the real-bwrap mask proof workloads so absolute helpers resolve
+/// through the full chain exactly as in production launches.
+fn r5_real_fhs_mounts() -> Vec<MountSpec> {
+    ["/usr", "/lib", "/lib64", "/bin", "/etc"]
+        .into_iter()
+        .map(|tree| MountSpec::RoBind {
+            src: PathBuf::from(tree),
+            dst: PathBuf::from(tree),
+        })
+        .chain([MountSpec::Dev, MountSpec::Proc])
+        .collect()
+}
+
+/// Unlink a `TempMaskFile` host path and replace it with `marker`, then prove
+/// the replacement is really readable byte-identical (the swap teeth shared by
+/// every real-mask tamper sequence).
+fn r5_replace_mask_marker(mask: &TempMaskFile, marker: &str) {
+    std::fs::remove_file(mask.path()).expect("unlink the pinned host mask path");
+    fs_write_bytes(mask.path(), marker.as_bytes());
+    assert_eq!(
+        std::fs::read_to_string(mask.path()).expect("replacement readable"),
+        marker,
+        "the host path really carries the replacement marker"
+    );
+}
+
+/// Assert the shared single-mask real-exec proof lines: the tagged nonce
+/// echo, `mode=444` / `size=0` / `regular empty file`, `BYTES:\n0`,
+/// `WRITE=DENIED`, and absence of the host replacement-marker token.
+fn r5_assert_single_mask_proof(stdout: &str, nonce_echo: &str, marker_token: &str) {
+    assert_text_contains(
+        stdout,
+        &[
+            nonce_echo,
+            "mode=444",
+            "size=0",
+            "regular empty file",
+            "BYTES:\n0",
+            "WRITE=DENIED",
+        ],
+    );
+    assert_text_absent(stdout, &[marker_token]);
+}
+
+/// Resolve the real bwrap binary or emit the suite's skip marker and return
+/// `None` (same skip convention as every real-bwrap integration test).
+fn r5_bwrap_or_skip(skip_tag: &str) -> Option<PathBuf> {
+    let Some(bwrap) = r5_resolve_bwrap() else {
+        eprintln!("{skip_tag}_SKIP: no executable bwrap found");
+        return None;
+    };
+    Some(bwrap)
+}
+
+/// Capability gate for the real systemd-user-bus chain: run a transient
+/// `systemd-run --user --scope --collect --unit <prefix>-cap-<nonce> /bin/true`
+/// with the shared dynamic session env. Returns `true` when the probe succeeds
+/// (and best-effort stops the probe unit); otherwise prints the exact skip
+/// diagnostic, cleans up, and returns `false` so the caller returns early.
+fn r5_user_systemd_capable(
+    systemd_run: &Path,
+    user_env: &BTreeMap<String, OsString>,
+    skip_tag: &str,
+    unit_prefix: &str,
+) -> bool {
+    let probe_unit = format!("{unit_prefix}-{}", r5_nonce("cap"));
+    let cap = std::process::Command::new(systemd_run)
+        .args([
+            "--user",
+            "--scope",
+            "--collect",
+            "--unit",
+            &probe_unit,
+            "/bin/true",
+        ])
+        .env_clear()
+        .envs(user_env.iter())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output();
+    match cap {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            eprintln!(
+                "{skip_tag}_SKIP: user systemd scope probe failed status={} stderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            r5_best_effort_stop_user_unit(systemd_run, &format!("{probe_unit}.scope"), user_env);
+            return false;
+        }
+        Err(error) => {
+            eprintln!("{skip_tag}_SKIP: systemd-run probe spawn failed: {error}");
+            return false;
+        }
+    }
+    r5_best_effort_stop_user_unit(systemd_run, &format!("{probe_unit}.scope"), user_env);
+    true
+}
+
 /// A real temporary zero-byte regular file with mode exactly `0o444`, removed
 /// (and its parent scratch directory) on drop. The mode is restored to writable
 /// before removal so the Drop cleanup cannot fail on a read-only file.
@@ -1224,11 +1437,34 @@ fn plan_probe_with(
     BwrapBackend::default().plan(&profile)
 }
 
-#[test]
-fn p1_1_rejects_landlock_enabled() {
-    let err = plan_probe_with(|p| p.isolation.landlock.enabled = true)
-        .expect_err("landlock must be unsupported by the bwrap planner");
-    assert!(matches!(err, SandboxError::UnsupportedOnHost(_)), "{err:?}");
+// Each row pins one planner-unsupported flag dimension to the same
+// fail-closed `UnsupportedOnHost` error; the mutation closure is the row's
+// distinct data and is invoked by the shared generated body.
+macro_rules! p1_1_unsupported_case {
+    ($($name:ident => $mutate:expr, $why:literal;)+) => {
+        $(
+            #[test]
+            fn $name() {
+                let err = plan_probe_with($mutate).expect_err($why);
+                assert_unsupported_on_host(&err);
+            }
+        )+
+    };
+}
+
+p1_1_unsupported_case! {
+    p1_1_rejects_landlock_enabled =>
+        |p: &mut SandboxProfile| p.isolation.landlock.enabled = true,
+        "landlock must be unsupported by the bwrap planner";
+    p1_1_rejects_host_socket_masking =>
+        |p: &mut SandboxProfile| p.isolation.socket_mask.mask_host_sockets = true,
+        "socket masking must be unsupported as a notes-only flag";
+    p1_1_rejects_undumpable =>
+        |p: &mut SandboxProfile| p.isolation.undumpable = true,
+        "undumpable must be unsupported by the bwrap planner";
+    p1_1_rejects_host_loopback_relay_network_mode =>
+        |p: &mut SandboxProfile| p.isolation.network = NetworkPolicy::HostLoopbackRelayOnly,
+        "HostLoopbackRelayOnly must be unsupported by the bwrap planner";
 }
 
 #[test]
@@ -1245,27 +1481,6 @@ fn p1_1_rejects_any_non_disabled_seccomp_profile() {
     assert!(
         plan_probe_with(|p| p.isolation.seccomp = spawn_sandbox::SeccompProfile::Disabled).is_ok()
     );
-}
-
-#[test]
-fn p1_1_rejects_host_socket_masking() {
-    let err = plan_probe_with(|p| p.isolation.socket_mask.mask_host_sockets = true)
-        .expect_err("socket masking must be unsupported as a notes-only flag");
-    assert!(matches!(err, SandboxError::UnsupportedOnHost(_)), "{err:?}");
-}
-
-#[test]
-fn p1_1_rejects_undumpable() {
-    let err = plan_probe_with(|p| p.isolation.undumpable = true)
-        .expect_err("undumpable must be unsupported by the bwrap planner");
-    assert!(matches!(err, SandboxError::UnsupportedOnHost(_)), "{err:?}");
-}
-
-#[test]
-fn p1_1_rejects_host_loopback_relay_network_mode() {
-    let err = plan_probe_with(|p| p.isolation.network = NetworkPolicy::HostLoopbackRelayOnly)
-        .expect_err("HostLoopbackRelayOnly must be unsupported by the bwrap planner");
-    assert!(matches!(err, SandboxError::UnsupportedOnHost(_)), "{err:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -1637,13 +1852,7 @@ fn p1_4_mandatory_secret_keys_cannot_be_allowlisted() {
             .insert(key.to_string(), "super-secret-value".into());
         // Even an explicit safe-key entry cannot override the mandatory tier.
         profile.env.explicit_safe_keys.insert(key.to_string());
-        let err = BwrapBackend::default()
-            .plan(&profile)
-            .expect_err(&format!("{key} must be blocked even when allow-listed"));
-        match err {
-            SandboxError::SecretEnvLeak { key: leaked } => assert_eq!(leaked, key),
-            other => panic!("expected SecretEnvLeak for {key}, got {other:?}"),
-        }
+        assert_secret_env_leak(&profile, key);
     }
 
     // The mandatory classifier itself pins the exact R2 examples, including
@@ -1725,13 +1934,7 @@ fn p1_4_generic_token_is_denied_by_default_but_allowlistable() {
             .vars
             .insert(key.to_string(), "credential-value".into());
         smuggled.env.explicit_safe_keys.insert(key.to_string());
-        let err = BwrapBackend::default().plan(&smuggled).expect_err(&format!(
-            "mandatory key {key} must be blocked even with an explicit safe key"
-        ));
-        match err {
-            SandboxError::SecretEnvLeak { key: leaked } => assert_eq!(leaked, key),
-            other => panic!("{key} must be SecretEnvLeak, got {other:?}"),
-        }
+        assert_secret_env_leak(&smuggled, key);
     }
 
     // A neutral build-label token (`BUILD_TRACE_TOKEN`) is generic
@@ -1848,22 +2051,14 @@ fn p2_1_nofile_limit_fails_closed_even_with_systemd_scope() {
     let err = BwrapBackend::default()
         .plan(&profile)
         .expect_err("nofile_limit must fail closed on the bwrap backend");
-    assert!(
-        matches!(err, SandboxError::UnsupportedOnHost(_)),
-        "expected UnsupportedOnHost, got {err:?}"
-    );
+    assert_unsupported_on_host(&err);
 
     // The direct (no-systemd) backend reports the same contract error.
-    let direct = BwrapBackend {
-        bwrap_program: PathBuf::from("bwrap"),
-        systemd_run_program: PathBuf::from("systemd-run"),
-        systemd_scope: false,
-        systemd_user_env: BTreeMap::default(),
-    };
+    let direct = direct_bwrap_backend();
     let err = direct
         .plan(&profile)
         .expect_err("nofile_limit must fail closed on direct bwrap too");
-    assert!(matches!(err, SandboxError::UnsupportedOnHost(_)), "{err:?}");
+    assert_unsupported_on_host(&err);
 }
 
 #[test]
@@ -1951,16 +2146,11 @@ fn p2_2_cpu_bandwidth_rejects_inexact_and_out_of_range_ratios_at_plan() {
 #[test]
 fn p2_1_direct_bwrap_with_any_limit_fails_closed() {
     let profile = limits_profile();
-    let direct = BwrapBackend {
-        bwrap_program: PathBuf::from("bwrap"),
-        systemd_run_program: PathBuf::from("systemd-run"),
-        systemd_scope: false,
-        systemd_user_env: BTreeMap::default(),
-    };
+    let direct = direct_bwrap_backend();
     let err = direct
         .plan(&profile)
         .expect_err("limits without systemd scope must be rejected");
-    assert!(matches!(err, SandboxError::UnsupportedOnHost(_)), "{err:?}");
+    assert_unsupported_on_host(&err);
 
     // A slice alone is a limit field too.
     let mut slice_only = gate_build_fixture();
@@ -1973,57 +2163,44 @@ fn p2_1_direct_bwrap_with_any_limit_fails_closed() {
     assert_eq!(planned.program, Path::new("bwrap"));
     assert!(planned.cgroup.is_none());
 
-    // has_any_limit covers every field.
+    // has_any_limit covers every field (one minimal Some value per field).
     assert!(!ResourceLimits::default().has_any_limit());
-    assert!(
+    let any_limited = [
         ResourceLimits {
             memory_max_bytes: Some(1),
             ..Default::default()
-        }
-        .has_any_limit()
-    );
-    assert!(
+        },
         ResourceLimits {
             cpu_quota_us: Some((1, 1)),
             ..Default::default()
-        }
-        .has_any_limit()
-    );
-    assert!(
+        },
         ResourceLimits {
             pids_max: Some(1),
             ..Default::default()
-        }
-        .has_any_limit()
-    );
-    assert!(
+        },
         ResourceLimits {
             nofile_limit: Some(1),
             ..Default::default()
-        }
-        .has_any_limit()
-    );
-    assert!(
+        },
         ResourceLimits {
             wall_timeout_secs: Some(1),
             ..Default::default()
-        }
-        .has_any_limit()
-    );
-    assert!(
+        },
         ResourceLimits {
             delegate_cgroup_subtree: Some("s".into()),
             ..Default::default()
-        }
-        .has_any_limit()
-    );
-    assert!(
+        },
         ResourceLimits {
             cgroup_slice: Some("s.slice".into()),
             ..Default::default()
-        }
-        .has_any_limit()
-    );
+        },
+    ];
+    for limits in &any_limited {
+        assert!(
+            limits.has_any_limit(),
+            "every single-field limit must count"
+        );
+    }
 }
 
 #[test]
@@ -2033,7 +2210,7 @@ fn p2_1_invalid_slice_name_is_rejected() {
     let err = BwrapBackend::default()
         .plan(&profile)
         .expect_err("slice with path separator must be invalid");
-    assert!(matches!(err, SandboxError::InvalidLimits(_)), "{err:?}");
+    assert_invalid_limits(&err);
 }
 
 // ---------------------------------------------------------------------------
@@ -3937,8 +4114,7 @@ fn r5_p1_1_prepared_launch_ro_bind_data_survives_host_path_replace() {
     // prepare_launch returns we unlink the host mask path and replace it with
     // a non-empty secret marker; the sandbox must still see the empty 0444
     // mask, and the post-replace `verify_pinned_mounts` must detect the swap.
-    let Some(bwrap) = r5_resolve_bwrap() else {
-        eprintln!("R5_P1_1_SKIP: no executable bwrap found");
+    let Some(bwrap) = r5_bwrap_or_skip("R5_P1_1") else {
         return;
     };
     eprintln!("R5_P1_1_REAL_BWRAP={}", bwrap.display());
@@ -3954,44 +4130,22 @@ fn r5_p1_1_prepared_launch_ro_bind_data_survives_host_path_replace() {
          if /bin/sh -c 'echo write-probe > /mask' 2>/dev/null; \
          then echo WRITE=OK_BAD; else echo WRITE=DENIED; fi"
     );
+    let mut mounts = r5_real_fhs_mounts();
+    mounts.push(MountSpec::Tmpfs {
+        dst: PathBuf::from("/tmp"),
+        size_bytes: None,
+    });
+    mounts.push(MountSpec::MaskFile {
+        empty_file: mask.path().to_path_buf(),
+        dst: PathBuf::from("/mask"),
+    });
     let profile = SandboxProfile {
         kind: SandboxKind::Engine {
             engine_id: "codex".to_string(),
         },
         name: "r5-p1-1-fd-pin".to_string(),
         workdir: None,
-        mounts: vec![
-            MountSpec::RoBind {
-                src: PathBuf::from("/usr"),
-                dst: PathBuf::from("/usr"),
-            },
-            MountSpec::RoBind {
-                src: PathBuf::from("/lib"),
-                dst: PathBuf::from("/lib"),
-            },
-            MountSpec::RoBind {
-                src: PathBuf::from("/lib64"),
-                dst: PathBuf::from("/lib64"),
-            },
-            MountSpec::RoBind {
-                src: PathBuf::from("/bin"),
-                dst: PathBuf::from("/bin"),
-            },
-            MountSpec::RoBind {
-                src: PathBuf::from("/etc"),
-                dst: PathBuf::from("/etc"),
-            },
-            MountSpec::Dev,
-            MountSpec::Proc,
-            MountSpec::Tmpfs {
-                dst: PathBuf::from("/tmp"),
-                size_bytes: None,
-            },
-            MountSpec::MaskFile {
-                empty_file: mask.path().to_path_buf(),
-                dst: PathBuf::from("/mask"),
-            },
-        ],
+        mounts,
         env: EnvPolicy::default(),
         isolation: r4_isolation(false, NetworkPolicy::Inherited),
         limits: ResourceLimits::default(),
@@ -4032,14 +4186,7 @@ fn r5_p1_1_prepared_launch_ro_bind_data_survives_host_path_replace() {
     // Coordinates live in target_args (the spliced native argv); the same
     // window is appended after the trampoline prefix in command args.
     let args: Vec<OsString> = prepared.target_args().to_vec();
-    let fd_window = args
-        .windows(5)
-        .find(|w| {
-            w[0] == OsStr::new("--perms")
-                && w[1] == OsStr::new("0444")
-                && w[2] == OsStr::new("--ro-bind-data")
-                && w[4] == OsStr::new("/mask")
-        })
+    let fd_window = find_ro_bind_data_window(&args, "/mask")
         .expect("rewritten --perms 0444 --ro-bind-data <fd> /mask slot");
     let pinned_fd_token = fd_window[3].clone();
     assert_eq!(
@@ -4056,13 +4203,7 @@ fn r5_p1_1_prepared_launch_ro_bind_data_survives_host_path_replace() {
     // child mask is synthesized from /dev/null via the ordinal fd, so the
     // replacement cannot reach the sandbox; the post-replace verification
     // must still detect the swapped host identity.
-    std::fs::remove_file(mask.path()).expect("unlink the pinned host mask path");
-    std::fs::write(mask.path(), &marker).expect("replace the host path with a secret marker");
-    assert_eq!(
-        std::fs::read_to_string(mask.path()).expect("replacement readable"),
-        marker,
-        "the host path really carries the replacement marker"
-    );
+    r5_replace_mask_marker(&mask, &marker);
     let recheck = plan.verify_pinned_mounts();
     assert!(
         recheck.is_err(),
@@ -4084,33 +4225,10 @@ fn r5_p1_1_prepared_launch_ro_bind_data_survives_host_path_replace() {
         "real bwrap workload must succeed; status={} stderr={stderr}",
         output.status
     );
-    assert!(
-        stdout.contains(&format!("R5_PIN_NONCE={nonce}")),
-        "the workload ran under the pinned sandbox: {stdout}"
-    );
-    assert!(
-        stdout.contains("mode=444"),
-        "inside mask mode must be 444: {stdout}"
-    );
-    assert!(
-        stdout.contains("size=0"),
-        "inside mask size must be 0: {stdout}"
-    );
-    assert!(
-        stdout.contains("regular empty file"),
-        "inside mask type must be regular empty file: {stdout}"
-    );
-    assert!(
-        stdout.contains("BYTES:\n0"),
-        "cat|wc must report 0 bytes: {stdout}"
-    );
-    assert!(
-        stdout.contains("WRITE=DENIED"),
-        "the pinned mask must be read-only inside the sandbox: {stdout}"
-    );
-    assert!(
-        !stdout.contains("R5-SECRET-REPLACEMENT"),
-        "the replaced host marker must NOT reach the sandboxed mask: {stdout}"
+    r5_assert_single_mask_proof(
+        &stdout,
+        &format!("R5_PIN_NONCE={nonce}"),
+        "R5-SECRET-REPLACEMENT",
     );
     eprintln!(
         "R5_P1_1_REAL_BWRAP_PIN_PROOF_OK nonce={nonce} fd={}",
@@ -4135,8 +4253,7 @@ fn r5_p1_1_systemd_scope_preserves_ro_bind_data_fd_real_exec() {
     // (`/tmp/pr410-r5-emp/r5-sd-fd-probe.sh` case A2) proved the chain on
     // n252 and this test locks the behavior into the committed suite.
 
-    let Some(bwrap) = r5_resolve_bwrap() else {
-        eprintln!("R5_P1_1_SD_SKIP: no executable bwrap found");
+    let Some(bwrap) = r5_bwrap_or_skip("R5_P1_1_SD") else {
         return;
     };
     let Some(systemd_run) = r5_resolve_systemd_run() else {
@@ -4155,38 +4272,9 @@ fn r5_p1_1_systemd_scope_preserves_ro_bind_data_fd_real_exec() {
 
     // Capability gate: a reachable user systemd bus is required. On hosts
     // without a user manager the chain is meaningless; skip cleanly.
-    let probe_unit = format!("pr410r5p11sdcap-{}", r5_nonce("cap"));
-    let cap = std::process::Command::new(&systemd_run)
-        .args([
-            "--user",
-            "--scope",
-            "--collect",
-            "--unit",
-            &probe_unit,
-            "/bin/true",
-        ])
-        .env_clear()
-        .envs(&user_env)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .output();
-    match cap {
-        Ok(out) if out.status.success() => {}
-        Ok(out) => {
-            eprintln!(
-                "R5_P1_1_SD_SKIP: user systemd scope probe failed status={} stderr={}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
-            );
-            r5_best_effort_stop_user_unit(&systemd_run, &format!("{probe_unit}.scope"), &user_env);
-            return;
-        }
-        Err(e) => {
-            eprintln!("R5_P1_1_SD_SKIP: systemd-run probe spawn failed: {e}");
-            return;
-        }
+    if !r5_user_systemd_capable(&systemd_run, &user_env, "R5_P1_1_SD", "pr410r5p11sdcap") {
+        return;
     }
-    r5_best_effort_stop_user_unit(&systemd_run, &format!("{probe_unit}.scope"), &user_env);
 
     let mask = TempMaskFile::new();
     let nonce = r5_nonce("p11sd");
@@ -4199,44 +4287,22 @@ fn r5_p1_1_systemd_scope_preserves_ro_bind_data_fd_real_exec() {
          if /bin/sh -c 'echo write-probe > /mask' 2>/dev/null; \
          then echo WRITE=OK_BAD; else echo WRITE=DENIED; fi"
     );
+    let mut mounts = r5_real_fhs_mounts();
+    mounts.push(MountSpec::Tmpfs {
+        dst: PathBuf::from("/tmp"),
+        size_bytes: None,
+    });
+    mounts.push(MountSpec::MaskFile {
+        empty_file: mask.path().to_path_buf(),
+        dst: PathBuf::from("/mask"),
+    });
     let profile = SandboxProfile {
         kind: SandboxKind::Engine {
             engine_id: "codex".to_string(),
         },
         name: "r5-p1-1-sd-fd-pin".to_string(),
         workdir: None,
-        mounts: vec![
-            MountSpec::RoBind {
-                src: PathBuf::from("/usr"),
-                dst: PathBuf::from("/usr"),
-            },
-            MountSpec::RoBind {
-                src: PathBuf::from("/lib"),
-                dst: PathBuf::from("/lib"),
-            },
-            MountSpec::RoBind {
-                src: PathBuf::from("/lib64"),
-                dst: PathBuf::from("/lib64"),
-            },
-            MountSpec::RoBind {
-                src: PathBuf::from("/bin"),
-                dst: PathBuf::from("/bin"),
-            },
-            MountSpec::RoBind {
-                src: PathBuf::from("/etc"),
-                dst: PathBuf::from("/etc"),
-            },
-            MountSpec::Dev,
-            MountSpec::Proc,
-            MountSpec::Tmpfs {
-                dst: PathBuf::from("/tmp"),
-                size_bytes: None,
-            },
-            MountSpec::MaskFile {
-                empty_file: mask.path().to_path_buf(),
-                dst: PathBuf::from("/mask"),
-            },
-        ],
+        mounts,
         env: EnvPolicy::default(),
         isolation: r4_isolation(false, NetworkPolicy::Inherited),
         // R9 F6: request a real cgroup v2 plan (TasksMax=64) so the planner
@@ -4304,14 +4370,7 @@ fn r5_p1_1_systemd_scope_preserves_ro_bind_data_fd_real_exec() {
     // The per-launch reminted scope unit is the one the spawned systemd-run
     // actually creates; capture it for best-effort cleanup.
     let launch_unit = r6_unit_value(&args);
-    let fd_window = args
-        .windows(5)
-        .find(|w| {
-            w[0] == OsStr::new("--perms")
-                && w[1] == OsStr::new("0444")
-                && w[2] == OsStr::new("--ro-bind-data")
-                && w[4] == OsStr::new("/mask")
-        })
+    let fd_window = find_ro_bind_data_window(&args, "/mask")
         .expect("rewritten --perms 0444 --ro-bind-data <fd> /mask slot");
     let pinned_fd_token = fd_window[3].clone();
     assert_eq!(
@@ -4325,13 +4384,7 @@ fn r5_p1_1_systemd_scope_preserves_ro_bind_data_fd_real_exec() {
     );
 
     // Tamper the host path only after the descriptor pin exists.
-    std::fs::remove_file(mask.path()).expect("unlink the pinned host mask path");
-    std::fs::write(mask.path(), &marker).expect("replace the host path with a secret marker");
-    assert_eq!(
-        std::fs::read_to_string(mask.path()).expect("replacement readable"),
-        marker,
-        "the host path really carries the replacement marker"
-    );
+    r5_replace_mask_marker(&mask, &marker);
     assert!(
         plan.verify_pinned_mounts().is_err(),
         "post-replace identity re-verification must fail closed"
@@ -4361,33 +4414,10 @@ fn r5_p1_1_systemd_scope_preserves_ro_bind_data_fd_real_exec() {
         "systemd scope + FD-pin bwrap workload must succeed; status={} stderr={stderr}",
         output.status
     );
-    assert!(
-        stdout.contains(&format!("R5_SD_PIN_NONCE={nonce}")),
-        "the workload ran through the systemd chain: {stdout}"
-    );
-    assert!(
-        stdout.contains("mode=444"),
-        "inside mask mode must be 444: {stdout}"
-    );
-    assert!(
-        stdout.contains("size=0"),
-        "inside mask size must be 0: {stdout}"
-    );
-    assert!(
-        stdout.contains("regular empty file"),
-        "inside mask type must be regular empty file: {stdout}"
-    );
-    assert!(
-        stdout.contains("BYTES:\n0"),
-        "cat|wc must report 0 bytes: {stdout}"
-    );
-    assert!(
-        stdout.contains("WRITE=DENIED"),
-        "the pinned mask must be read-only through the systemd chain: {stdout}"
-    );
-    assert!(
-        !stdout.contains("R5-SD-SECRET-REPLACEMENT"),
-        "the replaced host marker must not cross the FD pin through systemd: {stdout}"
+    r5_assert_single_mask_proof(
+        &stdout,
+        &format!("R5_SD_PIN_NONCE={nonce}"),
+        "R5-SD-SECRET-REPLACEMENT",
     );
     eprintln!(
         "R5_P1_1_SYSTEMD_FD_PIN_PROOF_OK nonce={nonce} fd={} systemd={}",
@@ -5390,6 +5420,25 @@ fn r5_p2_3_hand_built_pin_truncated_mode_fails_full_identity_compare() {
 }
 
 #[cfg(unix)]
+/// R5 P2-4 shared mount shape: one read-only bind of the case's `ws` tree at
+/// `/r5-ws` plus a writable Tmpfs under the scratch root (the writable-root
+/// requirement). All three P2-4 symlink cases use this identical profile.
+fn r5_p2_4_ws_profile(root: &Path, ws: &Path, name: &str) -> SandboxProfile {
+    r5_gate_profile(
+        name,
+        vec![
+            MountSpec::RoBind {
+                src: ws.to_path_buf(),
+                dst: PathBuf::from("/r5-ws"),
+            },
+            MountSpec::Tmpfs {
+                dst: root.join("writable"),
+                size_bytes: None,
+            },
+        ],
+    )
+}
+
 #[test]
 fn r5_p2_4_internal_symlink_staying_inside_approved_root_accepted() {
     // Codex R5 P2-4 positive: a relative symlink inside the approved bind
@@ -5399,23 +5448,11 @@ fn r5_p2_4_internal_symlink_staying_inside_approved_root_accepted() {
     // overlap rule from rejecting a safe internal link.
     let root = r2_scratch("r5-p2-4-internal-ok");
     let ws = root.join("ws");
-    std::fs::create_dir_all(ws.join("subdir")).expect("ws/subdir");
-    std::fs::write(ws.join("subdir/keep.txt"), b"inside\n").unwrap();
+    fs_mkdir_all(&ws.join("subdir"));
+    fs_write_bytes(&ws.join("subdir/keep.txt"), b"inside\n");
     std::os::unix::fs::symlink("subdir", ws.join("link")).expect("internal relative link");
 
-    let profile = r5_gate_profile(
-        "r5-p2-4-internal",
-        vec![
-            MountSpec::RoBind {
-                src: ws.clone(),
-                dst: PathBuf::from("/r5-ws"),
-            },
-            MountSpec::Tmpfs {
-                dst: root.join("writable"),
-                size_bytes: None,
-            },
-        ],
-    );
+    let profile = r5_p2_4_ws_profile(&root, &ws, "r5-p2-4-internal");
     let plan = BwrapBackend::default()
         .plan(&profile)
         .expect("an internal symlink contained in the approved root must plan");
@@ -5438,30 +5475,16 @@ fn r5_p2_4_symlink_escaping_approved_root_into_tmp_rejected_at_plan() {
     // protected /tmp runtime shield) must still be rejected.
     let root = r2_scratch("r5-p2-4-escape");
     let ws = root.join("ws");
-    std::fs::create_dir_all(&ws).expect("ws");
+    fs_mkdir_all(&ws);
     let sibling = root.join("sibling");
-    std::fs::create_dir_all(&sibling).expect("sibling outside approved ws");
-    std::os::unix::fs::symlink("../sibling", ws.join("escape")).expect("escaping relative link");
+    fs_mkdir_all(&sibling);
+    fs_symlink(Path::new("../sibling"), &ws.join("escape"));
 
-    let profile = r5_gate_profile(
-        "r5-p2-4-escape",
-        vec![
-            MountSpec::RoBind {
-                src: ws.clone(),
-                dst: PathBuf::from("/r5-ws"),
-            },
-            MountSpec::Tmpfs {
-                dst: root.join("writable"),
-                size_bytes: None,
-            },
-        ],
-    );
+    let profile = r5_p2_4_ws_profile(&root, &ws, "r5-p2-4-escape");
     let err = BwrapBackend::default()
         .plan(&profile)
         .expect_err("a symlink escaping the approved root into a protected root must fail");
-    let message = err.to_string();
-    assert!(message.contains("escapes into protected root"), "{message}");
-    assert!(message.contains("sibling"), "{message}");
+    assert_err_contains(&err, &["escapes into protected root", "sibling"]);
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -5475,29 +5498,14 @@ fn r5_p2_4_symlink_to_credential_basename_rejected_even_inside_approved() {
     // itself sits inside the approved tree and the target is dangling.
     let root = r2_scratch("r5-p2-4-cred-link");
     let ws = root.join("ws");
-    std::fs::create_dir_all(&ws).expect("ws");
-    std::os::unix::fs::symlink(".ssh/id_rsa", ws.join("link-to-key"))
-        .expect("credential-named dangling link");
+    fs_mkdir_all(&ws);
+    fs_symlink(Path::new(".ssh/id_rsa"), &ws.join("link-to-key"));
 
-    let profile = r5_gate_profile(
-        "r5-p2-4-cred-link",
-        vec![
-            MountSpec::RoBind {
-                src: ws.clone(),
-                dst: PathBuf::from("/r5-ws"),
-            },
-            MountSpec::Tmpfs {
-                dst: root.join("writable"),
-                size_bytes: None,
-            },
-        ],
-    );
+    let profile = r5_p2_4_ws_profile(&root, &ws, "r5-p2-4-cred-link");
     let err = BwrapBackend::default()
         .plan(&profile)
         .expect_err("a symlink targeting id_rsa must be rejected regardless of containment");
-    let message = err.to_string();
-    assert!(message.contains("denied credential entry"), "{message}");
-    assert!(message.contains("id_rsa"), "{message}");
+    assert_err_contains(&err, &["denied credential entry", "id_rsa"]);
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -5614,36 +5622,66 @@ fn r5_p2_5_approved_cargo_bin_stub_leads_path_and_resolves_bare_cargo() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Common scratch layout for the R5 P2-5 cargo approval-rejection cases:
+/// `<root>/home/.cargo/bin` + `.cargo/registry`, `<root>/rustup`, `<root>/ws`.
+/// Returns `(root, home, cargo_dir, registry, rustup, tree)`; the caller adds
+/// the case-specific credential/toolchain leaves and picks the approved path.
+fn r5_p2_5_cargo_scaffold(label: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
+    let root = r2_scratch(label);
+    let home = root.join("home");
+    let cargo_dir = home.join(".cargo");
+    fs_mkdir_all(&cargo_dir.join("bin"));
+    let registry = cargo_dir.join("registry");
+    fs_mkdir_all(&registry);
+    let rustup = root.join("rustup");
+    fs_mkdir_all(&rustup);
+    let tree = root.join("ws");
+    fs_mkdir_all(&tree);
+    (root, home, cargo_dir, registry, rustup, tree)
+}
+
+/// Run one R5 P2-5 cargo approval rejection through the real
+/// `SandboxProfile::gate_build` and assert the diagnostic names every needle.
+fn r5_p2_5_cargo_reject(
+    tree: &Path,
+    home: &Path,
+    approved: &PathBuf,
+    registry: &Path,
+    rustup: &Path,
+    expect: &str,
+    needles: &[&str],
+) {
+    let err = SandboxProfile::gate_build(
+        tree,
+        home,
+        std::slice::from_ref(approved),
+        registry,
+        rustup,
+        vec!["cargo".to_string()],
+    )
+    .expect_err(expect);
+    assert_err_contains(&err, needles);
+}
+
 #[cfg(unix)]
 #[test]
 fn r5_p2_5_cargo_credentials_toml_approved_is_rejected() {
     // Codex R5 P2-5: the `.cargo/bin` carve-out must NOT extend to
     // `.cargo/credentials.toml`; approving that file fails the gate build
     // validation with the credential path in the diagnostic.
-    let root = r2_scratch("r5-p2-5-cred-toml");
-    let home = root.join("home");
-    let cargo_dir = home.join(".cargo");
-    std::fs::create_dir_all(cargo_dir.join("bin")).expect(".cargo/bin");
+    let (root, home, cargo_dir, registry, rustup, tree) =
+        r5_p2_5_cargo_scaffold("r5-p2-5-cred-toml");
     let cred = cargo_dir.join("credentials.toml");
-    std::fs::write(&cred, "[registry]\ntoken = \"secret\"\n").unwrap();
-    let registry = cargo_dir.join("registry");
-    std::fs::create_dir_all(&registry).expect("registry");
-    let rustup = root.join("rustup");
-    std::fs::create_dir_all(&rustup).expect("rustup");
-    let tree = root.join("ws");
-    std::fs::create_dir_all(&tree).expect("workspace");
-
-    let err = SandboxProfile::gate_build(
+    fs_write_bytes(&cred, b"[registry]\ntoken = \"secret\"\n");
+    r5_p2_5_cargo_reject(
         &tree,
         &home,
-        std::slice::from_ref(&cred),
+        &cred,
         &registry,
         &rustup,
-        vec!["cargo".to_string()],
-    )
-    .expect_err("approving .cargo/credentials.toml must be rejected");
-    let message = err.to_string();
-    assert!(message.contains("credentials.toml"), "{message}");
+        "approving .cargo/credentials.toml must be rejected",
+        &["credentials.toml"],
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -5653,29 +5691,18 @@ fn r5_p2_5_cargo_root_dir_approved_is_rejected() {
     // Codex R5 P2-5: approving the `.cargo` root itself (which contains the
     // credential store) stays denied even though its `bin` and `registry`
     // children are carved out.
-    let root = r2_scratch("r5-p2-5-cargo-root");
-    let home = root.join("home");
-    let cargo_root = home.join(".cargo");
-    std::fs::create_dir_all(cargo_root.join("bin")).expect(".cargo");
-    std::fs::write(cargo_root.join("credentials"), b"token\n").unwrap();
-    let registry = cargo_root.join("registry");
-    std::fs::create_dir_all(&registry).expect("registry");
-    let rustup = root.join("rustup");
-    std::fs::create_dir_all(&rustup).expect("rustup");
-    let tree = root.join("ws");
-    std::fs::create_dir_all(&tree).expect("workspace");
-
-    let err = SandboxProfile::gate_build(
+    let (root, home, cargo_root, registry, rustup, tree) =
+        r5_p2_5_cargo_scaffold("r5-p2-5-cargo-root");
+    fs_write_bytes(&cargo_root.join("credentials"), b"token\n");
+    r5_p2_5_cargo_reject(
         &tree,
         &home,
-        std::slice::from_ref(&cargo_root),
+        &cargo_root,
         &registry,
         &rustup,
-        vec!["cargo".to_string()],
-    )
-    .expect_err("approving the .cargo root must be rejected");
-    let message = err.to_string();
-    assert!(message.contains(".cargo"), "{message}");
+        "approving the .cargo root must be rejected",
+        &[".cargo"],
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -5685,30 +5712,20 @@ fn r5_p2_5_cargo_bin_dir_containing_credentials_file_approved_is_rejected() {
     // Codex R5 P2-5: `.cargo/bin` is an allowed toolchain directory, but the
     // recursive credential scan still applies to its contents; a
     // `.cargo/bin/credentials` leaf must reject the approval.
-    let root = r2_scratch("r5-p2-5-bin-creds");
-    let home = root.join("home");
-    let cargo_bin = home.join(".cargo/bin");
-    std::fs::create_dir_all(&cargo_bin).expect(".cargo/bin");
-    std::fs::write(cargo_bin.join("cargo"), b"#!/bin/sh\necho cargo\n").unwrap();
-    std::fs::write(cargo_bin.join("credentials"), b"registry-token\n").unwrap();
-    let registry = home.join(".cargo/registry");
-    std::fs::create_dir_all(&registry).expect("registry");
-    let rustup = root.join("rustup");
-    std::fs::create_dir_all(&rustup).expect("rustup");
-    let tree = root.join("ws");
-    std::fs::create_dir_all(&tree).expect("workspace");
-
-    let err = SandboxProfile::gate_build(
+    let (root, home, cargo_dir, registry, rustup, tree) =
+        r5_p2_5_cargo_scaffold("r5-p2-5-bin-creds");
+    let cargo_bin = cargo_dir.join("bin");
+    fs_write_bytes(&cargo_bin.join("cargo"), b"#!/bin/sh\necho cargo\n");
+    fs_write_bytes(&cargo_bin.join("credentials"), b"registry-token\n");
+    r5_p2_5_cargo_reject(
         &tree,
         &home,
-        std::slice::from_ref(&cargo_bin),
+        &cargo_bin,
         &registry,
         &rustup,
-        vec!["cargo".to_string()],
-    )
-    .expect_err("a .cargo/bin tree containing a credentials file must be rejected");
-    let message = err.to_string();
-    assert!(message.contains("credentials"), "{message}");
+        "a .cargo/bin tree containing a credentials file must be rejected",
+        &["credentials"],
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -6036,57 +6053,20 @@ fn r6_p1_1_systemd_wrap_shifts_pin_index_into_wrapped_argv() {
         "the native target program stays the resolved systemd-run"
     );
     let command = prepared.command();
-    let trampoline_program = Path::new(command.get_program());
-    let trampoline_name = trampoline_program
-        .file_name()
-        .and_then(|name| name.to_str())
-        .expect("trampoline interpreter has a file name");
-    assert!(
-        trampoline_program.is_absolute(),
-        "trampoline interpreter must be an absolute trusted path: {trampoline_program:?}"
-    );
-    let command_args: Vec<OsString> = command.get_args().map(OsStr::to_owned).collect();
     // Codex R11 F1 argument layouts:
     //   Perl:   <perl>   -e <script> <esc_prefix> <k> <prog> <target_args...>
     //   Python: <python> -I -S -c <script> <esc_prefix> <k>
     //           <allowed_count> <key...> <prog> <target_args...>
-    // Codex R12 P1-2: the Python program index is count-derived.
-    let (script_idx, esc_idx, k_idx, prog_idx) = match trampoline_name {
-        "perl" => {
-            assert_eq!(
-                command_args[0].to_string_lossy(),
-                "-e",
-                "Perl trampoline uses `-e <script>`: {command_args:?}"
-            );
-            (1usize, 2usize, 3usize, 4usize)
-        }
-        "python3" => {
-            assert_eq!(command_args[0].to_string_lossy(), "-I");
-            assert_eq!(command_args[1].to_string_lossy(), "-S");
-            assert_eq!(command_args[2].to_string_lossy(), "-c");
-            let allowed_count: usize = command_args[6]
-                .to_string_lossy()
-                .parse()
-                .expect("Python trampoline allowed_count is a decimal usize");
-            (3usize, 4usize, 5usize, 7 + allowed_count)
-        }
-        other => panic!("unexpected mask trampoline interpreter basename: {other}"),
-    };
+    // Codex R12 P1-2: the Python program index is count-derived. The shared
+    // `r11_trampoline_parts` parser performs the identical layout/index
+    // assertions (including the Python allowlist framing and the esc-prefix
+    // pigeonhole) and returns the script pieces.
+    let (trampoline_name, script, _esc_prefix, k, target_program) = r11_trampoline_parts(&prepared);
+    assert_eq!(k, "1", "K=1 mask pin passes k=1 to the trampoline");
     assert_eq!(
-        command_args[k_idx].to_string_lossy(),
-        "1",
-        "K=1 mask pin passes k=1 to the trampoline"
-    );
-    assert_eq!(
-        command_args[prog_idx].as_os_str(),
-        prepared.program().as_os_str(),
+        target_program,
+        prepared.program(),
         "the trampoline target program is the native plan program"
-    );
-    let script = command_args[script_idx].to_string_lossy().into_owned();
-    let esc_prefix = command_args[esc_idx].to_string_lossy().into_owned();
-    assert!(
-        esc_prefix.starts_with("__SPAWN_SANDBOX_ENV_ESC_"),
-        "escape prefix uses the prescribed pigeonhole form: {esc_prefix}"
     );
     // The spliced native argv lives in plan-argv coordinates on target_args;
     // the trampoline command args add the interpreter-prefix words before it.
@@ -6128,42 +6108,10 @@ fn r6_p1_1_systemd_wrap_shifts_pin_index_into_wrapped_argv() {
     );
     // The trusted interpreter script synthesizes the per-ordinal fd window
     // from /dev/null (the empty-mask contract) with CLOEXEC cleared and
-    // restores escaped env keys before exec.
-    match trampoline_name {
-        "perl" => {
-            assert!(
-                script.contains("for my $fd (3 .. 3 + $k - 1)"),
-                "Perl trampoline must synthesize fds 3..3+k-1: {script}"
-            );
-            assert!(
-                script.contains("POSIX::open(\"/dev/null\", O_RDONLY)"),
-                "Perl trampoline opens /dev/null per fd: {script}"
-            );
-            assert!(
-                script.contains("exec { $prog } $prog, @ARGV"),
-                "Perl trampoline execs the resolved target: {script}"
-            );
-        }
-        "python3" => {
-            assert!(
-                script.contains("for fd in range(3, 3 + k):"),
-                "Python trampoline must synthesize fds 3..3+k-1: {script}"
-            );
-            assert!(
-                script.contains("allowed_keys")
-                    && script.contains(
-                        "clean_env = {key: value for key, value in os.environb.items() if key in allowed_keys}"
-                    )
-                    && script.contains("os.execve(prog, [prog] + args, clean_env)"),
-                "Python trampoline execs the resolved target with the allowlist-filtered env: {script}"
-            );
-        }
-        _ => unreachable!("trampoline kind was matched above"),
-    }
-    assert!(
-        !script.contains("exec 3</dev/null"),
-        "the R10 shared-shell trampoline shape must be gone: {script}"
-    );
+    // restores escaped env keys before exec. The shared R11 trampoline
+    // contract asserts the full Perl/Python script shape (including the
+    // per-fd char-device/dup2/CLOEXEC checks and the R10 shell-shape removal).
+    r11_assert_trampoline_script(&trampoline_name, &script);
 
     // The outer trampoline Command carries exactly the three allowlisted env
     // vars, compared against the SAME dynamic map threaded into the backend
@@ -6195,6 +6143,32 @@ fn r6_p1_1_systemd_wrap_shifts_pin_index_into_wrapped_argv() {
 }
 
 #[cfg(unix)]
+/// Shared body for the Codex R6 P1-2 kernel-order `..` resolution cases:
+/// build the case's mount list against a fresh scratch dir, plan with the
+/// Engine profile + LoopbackOnly isolation, and assert the diagnostic carries
+/// every required needle and none of the forbidden ones. Each case keeps its
+/// own mount data, rationale comment and `cfg(unix)` gate at the call site.
+fn r6_p1_2_run_case(
+    name: &str,
+    scratch_label: &str,
+    build_mounts: impl FnOnce(&Path) -> Vec<MountSpec>,
+    expect: &str,
+    present: &[&str],
+    absent: &[&str],
+) {
+    let scratch = r2_scratch(scratch_label);
+    let profile = r4_engine_profile(
+        name,
+        build_mounts(&scratch),
+        r4_isolation(false, NetworkPolicy::LoopbackOnly),
+    );
+    let err = BwrapBackend::default().plan(&profile).expect_err(expect);
+    let message = err.to_string();
+    assert_text_contains(&message, present);
+    assert_text_absent(&message, absent);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
 #[test]
 fn r6_p1_2_case_a_raw_dotdot_through_alias_hits_earlier_shield() {
     // Codex R6 P1-2 case A (brief-mandated): an earlier non-root Tmpfs at
@@ -6203,43 +6177,34 @@ fn r6_p1_2_case_a_raw_dotdot_through_alias_hits_earlier_shield() {
     // expands `/a` to `/dst/child` and the following `..` pops the expanded
     // top frame, yielding `/dst/shield`; the order-aware shield check must
     // reject the bind instead of folding the lexical `..` away incorrectly.
-    let scratch = r2_scratch("r6-p1-2-a");
-    let profile = r4_engine_profile(
+    r6_p1_2_run_case(
         "r6-p1-2-case-a",
-        vec![
-            MountSpec::Tmpfs {
-                dst: PathBuf::from("/dst/shield"),
-                size_bytes: None,
-            },
-            MountSpec::Symlink {
-                target: PathBuf::from("/dst/child"),
-                link: PathBuf::from("/a"),
-            },
-            MountSpec::RoBind {
-                src: scratch.clone(),
-                dst: PathBuf::from("/a/../shield"),
-            },
-            // Writable-root requirement only; unique path, no overlap.
-            MountSpec::Tmpfs {
-                dst: PathBuf::from("/tmp/r6-p1-2-a-writable"),
-                size_bytes: None,
-            },
-        ],
-        r4_isolation(false, NetworkPolicy::LoopbackOnly),
+        "r6-p1-2-a",
+        |scratch| {
+            vec![
+                MountSpec::Tmpfs {
+                    dst: PathBuf::from("/dst/shield"),
+                    size_bytes: None,
+                },
+                MountSpec::Symlink {
+                    target: PathBuf::from("/dst/child"),
+                    link: PathBuf::from("/a"),
+                },
+                MountSpec::RoBind {
+                    src: scratch.to_path_buf(),
+                    dst: PathBuf::from("/a/../shield"),
+                },
+                // Writable-root requirement only; unique path, no overlap.
+                MountSpec::Tmpfs {
+                    dst: PathBuf::from("/tmp/r6-p1-2-a-writable"),
+                    size_bytes: None,
+                },
+            ]
+        },
+        "raw /a/../shield through the /a alias must hit the /dst/shield shield",
+        &["/dst/shield", "earlier non-root Tmpfs shield"],
+        &[],
     );
-    let err = BwrapBackend::default()
-        .plan(&profile)
-        .expect_err("raw /a/../shield through the /a alias must hit the /dst/shield shield");
-    let message = err.to_string();
-    assert!(
-        message.contains("/dst/shield"),
-        "diagnostic must name the kernel-order resolved shield form: {message}"
-    );
-    assert!(
-        message.contains("earlier non-root Tmpfs shield"),
-        "diagnostic must identify the earlier shield collision: {message}"
-    );
-    let _ = std::fs::remove_dir_all(&scratch);
 }
 
 #[cfg(unix)]
@@ -6249,46 +6214,37 @@ fn r6_p1_2_case_b_chained_symlink_dotdot_hits_earlier_shield() {
     // /a/../shield` where `/a -> /dst/child`; a RoBind at `/s` must resolve
     // through BOTH the nested raw `..` inside the alias target and the `/a`
     // expansion to `/dst/shield`, and be rejected by the same shield rule.
-    let scratch = r2_scratch("r6-p1-2-b");
-    let profile = r4_engine_profile(
+    r6_p1_2_run_case(
         "r6-p1-2-case-b",
-        vec![
-            MountSpec::Tmpfs {
-                dst: PathBuf::from("/dst/shield"),
-                size_bytes: None,
-            },
-            MountSpec::Symlink {
-                target: PathBuf::from("/dst/child"),
-                link: PathBuf::from("/a"),
-            },
-            MountSpec::Symlink {
-                target: PathBuf::from("/a/../shield"),
-                link: PathBuf::from("/s"),
-            },
-            MountSpec::RoBind {
-                src: scratch.clone(),
-                dst: PathBuf::from("/s"),
-            },
-            MountSpec::Tmpfs {
-                dst: PathBuf::from("/tmp/r6-p1-2-b-writable"),
-                size_bytes: None,
-            },
-        ],
-        r4_isolation(false, NetworkPolicy::LoopbackOnly),
-    );
-    let err = BwrapBackend::default().plan(&profile).expect_err(
+        "r6-p1-2-b",
+        |scratch| {
+            vec![
+                MountSpec::Tmpfs {
+                    dst: PathBuf::from("/dst/shield"),
+                    size_bytes: None,
+                },
+                MountSpec::Symlink {
+                    target: PathBuf::from("/dst/child"),
+                    link: PathBuf::from("/a"),
+                },
+                MountSpec::Symlink {
+                    target: PathBuf::from("/a/../shield"),
+                    link: PathBuf::from("/s"),
+                },
+                MountSpec::RoBind {
+                    src: scratch.to_path_buf(),
+                    dst: PathBuf::from("/s"),
+                },
+                MountSpec::Tmpfs {
+                    dst: PathBuf::from("/tmp/r6-p1-2-b-writable"),
+                    size_bytes: None,
+                },
+            ]
+        },
         "the chained /s -> /a/../shield alias must resolve onto /dst/shield and be rejected",
+        &["/dst/shield", "earlier non-root Tmpfs shield"],
+        &[],
     );
-    let message = err.to_string();
-    assert!(
-        message.contains("/dst/shield"),
-        "chained resolution must name /dst/shield: {message}"
-    );
-    assert!(
-        message.contains("earlier non-root Tmpfs shield"),
-        "must identify the shield collision: {message}"
-    );
-    let _ = std::fs::remove_dir_all(&scratch);
 }
 
 #[cfg(unix)]
@@ -6301,42 +6257,33 @@ fn r6_p1_2_raw_dotdot_non_shield_form_passes_layout_then_lexical_guard() {
     // bind destinations and fails closed with the dotdot reason. This pins the
     // two-layer contract: the layout walker understands raw dotdot for shield
     // adjudication, while emitted argv never carries a literal `..` path.
-    let scratch = r2_scratch("r6-p1-2-positive");
-    let profile = r4_engine_profile(
+    r6_p1_2_run_case(
         "r6-p1-2-positive",
-        vec![
-            MountSpec::Tmpfs {
-                dst: PathBuf::from("/dst/shield"),
-                size_bytes: None,
-            },
-            MountSpec::Symlink {
-                target: PathBuf::from("/dst/child"),
-                link: PathBuf::from("/a"),
-            },
-            MountSpec::RoBind {
-                src: scratch.clone(),
-                dst: PathBuf::from("/a/../ok"),
-            },
-            MountSpec::Tmpfs {
-                dst: PathBuf::from("/tmp/r6-p1-2-pos-writable"),
-                size_bytes: None,
-            },
-        ],
-        r4_isolation(false, NetworkPolicy::LoopbackOnly),
+        "r6-p1-2-positive",
+        |scratch| {
+            vec![
+                MountSpec::Tmpfs {
+                    dst: PathBuf::from("/dst/shield"),
+                    size_bytes: None,
+                },
+                MountSpec::Symlink {
+                    target: PathBuf::from("/dst/child"),
+                    link: PathBuf::from("/a"),
+                },
+                MountSpec::RoBind {
+                    src: scratch.to_path_buf(),
+                    dst: PathBuf::from("/a/../ok"),
+                },
+                MountSpec::Tmpfs {
+                    dst: PathBuf::from("/tmp/r6-p1-2-pos-writable"),
+                    size_bytes: None,
+                },
+            ]
+        },
+        "a literal '..' bind destination is still refused at emission",
+        &["'..'"],
+        &["earlier non-root Tmpfs shield"],
     );
-    let err = BwrapBackend::default()
-        .plan(&profile)
-        .expect_err("a literal '..' bind destination is still refused at emission");
-    let message = err.to_string();
-    assert!(
-        message.contains("'..'"),
-        "the strict lexical dotdot guard must fire after layout clears the form: {message}"
-    );
-    assert!(
-        !message.contains("earlier non-root Tmpfs shield"),
-        "the non-overlapping /dst/ok form must not be a shield collision: {message}"
-    );
-    let _ = std::fs::remove_dir_all(&scratch);
 }
 
 #[cfg(unix)]
@@ -7549,8 +7496,7 @@ fn r6_p2_5_approved_toolchain_colon_rejected() {
 #[test]
 #[allow(clippy::too_many_lines)] // full production plan -> prepare -> tamper -> real systemd+bwrap exec proof
 fn r6_p2_1_production_systemd_fd_pin_real_exec() {
-    let Some(bwrap) = r5_resolve_bwrap() else {
-        eprintln!("R6_P2_1_SKIP: no executable bwrap found");
+    let Some(bwrap) = r5_bwrap_or_skip("R6_P2_1") else {
         return;
     };
     let Some(systemd_run) = r5_resolve_systemd_run() else {
@@ -7569,38 +7515,9 @@ fn r6_p2_1_production_systemd_fd_pin_real_exec() {
     // map is threaded into this probe, the production backend, and the
     // cleanup stop (R10 F5).
     let user_env = r4_systemd_user_env();
-    let probe_unit = format!("pr410r6p21cap-{}", r5_nonce("cap"));
-    let cap = std::process::Command::new(&systemd_run)
-        .args([
-            "--user",
-            "--scope",
-            "--collect",
-            "--unit",
-            &probe_unit,
-            "/bin/true",
-        ])
-        .env_clear()
-        .envs(user_env.iter())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .output();
-    match cap {
-        Ok(out) if out.status.success() => {}
-        Ok(out) => {
-            eprintln!(
-                "R6_P2_1_SKIP: user systemd scope probe failed status={} stderr={}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
-            );
-            r5_best_effort_stop_user_unit(&systemd_run, &format!("{probe_unit}.scope"), &user_env);
-            return;
-        }
-        Err(e) => {
-            eprintln!("R6_P2_1_SKIP: systemd-run probe spawn failed: {e}");
-            return;
-        }
+    if !r5_user_systemd_capable(&systemd_run, &user_env, "R6_P2_1", "pr410r6p21cap") {
+        return;
     }
-    r5_best_effort_stop_user_unit(&systemd_run, &format!("{probe_unit}.scope"), &user_env);
 
     // Real 0444 empty mask inode. The profile places a generic RoBind of the
     // SAME (source, destination) pair FIRST and the identity-pinned MaskFile
@@ -7624,54 +7541,30 @@ fn r6_p2_1_production_systemd_fd_pin_real_exec() {
          then echo MARKER_LEAK_BAD; else echo MARKER_ABSENT; fi"
     );
 
+    let mut mounts = r5_real_fhs_mounts();
+    // Colliding pair: generic path bind first ...
+    mounts.push(MountSpec::RoBind {
+        src: mask_src.clone(),
+        dst: dst.clone(),
+    });
+    // ... identity-pinned MaskFile second; this slot becomes the
+    // --perms 0444 --ro-bind-data <fd> window after prepare_launch.
+    mounts.push(MountSpec::MaskFile {
+        empty_file: mask_src.clone(),
+        dst: dst.clone(),
+    });
+    // Writable-root requirement; unique path with no overlap.
+    mounts.push(MountSpec::Tmpfs {
+        dst: PathBuf::from("/r6-p2-1-write"),
+        size_bytes: None,
+    });
     let profile = SandboxProfile {
         kind: SandboxKind::Engine {
             engine_id: "codex".to_string(),
         },
         name: format!("r6-p2-1-production-flagship-{nonce}"),
         workdir: None,
-        mounts: vec![
-            // Real FHS trees so the workload's absolute helpers run through
-            // the full systemd -> bwrap chain exactly as production launches.
-            MountSpec::RoBind {
-                src: PathBuf::from("/usr"),
-                dst: PathBuf::from("/usr"),
-            },
-            MountSpec::RoBind {
-                src: PathBuf::from("/lib"),
-                dst: PathBuf::from("/lib"),
-            },
-            MountSpec::RoBind {
-                src: PathBuf::from("/lib64"),
-                dst: PathBuf::from("/lib64"),
-            },
-            MountSpec::RoBind {
-                src: PathBuf::from("/bin"),
-                dst: PathBuf::from("/bin"),
-            },
-            MountSpec::RoBind {
-                src: PathBuf::from("/etc"),
-                dst: PathBuf::from("/etc"),
-            },
-            MountSpec::Dev,
-            MountSpec::Proc,
-            // Colliding pair: generic path bind first ...
-            MountSpec::RoBind {
-                src: mask_src.clone(),
-                dst: dst.clone(),
-            },
-            // ... identity-pinned MaskFile second; this slot becomes the
-            // --perms 0444 --ro-bind-data <fd> window after prepare_launch.
-            MountSpec::MaskFile {
-                empty_file: mask_src.clone(),
-                dst: dst.clone(),
-            },
-            // Writable-root requirement; unique path with no overlap.
-            MountSpec::Tmpfs {
-                dst: PathBuf::from("/r6-p2-1-write"),
-                size_bytes: None,
-            },
-        ],
+        mounts,
         env: EnvPolicy::default(),
         isolation: r4_isolation(false, NetworkPolicy::Inherited),
         // Real cgroup limit: the production planner compiles a CgroupV2Plan
@@ -7818,14 +7711,7 @@ fn r6_p2_1_production_systemd_fd_pin_real_exec() {
         launch_unit.starts_with(&format!("{compiled_unit}-l")),
         "the launch unit derives from the compiled name: {launch_unit}"
     );
-    let fd_window = prepared_args
-        .windows(5)
-        .find(|w| {
-            w[0] == OsStr::new("--perms")
-                && w[1] == OsStr::new("0444")
-                && w[2] == OsStr::new("--ro-bind-data")
-                && w[4] == dst.as_os_str()
-        })
+    let fd_window = find_ro_bind_data_window(&prepared_args, &dst_word)
         .expect("the spliced --perms 0444 --ro-bind-data <fd> <dst> window");
     let fd_token = fd_window[3].clone();
     assert_eq!(
@@ -7863,13 +7749,7 @@ fn r6_p2_1_production_systemd_fd_pin_real_exec() {
     // MaskFile contract is an empty 0444 regular file, so the replacement
     // marker can never reach the sandbox. The post-replace identity gate
     // still fails closed for any later prepare/verify. ----
-    std::fs::remove_file(mask.path()).expect("unlink the pinned host mask path");
-    std::fs::write(mask.path(), &marker).expect("replace the host path with a secret marker");
-    assert_eq!(
-        std::fs::read_to_string(mask.path()).expect("replacement readable"),
-        marker,
-        "the host path really carries the replacement marker"
-    );
+    r5_replace_mask_marker(&mask, &marker);
     assert!(
         plan.verify_pinned_mounts().is_err(),
         "post-replace identity re-verification must fail closed"
@@ -7896,38 +7776,12 @@ fn r6_p2_1_production_systemd_fd_pin_real_exec() {
         stderr.contains("Running scope as unit"),
         "systemd-run must announce the scope on stderr: {stderr}"
     );
-    assert!(
-        stdout.contains(&format!("R6_P2_1_PROD_NONCE={nonce}")),
-        "the workload ran through the production systemd chain: {stdout}"
+    r5_assert_single_mask_proof(
+        &stdout,
+        &format!("R6_P2_1_PROD_NONCE={nonce}"),
+        "R6-P2-1-SECRET-REPLACEMENT",
     );
-    assert!(
-        stdout.contains("mode=444"),
-        "the FD-pinned mask mode must be 444 inside the nested bwrap: {stdout}"
-    );
-    assert!(
-        stdout.contains("size=0"),
-        "the FD-pinned mask size must be 0 (the original empty inode): {stdout}"
-    );
-    assert!(
-        stdout.contains("regular empty file"),
-        "the FD-pinned mask type must be regular empty file: {stdout}"
-    );
-    assert!(
-        stdout.contains("BYTES:\n0"),
-        "cat|wc must report 0 bytes through the chain: {stdout}"
-    );
-    assert!(
-        stdout.contains("WRITE=DENIED"),
-        "the pinned mask must be read-only through systemd+bwrap: {stdout}"
-    );
-    assert!(
-        stdout.contains("MARKER_ABSENT"),
-        "the replacement marker must be shadowed by the FD pin: {stdout}"
-    );
-    assert!(
-        !stdout.contains("R6-P2-1-SECRET-REPLACEMENT"),
-        "the unlinked/replaced host marker must NOT cross the FD pin: {stdout}"
-    );
+    assert_text_contains(&stdout, &["MARKER_ABSENT"]);
     eprintln!(
         "R6_P2_1_PRODUCTION_SYSTEMD_FD_PIN_PROOF_OK nonce={nonce} fd={} unit={launch_unit}",
         fd_token.to_string_lossy()
@@ -7965,31 +7819,20 @@ fn r11_f1_twelve_mask_pins_use_distinct_fds_3_to_14_under_real_bwrap() {
     /// Test-side mirror of `backend::MASK_TRAMPOLINE_FD_BASE`.
     const FD_BASE: usize = 3;
 
-    let Some(bwrap) = r5_resolve_bwrap() else {
-        eprintln!("R11_F1_12MASK_SKIP: no executable bwrap found");
+    let Some(bwrap) = r5_bwrap_or_skip("R11_F1_12MASK") else {
         return;
     };
     eprintln!("R11_F1_12MASK_REAL_BWRAP={}", bwrap.display());
 
     let scratch = r2_scratch("r11-multi-mask");
     let mask_dir = scratch.join("masks");
-    std::fs::create_dir_all(&mask_dir).expect("create the twelve-mask scratch directory");
-    std::fs::set_permissions(&mask_dir, PermissionsExt::from_mode(0o700))
-        .expect("chmod 0700 mask directory");
+    fs_mkdir_all(&mask_dir);
+    fs_chmod(&mask_dir, 0o700);
 
     let nonce = r5_nonce("m12");
     let view_root = PathBuf::from("/r11-multi");
     let mut mask_paths = Vec::with_capacity(K);
-    let mut mounts = Vec::with_capacity(K + 9);
-    // Real FHS trees so the workload's absolute helpers run through bwrap.
-    for tree in ["/usr", "/lib", "/lib64", "/bin", "/etc"] {
-        mounts.push(MountSpec::RoBind {
-            src: PathBuf::from(tree),
-            dst: PathBuf::from(tree),
-        });
-    }
-    mounts.push(MountSpec::Dev);
-    mounts.push(MountSpec::Proc);
+    let mut mounts = r5_real_fhs_mounts();
     mounts.push(MountSpec::Tmpfs {
         dst: PathBuf::from("/tmp"),
         size_bytes: None,
@@ -8007,8 +7850,7 @@ fn r11_f1_twelve_mask_pins_use_distinct_fds_3_to_14_under_real_bwrap() {
             .open(&host)
             .expect("create empty mask file");
         drop(file);
-        std::fs::set_permissions(&host, PermissionsExt::from_mode(0o444))
-            .expect("chmod 0444 mask file");
+        fs_chmod(&host, 0o444);
         let dst = view_root.join(&name);
         mounts.push(MountSpec::MaskFile {
             empty_file: host.clone(),
@@ -8139,7 +7981,7 @@ fn r11_f1_twelve_mask_pins_use_distinct_fds_3_to_14_under_real_bwrap() {
     for (i, host) in mask_paths.iter().enumerate() {
         std::fs::remove_file(host).expect("unlink the 0444 mask inode");
         let marker = format!("R11-M12-MARKER-{i:02}-{nonce}\n");
-        std::fs::write(host, marker).expect("replace the mask path with a marker");
+        fs_write_bytes(host, marker.as_bytes());
     }
     assert!(
         plan.verify_pinned_mounts().is_err(),
@@ -8162,13 +8004,9 @@ fn r11_f1_twelve_mask_pins_use_distinct_fds_3_to_14_under_real_bwrap() {
         "twelve-mask workload must succeed; status={} stderr={stderr}",
         output.status
     );
-    assert!(
-        stdout.contains(&format!("R11_M12_NONCE={nonce}")),
-        "the workload ran inside the nested bwrap: {stdout}"
-    );
-    assert!(
-        stdout.contains("R11_M12_ALL_DONE"),
-        "all twelve proof blocks must complete: {stdout}"
+    assert_text_contains(
+        &stdout,
+        &[&format!("R11_M12_NONCE={nonce}"), "R11_M12_ALL_DONE"],
     );
     assert_eq!(
         stdout
@@ -8178,30 +8016,18 @@ fn r11_f1_twelve_mask_pins_use_distinct_fds_3_to_14_under_real_bwrap() {
         "every one of the twelve masks must be a 0444 zero-byte regular file: {stdout}"
     );
     for i in 0..K {
-        assert!(
-            stdout.contains(&format!("R11_M12_{i:02}_BYTES\n0")),
-            "mask {i:02} must report zero bytes: {stdout}"
-        );
-        assert!(
-            stdout.contains(&format!("R11_M12_{i:02}_WRITE=DENIED")),
-            "mask {i:02} writes must be denied: {stdout}"
-        );
-        assert!(
-            stdout.contains(&format!("R11_M12_{i:02}_MARKER=ABSENT")),
-            "mask {i:02} must not contain the replacement marker: {stdout}"
+        assert_text_contains(
+            &stdout,
+            &[
+                &format!("R11_M12_{i:02}_BYTES\n0"),
+                &format!("R11_M12_{i:02}_WRITE=DENIED"),
+                &format!("R11_M12_{i:02}_MARKER=ABSENT"),
+            ],
         );
     }
-    assert!(
-        !stdout.contains("WRITE=OK_BAD"),
-        "no mask may be writable: {stdout}"
-    );
-    assert!(
-        !stdout.contains("MARKER=LEAK_BAD"),
-        "no replacement marker may cross the per-fd synthesis: {stdout}"
-    );
-    assert!(
-        !stdout.contains("R11-M12-MARKER"),
-        "the distinct tamper markers must never appear in sandbox output: {stdout}"
+    assert_text_absent(
+        &stdout,
+        &["WRITE=OK_BAD", "MARKER=LEAK_BAD", "R11-M12-MARKER"],
     );
     eprintln!(
         "R11_F1_12MASK_PROOF_OK nonce={nonce} windows={K} fd_tokens=3..=14 trampoline={tramp_kind}"
