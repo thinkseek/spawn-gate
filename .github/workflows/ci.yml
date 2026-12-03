@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  # Fast correctness gate on the primary supported host.
+  test-x86_64:
+    name: fmt / clippy / test / release-build (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install bubblewrap (real sandbox backend for integration tests)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap uidmap
+
+      - name: Install Rust 1.95.0 (pinned by rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (workspace, all targets, warnings denied)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace test suite
+        run: cargo test --workspace --locked
+
+      - name: Release build of both binaries
+        run: cargo build --release --locked --bin spawn-gate --bin spawn-check
+
+  # De-risk the aarch64 release matrix on every push: the release workflow
+  # ships linux-aarch64 binaries built on ubuntu-24.04-arm.
+  build-aarch64:
+    name: release-build (aarch64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.95.0 (pinned by rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          targets: aarch64-unknown-linux-gnu
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Release build of both binaries (native aarch64)
+        run: cargo build --release --locked --target aarch64-unknown-linux-gnu --bin spawn-gate --bin spawn-check
