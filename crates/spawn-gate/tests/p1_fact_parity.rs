@@ -457,6 +457,13 @@ struct Ran {
     cand_calls: usize,
 }
 
+impl Ran {
+    /// Small helper so assertions can scan the joined stdout.
+    fn stdout_contains(&self, needle: &str) -> bool {
+        self.stdout.contains(needle)
+    }
+}
+
 fn run_parity(req: &GateRequest, mut exec: ScriptedExec) -> Ran {
     let out = run_gate(req, &mut exec);
     let typed = match &out.fact {
@@ -523,673 +530,626 @@ fn line<'a>(ran: &'a Ran, label: &str) -> &'a str {
 }
 
 // ---------------------------------------------------------------------------
-// Task (`180.sh`) matrix.
+// Compact matrix tables.
+//
+// Each of the three parity walks is one `parity_matrix!` invocation: every
+// labeled runtime case (T1..T12, C1..C15, O1..O22, including the codes the
+// imperative version expanded with loops) is a single positional
+// `MatrixCase` row carrying its exact ordered script rows, expected reader
+// class and every fact/stdout/call assertion the old bodies made.
+// `run_matrix` is the shared body; the macro emits the three original
+// `#[test]` names so the inventory slice is unchanged. Dense row layout
+// inside the macro token trees is intentional and stays readable (long
+// fixture literals keep their own lines); rustfmt leaves custom macro
+// invocations alone.
 // ---------------------------------------------------------------------------
 
-#[test]
-fn parity_task_outcomes_all_readable() {
-    // T1: base red twice (agreement), candidate 3/3 with one METRIC -> accepted.
-    let mut exec = ScriptedExec::new();
-    exec.push(RunTree::Base, "180.sh", 1, "");
-    exec.push(RunTree::Base, "180.sh", 1, "");
-    exec.push(
-        RunTree::Candidate,
-        "180.sh",
-        0,
-        "ok\nMETRIC gate_ms ms=42.5\n",
-    );
-    exec.push(RunTree::Candidate, "180.sh", 0, "ok\n");
-    exec.push(RunTree::Candidate, "180.sh", 0, "ok\n");
-    let ran = assert_case("T1 accepted 3of3", &task_req(), exec, Class::Accepted);
-    let l = line(&ran, "T1");
-    assert!(l.contains("\"verdict\":\"accepted\""), "{l}");
-    assert!(l.contains("METRIC gate_ms ms=42.5"), "{l}");
-    assert_eq!(ran.base_calls, 2);
-    assert_eq!(ran.cand_calls, 3);
+/// Short tree aliases for matrix rows (the scenario name is fixed per matrix).
+const BASE_TREE: RunTree = RunTree::Base;
+const CAND_TREE: RunTree = RunTree::Candidate;
 
-    // T2: first candidate run exits 1 -> rejected immediately.
-    let mut exec = ScriptedExec::new();
-    exec.push(RunTree::Base, "180.sh", 1, "");
-    exec.push(RunTree::Base, "180.sh", 1, "");
-    exec.push(RunTree::Candidate, "180.sh", 1, "");
-    let ran = assert_case(
-        "T2 cand first 1 rejected",
-        &task_req(),
-        exec,
-        Class::Rejected,
-    );
-    assert!(line(&ran, "T2").contains("scenario fails on the candidate"));
-    assert_eq!(ran.cand_calls, 1);
+/// The fixed scenario names each matrix drives (the request builders take
+/// the name so C12 can additionally pin `base_check`).
+const CHECK_NAME: &str = "check-tests.sh";
+const OBJECTIVE_NAME: &str = "001.sh";
 
-    // T3: candidate 0 then 1 -> unstable rejection with the (0,1) label.
-    let mut exec = ScriptedExec::new();
-    exec.push(RunTree::Base, "180.sh", 1, "");
-    exec.push(RunTree::Base, "180.sh", 1, "");
-    exec.push(RunTree::Candidate, "180.sh", 0, "");
-    exec.push(RunTree::Candidate, "180.sh", 1, "");
-    let ran = assert_case(
-        "T3 cand 0,1 unstable rejected",
-        &task_req(),
-        exec,
-        Class::Rejected,
-    );
-    let l = line(&ran, "T3");
-    assert!(l.contains("unstable on the candidate (0,1)"), "{l}");
-
-    // T4: candidate 0 then bare exit 5 stays a schema-valid Rejected verdict
-    // (the task 3-of-3 loop treats any non-zero as a candidate vote); only
-    // BASE-side bare 5 is normalized to CannotJudge (P1-3 boundary).
-    let mut exec = ScriptedExec::new();
-    exec.push(RunTree::Base, "180.sh", 1, "");
-    exec.push(RunTree::Base, "180.sh", 1, "");
-    exec.push(RunTree::Candidate, "180.sh", 0, "");
-    exec.push(RunTree::Candidate, "180.sh", 5, "");
-    let ran = assert_case(
-        "T4 cand 0,5 rejected verdict",
-        &task_req(),
-        exec,
-        Class::Rejected,
-    );
-    let l = line(&ran, "T4");
-    assert!(l.contains("(0,5)"), "{l}");
-    assert!(!l.contains("\"no_room\":true"), "{l}");
-
-    // T5/T7/T10: first base code rows.
-    for (code, expected, runs_fragment) in [
-        (5, Class::CannotJudge, "\"runs\":\"5\""),
-        (6, Class::CannotJudge, "\"runs\":\"6\""),
-        (2, Class::HostFault, "\"runs\":\"2\""),
-        (127, Class::HostFault, "\"runs\":\"127\""),
-    ] {
-        let mut exec = ScriptedExec::new();
-        exec.push(RunTree::Base, "180.sh", code, "");
-        let label = format!("T5/7/10 base first {code}");
-        let ran = assert_case(&label, &task_req(), exec, expected);
-        let l = line(&ran, &label);
-        assert!(l.contains(runs_fragment), "[{label}] {l}");
-        assert_eq!(ran.cand_calls, 0, "[{label}] no candidate calls");
-        if code == 5 {
-            assert!(l.contains("\"cannot_judge\":true"), "{l}");
-            assert!(!l.contains("\"no_room\":true"), "{l}");
-            assert!(l.contains("exit 5"), "{l}");
-        }
-        if code == 2 || code == 127 {
-            assert!(l.contains("\"on\":\"base\""), "{l}");
-            assert!(l.contains("\"tree\":\"base\""), "{l}");
-        }
-    }
-
-    // T6/T8: base pair 1,<second>.
-    for (second, expected, runs) in [
-        (5, Class::CannotJudge, "1,5"),
-        (6, Class::CannotJudge, "1,6"),
-        (2, Class::HostFault, "1,2"),
-        (127, Class::HostFault, "1,127"),
-    ] {
-        let mut exec = ScriptedExec::new();
-        exec.push(RunTree::Base, "180.sh", 1, "");
-        exec.push(RunTree::Base, "180.sh", second, "");
-        let label = format!("T6/8 base pair 1,{second}");
-        let ran = assert_case(&label, &task_req(), exec, expected);
-        let l = line(&ran, &label);
-        assert!(l.contains(&format!("\"runs\":\"{runs}\"")), "[{label}] {l}");
-    }
-
-    // T9: base 1 then 0 -> exit 4 base self-disagreement, no fact.
-    let mut exec = ScriptedExec::new();
-    exec.push(RunTree::Base, "180.sh", 1, "");
-    exec.push(RunTree::Base, "180.sh", 0, "");
-    let ran = assert_case(
-        "T9 base 1,0 disagrees",
-        &task_req(),
-        exec,
-        Class::BaseDisagrees,
-    );
-    assert!(ran.line.is_none(), "exit 4 must carry no fact");
-    assert_eq!(ran.exit, 4);
-    assert!(ran.stdout_contains("exited 1, then 0 on the base"));
-
-    // T11: base executor error (with or without sentinel text) -> valid
-    // sandbox fact, tree=base.
-    for message in [
-        "sandbox_never_started: marker missing",
-        "bwrap: creating namespace failed: Operation not permitted",
-    ] {
-        let mut exec = ScriptedExec::new();
-        exec.push_error(RunTree::Base, "180.sh", message);
-        let label = format!("T11 base sandbox error: {message}");
-        let ran = assert_case(&label, &task_req(), exec, Class::HostFault);
-        let l = line(&ran, &label);
-        assert!(l.contains("\"on\":\"sandbox\""), "[{label}] {l}");
-        assert!(
-            l.contains("\"evidence\":\"sandbox_never_started\""),
-            "[{label}] {l}"
-        );
-        assert!(l.contains("\"tree\":\"base\""), "[{label}] {l}");
-        assert!(
-            l.contains(message),
-            "[{label}] reason must preserve error: {l}"
-        );
-        assert_eq!(ran.base_calls, 1);
-        assert_eq!(ran.cand_calls, 0);
-    }
-
-    // T12: base agrees red, then the candidate sandbox never starts ->
-    // sandbox fact tree=candidate.
-    let mut exec = ScriptedExec::new();
-    exec.push(RunTree::Base, "180.sh", 1, "");
-    exec.push(RunTree::Base, "180.sh", 1, "");
-    exec.push_error(
-        RunTree::Candidate,
-        "180.sh",
-        "sandbox_never_started: spawn failed",
-    );
-    let ran = assert_case(
-        "T12 candidate sandbox error",
-        &task_req(),
-        exec,
-        Class::HostFault,
-    );
-    let l = line(&ran, "T12");
-    assert!(l.contains("\"on\":\"sandbox\""), "{l}");
-    assert!(l.contains("\"tree\":\"candidate\""), "{l}");
-    assert!(l.contains("\"runs\":\"1\""), "{l}");
-    assert_eq!(ran.base_calls, 2);
-    assert_eq!(ran.cand_calls, 1);
+/// One queued invocation: `Out` queues `(exit code, stdout)`; `Err` queues an
+/// executor error whose message is asserted verbatim.
+#[derive(Clone, Copy)]
+enum Row<'a> {
+    Out(RunTree, i32, &'a str),
+    Err(RunTree, &'a str),
 }
 
-// Small helper so assertions can scan the joined stdout.
-impl Ran {
-    fn stdout_contains(&self, needle: &str) -> bool {
-        self.stdout.contains(needle)
+/// Build the scripted executor for one scenario from compact ordered rows.
+fn script(name: &str, rows: &[Row<'_>]) -> ScriptedExec {
+    let mut exec = ScriptedExec::new();
+    for row in rows {
+        match *row {
+            Row::Out(tree, code, stdout) => exec.push(tree, name, code, stdout),
+            Row::Err(tree, message) => exec.push_error(tree, name, message),
+        }
     }
+    exec
+}
+
+/// Which canonical request builder a matrix row drives.
+#[derive(Clone, Copy)]
+enum ReqKind {
+    /// `task_req()` — the `180.sh` task-only request.
+    Task,
+    /// `check_req(name, None)` — a single Check scenario.
+    Check,
+    /// `check_req(name, Some(name))` — the C12 double-base main-red shape.
+    CheckBase,
+    /// `objective_req(name)` — a single Objective scenario, uncached.
+    Objective,
+    /// `cached_objective_req(name, Solved)` — O21 cached-solved skip.
+    CachedSolved,
+    /// `cached_objective_req(name, Unsolved)` — O22 cached-unsolved reuse.
+    CachedUnsolved,
+}
+
+fn build_req(kind: ReqKind, name: &str) -> GateRequest {
+    match kind {
+        ReqKind::Task => task_req(),
+        ReqKind::Check => check_req(name, None),
+        ReqKind::CheckBase => check_req(name, Some(name)),
+        ReqKind::Objective => objective_req(name),
+        ReqKind::CachedSolved => cached_objective_req(name, BaseCacheResult::Solved),
+        ReqKind::CachedUnsolved => cached_objective_req(name, BaseCacheResult::Unsolved),
+    }
+}
+
+/// One matrix case. Positional fields:
+/// `(label, scenario name, request kind, expected reader class, ordered
+/// script rows, fact-line needles all required, fact-line forbidden needles,
+/// joined-stdout needles, exact (base calls, candidate calls))`.
+///
+/// The exit-4 `BaseDisagrees` terminal always carries no fact line and exits
+/// 4; the shared driver pins that invariant for T9/O3, so rows need no
+/// per-case flag.
+type MatrixCase<'a> = (
+    &'a str,
+    &'a str,
+    ReqKind,
+    Class,
+    &'a [Row<'a>],
+    &'a [&'a str],
+    &'a [&'a str],
+    &'a [&'a str],
+    Option<(usize, usize)>,
+);
+
+/// Shared body for every matrix row: build the request and scripted executor,
+/// drive the REAL `run_gate` state machine through `assert_case`, then apply
+/// the row's exact assertions.
+fn run_matrix(rows: &[MatrixCase<'_>]) {
+    for &(label, name, req_kind, expected, script_rows, need, absent, stdout_need, calls) in rows {
+        let req = build_req(req_kind, name);
+        let ran = assert_case(label, &req, script(name, script_rows), expected);
+
+        if expected == Class::BaseDisagrees {
+            // T9/O3: exit 4 is the strict base self-disagreement terminal;
+            // the engine emits no fact line for it.
+            assert!(
+                ran.line.is_none(),
+                "[{label}] exit-4 disagreement must carry no fact line"
+            );
+            assert_eq!(ran.exit, 4, "[{label}] disagreement exit code");
+        } else {
+            let fact = line(&ran, label);
+            for needle in need {
+                assert!(
+                    fact.contains(needle),
+                    "[{label}] expected `{needle}` in fact line: {fact}"
+                );
+            }
+            for needle in absent {
+                assert!(
+                    !fact.contains(needle),
+                    "[{label}] unexpected `{needle}` in fact line: {fact}"
+                );
+            }
+        }
+
+        for needle in stdout_need {
+            assert!(
+                ran.stdout_contains(needle),
+                "[{label}] expected stdout `{needle}` in joined logs: {}",
+                ran.stdout
+            );
+        }
+
+        if let Some((base_calls, cand_calls)) = calls {
+            assert_eq!(ran.base_calls, base_calls, "[{label}] base call count");
+            assert_eq!(ran.cand_calls, cand_calls, "[{label}] candidate call count");
+        }
+    }
+}
+
+/// Emit one of the three original parity test names over a dense case table.
+macro_rules! parity_matrix {
+    ($name:ident => [ $($row:expr),* $(,)? ]) => {
+        #[test]
+        fn $name() {
+            run_matrix(&[ $($row),* ]);
+        }
+    };
+}
+
+/// Assert a raw host-fact JSON shape classifies as `class` under the port
+/// reader and the exit-6 `decide` gate returns the same class.
+fn assert_host_shape(json: &str, class: Class) {
+    assert_eq!(port_host_fact_class(json), Some(class), "{json}");
+    assert_eq!(port_decide(6, "", Some(json)), class);
+}
+
+/// Assert a raw host-fact JSON shape is rejected by the port reader and the
+/// exit-6 decide gate degrades to `Aborted`.
+fn assert_host_shape_rejected(json: &str) {
+    assert_eq!(port_host_fact_class(json), None, "{json}");
+    assert_eq!(port_decide(6, "", Some(json)), Class::Aborted);
+}
+
+/// Assert a raw no-room JSON shape maps to `kind` (`Some("slot")` /
+/// `Some("disk")` / `None`); the exit-5 decide gate maps a recognized shape
+/// to `NoRoom` and an unrecognized one to `Aborted` via the port fall-through.
+fn assert_no_room_shape(json: &str, kind: Option<&str>) {
+    assert_eq!(port_no_room(json), kind);
+    let expected = if kind.is_some() {
+        Class::NoRoom
+    } else {
+        Class::Aborted
+    };
+    assert_eq!(port_decide(5, "", Some(json)), expected);
+}
+
+// ---------------------------------------------------------------------------
+// Task (`180.sh`) matrix — T1..T12; the loop-expanded code families are
+// explicit rows so every runtime case keeps its own label and teeth.
+// ---------------------------------------------------------------------------
+
+parity_matrix! {
+    parity_task_outcomes_all_readable => [
+        // T1: base red twice (agreement), candidate 3/3 with one METRIC -> accepted.
+        (
+            "T1 accepted 3of3", "180.sh", ReqKind::Task, Class::Accepted,
+            &[
+                Row::Out(BASE_TREE, 1, ""),
+                Row::Out(BASE_TREE, 1, ""),
+                Row::Out(CAND_TREE, 0, "ok\nMETRIC gate_ms ms=42.5\n"),
+                Row::Out(CAND_TREE, 0, "ok\n"),
+                Row::Out(CAND_TREE, 0, "ok\n"),
+            ],
+            &["\"verdict\":\"accepted\"", "METRIC gate_ms ms=42.5"],
+            &[], &[], Some((2, 3)),
+        ),
+        // T2: first candidate run exits 1 -> rejected immediately.
+        (
+            "T2 cand first 1 rejected", "180.sh", ReqKind::Task, Class::Rejected,
+            &[Row::Out(BASE_TREE, 1, ""), Row::Out(BASE_TREE, 1, ""), Row::Out(CAND_TREE, 1, "")],
+            &["scenario fails on the candidate"], &[], &[], Some((2, 1)),
+        ),
+        // T3: candidate 0 then 1 -> unstable rejection with the (0,1) label.
+        (
+            "T3 cand 0,1 unstable rejected", "180.sh", ReqKind::Task, Class::Rejected,
+            &[
+                Row::Out(BASE_TREE, 1, ""), Row::Out(BASE_TREE, 1, ""),
+                Row::Out(CAND_TREE, 0, ""), Row::Out(CAND_TREE, 1, ""),
+            ],
+            &["unstable on the candidate (0,1)"], &[], &[], Some((2, 2)),
+        ),
+        // T4: candidate 0 then bare exit 5 stays a schema-valid Rejected verdict
+        // (the task 3-of-3 loop treats any non-zero as a candidate vote); only
+        // BASE-side bare 5 is normalized to CannotJudge (P1-3 boundary).
+        (
+            "T4 cand 0,5 rejected verdict", "180.sh", ReqKind::Task, Class::Rejected,
+            &[
+                Row::Out(BASE_TREE, 1, ""), Row::Out(BASE_TREE, 1, ""),
+                Row::Out(CAND_TREE, 0, ""), Row::Out(CAND_TREE, 5, ""),
+            ],
+            &["(0,5)"], &["\"no_room\":true"], &[], Some((2, 2)),
+        ),
+        // T5/T7/T10: first base code rows. The code-5 row additionally pins
+        // cannot_judge + the literal "exit 5" and forbids no_room; the
+        // code-2/127 rows pin the base tree attribution.
+        ("T5/7/10 base first 5", "180.sh", ReqKind::Task, Class::CannotJudge,
+            &[Row::Out(BASE_TREE, 5, "")],
+            &["\"runs\":\"5\"", "\"cannot_judge\":true", "exit 5"],
+            &["\"no_room\":true"], &[], Some((1, 0))),
+        ("T5/7/10 base first 6", "180.sh", ReqKind::Task, Class::CannotJudge,
+            &[Row::Out(BASE_TREE, 6, "")],
+            &["\"runs\":\"6\""], &[], &[], Some((1, 0))),
+        ("T5/7/10 base first 2", "180.sh", ReqKind::Task, Class::HostFault,
+            &[Row::Out(BASE_TREE, 2, "")],
+            &["\"runs\":\"2\"", "\"on\":\"base\"", "\"tree\":\"base\""],
+            &[], &[], Some((1, 0))),
+        ("T5/7/10 base first 127", "180.sh", ReqKind::Task, Class::HostFault,
+            &[Row::Out(BASE_TREE, 127, "")],
+            &["\"runs\":\"127\"", "\"on\":\"base\"", "\"tree\":\"base\""],
+            &[], &[], Some((1, 0))),
+        // T6/T8: base pair 1,<second>.
+        ("T6/8 base pair 1,5", "180.sh", ReqKind::Task, Class::CannotJudge,
+            &[Row::Out(BASE_TREE, 1, ""), Row::Out(BASE_TREE, 5, "")],
+            &["\"runs\":\"1,5\""], &[], &[], Some((2, 0))),
+        ("T6/8 base pair 1,6", "180.sh", ReqKind::Task, Class::CannotJudge,
+            &[Row::Out(BASE_TREE, 1, ""), Row::Out(BASE_TREE, 6, "")],
+            &["\"runs\":\"1,6\""], &[], &[], Some((2, 0))),
+        ("T6/8 base pair 1,2", "180.sh", ReqKind::Task, Class::HostFault,
+            &[Row::Out(BASE_TREE, 1, ""), Row::Out(BASE_TREE, 2, "")],
+            &["\"runs\":\"1,2\""], &[], &[], Some((2, 0))),
+        ("T6/8 base pair 1,127", "180.sh", ReqKind::Task, Class::HostFault,
+            &[Row::Out(BASE_TREE, 1, ""), Row::Out(BASE_TREE, 127, "")],
+            &["\"runs\":\"1,127\""], &[], &[], Some((2, 0))),
+        // T9: base 1 then 0 -> exit 4 base self-disagreement, no fact.
+        ("T9 base 1,0 disagrees", "180.sh", ReqKind::Task, Class::BaseDisagrees,
+            &[Row::Out(BASE_TREE, 1, ""), Row::Out(BASE_TREE, 0, "")],
+            &[], &[], &["exited 1, then 0 on the base"], Some((2, 0))),
+        // T11: base executor error (with or without sentinel text) -> valid
+        // sandbox fact, tree=base.
+        (
+            "T11 base sandbox error: sandbox_never_started: marker missing",
+            "180.sh", ReqKind::Task, Class::HostFault,
+            &[Row::Err(BASE_TREE, "sandbox_never_started: marker missing")],
+            &[
+                "\"on\":\"sandbox\"", "\"evidence\":\"sandbox_never_started\"", "\"tree\":\"base\"",
+                "sandbox_never_started: marker missing",
+            ],
+            &[], &[], Some((1, 0)),
+        ),
+        (
+            "T11 base sandbox error: bwrap: creating namespace failed: Operation not permitted",
+            "180.sh", ReqKind::Task, Class::HostFault,
+            &[Row::Err(BASE_TREE, "bwrap: creating namespace failed: Operation not permitted")],
+            &[
+                "\"on\":\"sandbox\"", "\"evidence\":\"sandbox_never_started\"", "\"tree\":\"base\"",
+                "bwrap: creating namespace failed: Operation not permitted",
+            ],
+            &[], &[], Some((1, 0)),
+        ),
+        // T12: base agrees red, then the candidate sandbox never starts ->
+        // sandbox fact tree=candidate.
+        (
+            "T12 candidate sandbox error", "180.sh", ReqKind::Task, Class::HostFault,
+            &[
+                Row::Out(BASE_TREE, 1, ""),
+                Row::Out(BASE_TREE, 1, ""),
+                Row::Err(CAND_TREE, "sandbox_never_started: spawn failed"),
+            ],
+            &["\"on\":\"sandbox\"", "\"tree\":\"candidate\"", "\"runs\":\"1\""],
+            &[], &[], Some((2, 1)),
+        ),
+    ]
 }
 
 // ---------------------------------------------------------------------------
 // Check scenario matrix (`check-tests.sh` / configurable name).
 // ---------------------------------------------------------------------------
 
-#[test]
-fn parity_check_outcomes_all_readable() {
-    const N: &str = "check-tests.sh";
-
-    // C1: first candidate run passes -> accepted.
-    let mut exec = ScriptedExec::new();
-    exec.push(RunTree::Candidate, N, 0, "");
-    let ran = assert_case(
-        "C1 check first 0 accepted",
-        &check_req(N, None),
-        exec,
-        Class::Accepted,
-    );
-    assert!(line(&ran, "C1").contains("\"passed\":[\"check-tests.sh\"]"));
-    assert_eq!(ran.cand_calls, 1);
-    assert_eq!(ran.base_calls, 0);
-
-    // C2: 1 then 0 -> flake accepted, no base run.
-    let mut exec = ScriptedExec::new();
-    exec.push(RunTree::Candidate, N, 1, "");
-    exec.push(RunTree::Candidate, N, 0, "");
-    let ran = assert_case(
-        "C2 check 1,0 flake",
-        &check_req(N, None),
-        exec,
-        Class::Accepted,
-    );
-    let l = line(&ran, "C2");
-    assert!(l.contains("\"flakes\":[\"check-tests.sh\"]"), "{l}");
-    assert_eq!(ran.base_calls, 0);
-
-    // C3-C6: first-run non-vote codes route to CannotJudge (P1-3/P1-4).
-    for (code, runs) in [(2, "2"), (127, "127"), (5, "5"), (6, "6")] {
-        let mut exec = ScriptedExec::new();
-        exec.push(RunTree::Candidate, N, code, "");
-        let label = format!("C3-6 check first code {code}");
-        let ran = assert_case(&label, &check_req(N, None), exec, Class::CannotJudge);
-        let l = line(&ran, &label);
-        assert!(l.contains(&format!("\"runs\":\"{runs}\"")), "[{label}] {l}");
-        assert!(l.contains("\"cannot_judge\":true"), "[{label}] {l}");
-        assert!(!l.contains("\"on\":\"candidate\""), "[{label}] {l}");
-        assert_eq!(ran.base_calls, 0, "[{label}] no base calls");
-    }
-
-    // C7: pair 1,5 -> CannotJudge with the full pair label.
-    let mut exec = ScriptedExec::new();
-    exec.push(RunTree::Candidate, N, 1, "");
-    exec.push(RunTree::Candidate, N, 5, "");
-    let ran = assert_case(
-        "C7 check pair 1,5",
-        &check_req(N, None),
-        exec,
-        Class::CannotJudge,
-    );
-    assert!(line(&ran, "C7").contains("\"runs\":\"1,5\""));
-
-    // C8: pair 1,1 with disjoint FAILED names -> test-by-test flake accepted,
-    // zero base calls (the shell `apart` branch).
-    let mut exec = ScriptedExec::new();
-    exec.push(
-        RunTree::Candidate,
-        N,
-        1,
-        "FAILED test_a: first-run failure\n",
-    );
-    exec.push(
-        RunTree::Candidate,
-        N,
-        1,
-        "FAILED test_b: second-run failure\n",
-    );
-    let ran = assert_case(
-        "C8 disjoint markers apart flake",
-        &check_req(N, None),
-        exec,
-        Class::Accepted,
-    );
-    let l = line(&ran, "C8");
-    assert!(l.contains("\"flakes\":[\"check-tests.sh\"]"), "{l}");
-    assert_eq!(ran.base_calls, 0);
-    assert!(ran.stdout_contains("no test failed in both runs"));
-
-    // C9: shared candidate markers + base confirmation exits 0 -> exact
-    // regression rejection at exit 0.
-    let mut exec = ScriptedExec::new();
-    exec.push(
-        RunTree::Candidate,
-        N,
-        1,
-        "FAILED shared_test: candidate one\n",
-    );
-    exec.push(
-        RunTree::Candidate,
-        N,
-        1,
-        "FAILED shared_test: candidate two\n",
-    );
-    exec.push(RunTree::Base, N, 0, "");
-    let ran = assert_case(
-        "C9 shared pair base 0 rejected",
-        &check_req(N, None),
-        exec,
-        Class::Rejected,
-    );
-    assert!(line(&ran, "C9").contains("regression: check-tests.sh fails on the candidate"));
-    assert_eq!(ran.base_calls, 1);
-
-    // C10/C11: shared pair + base3 code 5 / 2.
-    for (base_code, expected, runs, fragment) in [
-        (5, Class::CannotJudge, "1,1,5", "\"cannot_judge\":true"),
+parity_matrix! {
+    parity_check_outcomes_all_readable => [
+        // C1: first candidate run passes -> accepted.
+        ("C1 check first 0 accepted", CHECK_NAME, ReqKind::Check, Class::Accepted,
+            &[Row::Out(CAND_TREE, 0, "")],
+            &["\"passed\":[\"check-tests.sh\"]"], &[], &[], Some((0, 1))),
+        // C2: 1 then 0 -> flake accepted, no base run.
+        ("C2 check 1,0 flake", CHECK_NAME, ReqKind::Check, Class::Accepted,
+            &[Row::Out(CAND_TREE, 1, ""), Row::Out(CAND_TREE, 0, "")],
+            &["\"flakes\":[\"check-tests.sh\"]"], &[], &[], Some((0, 2))),
+        // C3-C6: first-run non-vote codes route to CannotJudge (P1-3/P1-4).
+        ("C3-6 check first code 2", CHECK_NAME, ReqKind::Check, Class::CannotJudge,
+            &[Row::Out(CAND_TREE, 2, "")],
+            &["\"runs\":\"2\"", "\"cannot_judge\":true"],
+            &["\"on\":\"candidate\""], &[], Some((0, 1))),
+        ("C3-6 check first code 127", CHECK_NAME, ReqKind::Check, Class::CannotJudge,
+            &[Row::Out(CAND_TREE, 127, "")],
+            &["\"runs\":\"127\"", "\"cannot_judge\":true"],
+            &["\"on\":\"candidate\""], &[], Some((0, 1))),
+        ("C3-6 check first code 5", CHECK_NAME, ReqKind::Check, Class::CannotJudge,
+            &[Row::Out(CAND_TREE, 5, "")],
+            &["\"runs\":\"5\"", "\"cannot_judge\":true"],
+            &["\"on\":\"candidate\""], &[], Some((0, 1))),
+        ("C3-6 check first code 6", CHECK_NAME, ReqKind::Check, Class::CannotJudge,
+            &[Row::Out(CAND_TREE, 6, "")],
+            &["\"runs\":\"6\"", "\"cannot_judge\":true"],
+            &["\"on\":\"candidate\""], &[], Some((0, 1))),
+        // C7: pair 1,5 -> CannotJudge with the full pair label.
+        ("C7 check pair 1,5", CHECK_NAME, ReqKind::Check, Class::CannotJudge,
+            &[Row::Out(CAND_TREE, 1, ""), Row::Out(CAND_TREE, 5, "")],
+            &["\"runs\":\"1,5\""], &[], &[], Some((0, 2))),
+        // C8: pair 1,1 with disjoint FAILED names -> test-by-test flake accepted,
+        // zero base calls (the shell `apart` branch).
         (
-            2,
-            Class::HostFault,
-            "1,1,2",
-            "\"on\":\"candidate and base\"",
+            "C8 disjoint markers apart flake", CHECK_NAME, ReqKind::Check, Class::Accepted,
+            &[
+                Row::Out(CAND_TREE, 1, "FAILED test_a: first-run failure\n"),
+                Row::Out(CAND_TREE, 1, "FAILED test_b: second-run failure\n"),
+            ],
+            &["\"flakes\":[\"check-tests.sh\"]"],
+            &[], &["no test failed in both runs"], Some((0, 2)),
         ),
-    ] {
-        let mut exec = ScriptedExec::new();
-        exec.push(
-            RunTree::Candidate,
-            N,
-            1,
-            "FAILED shared_test: candidate one\n",
-        );
-        exec.push(
-            RunTree::Candidate,
-            N,
-            1,
-            "FAILED shared_test: candidate two\n",
-        );
-        exec.push(RunTree::Base, N, base_code, "");
-        let label = format!("C10-11 shared pair base3 {base_code}");
-        let ran = assert_case(&label, &check_req(N, None), exec, expected);
-        let l = line(&ran, &label);
-        assert!(l.contains(&format!("\"runs\":\"{runs}\"")), "[{label}] {l}");
-        assert!(l.contains(fragment), "[{label}] {l}");
-    }
-
-    // C12: full double-base main_red with a production-realistic check name
-    // -> the ported reader classifies `on:"main"` + named failures as
-    // MainRed (this is the shape spawn-cli's main_red reader accepts).
-    let mut exec = ScriptedExec::new();
-    exec.push(
-        RunTree::Candidate,
-        N,
-        1,
-        "FAILED shared_candidate_test: candidate run one\nFAILED other_candidate_test: extra\n",
-    );
-    exec.push(
-        RunTree::Candidate,
-        N,
-        1,
-        "FAILED shared_candidate_test: candidate run two\n",
-    );
-    exec.push(
-        RunTree::Base,
-        N,
-        1,
-        "FAILED main_red_test: base run three failure\n",
-    );
-    exec.push(
-        RunTree::Base,
-        N,
-        1,
-        "FAILED main_red_test: base run four failure\n",
-    );
-    let req = check_req(N, Some(N));
-    let ran = assert_case("C12 main_red check name", &req, exec, Class::MainRed);
-    let l = line(&ran, "C12");
-    assert!(l.contains("\"host_fault\":true"), "{l}");
-    assert!(l.contains("\"on\":\"main\""), "{l}");
-    assert!(l.contains("\"runs\":\"1,1,1,1\""), "{l}");
-    assert!(l.contains("\"test\":\"main_red_test\""), "{l}");
-    assert!(l.contains("\"message\":\"base run three failure\""), "{l}");
-    assert!(l.contains("\"base_check\":\"check-tests.sh\""), "{l}");
-    assert_eq!(ran.base_calls, 2);
-    assert_eq!(ran.cand_calls, 2);
-
-    // C13: base3 red with a named failure, base4 exits 5 -> unstable base
-    // CannotJudge with the full 1,1,1,5 label.
-    let mut exec = ScriptedExec::new();
-    exec.push(
-        RunTree::Candidate,
-        N,
-        1,
-        "FAILED shared_test: candidate one\n",
-    );
-    exec.push(
-        RunTree::Candidate,
-        N,
-        1,
-        "FAILED shared_test: candidate two\n",
-    );
-    exec.push(RunTree::Base, N, 1, "FAILED base_only_test: three\n");
-    exec.push(RunTree::Base, N, 5, "");
-    let ran = assert_case(
-        "C13 base3 1 base4 5",
-        &check_req(N, None),
-        exec,
-        Class::CannotJudge,
-    );
-    let l = line(&ran, "C13");
-    assert!(l.contains("\"runs\":\"1,1,1,5\""), "{l}");
-
-    // C14: first candidate sandbox launch error -> sandbox/candidate fact.
-    let mut exec = ScriptedExec::new();
-    exec.push_error(RunTree::Candidate, N, "bwrap: execvp bwrap: No such file");
-    let ran = assert_case(
-        "C14 candidate sandbox error",
-        &check_req(N, None),
-        exec,
-        Class::HostFault,
-    );
-    let l = line(&ran, "C14");
-    assert!(l.contains("\"on\":\"sandbox\""), "{l}");
-    assert!(l.contains("\"evidence\":\"sandbox_never_started\""), "{l}");
-    assert!(l.contains("\"tree\":\"candidate\""), "{l}");
-
-    // C15: shared candidate pair reaches base3, then the BASE sandbox fails
-    // to start -> sandbox/base fact carrying the 1,1,3 label.
-    let mut exec = ScriptedExec::new();
-    exec.push(
-        RunTree::Candidate,
-        N,
-        1,
-        "FAILED shared_test: candidate one\n",
-    );
-    exec.push(
-        RunTree::Candidate,
-        N,
-        1,
-        "FAILED shared_test: candidate two\n",
-    );
-    exec.push_error(RunTree::Base, N, "sandbox_never_started: plan rejected");
-    let ran = assert_case(
-        "C15 base3 sandbox error",
-        &check_req(N, None),
-        exec,
-        Class::HostFault,
-    );
-    let l = line(&ran, "C15");
-    assert!(l.contains("\"on\":\"sandbox\""), "{l}");
-    assert!(l.contains("\"tree\":\"base\""), "{l}");
-    assert!(l.contains("\"runs\":\"1,1,3\""), "{l}");
+        // C9: shared candidate markers + base confirmation exits 0 -> exact
+        // regression rejection at exit 0.
+        (
+            "C9 shared pair base 0 rejected", CHECK_NAME, ReqKind::Check, Class::Rejected,
+            &[
+                Row::Out(CAND_TREE, 1, "FAILED shared_test: candidate one\n"),
+                Row::Out(CAND_TREE, 1, "FAILED shared_test: candidate two\n"),
+                Row::Out(BASE_TREE, 0, ""),
+            ],
+            &["regression: check-tests.sh fails on the candidate"],
+            &[], &[], Some((1, 2)),
+        ),
+        // C10/C11: shared pair + base3 code 5 / 2.
+        (
+            "C10-11 shared pair base3 5", CHECK_NAME, ReqKind::Check, Class::CannotJudge,
+            &[
+                Row::Out(CAND_TREE, 1, "FAILED shared_test: candidate one\n"),
+                Row::Out(CAND_TREE, 1, "FAILED shared_test: candidate two\n"),
+                Row::Out(BASE_TREE, 5, ""),
+            ],
+            &["\"runs\":\"1,1,5\"", "\"cannot_judge\":true"],
+            &[], &[], Some((1, 2)),
+        ),
+        (
+            "C10-11 shared pair base3 2", CHECK_NAME, ReqKind::Check, Class::HostFault,
+            &[
+                Row::Out(CAND_TREE, 1, "FAILED shared_test: candidate one\n"),
+                Row::Out(CAND_TREE, 1, "FAILED shared_test: candidate two\n"),
+                Row::Out(BASE_TREE, 2, ""),
+            ],
+            &["\"runs\":\"1,1,2\"", "\"on\":\"candidate and base\""],
+            &[], &[], Some((1, 2)),
+        ),
+        // C12: full double-base main_red with a production-realistic check name
+        // -> the ported reader classifies `on:"main"` + named failures as
+        // MainRed (this is the shape spawn-cli's main_red reader accepts).
+        (
+            "C12 main_red check name", CHECK_NAME, ReqKind::CheckBase, Class::MainRed,
+            &[
+                Row::Out(CAND_TREE, 1, "FAILED shared_candidate_test: candidate run one\nFAILED other_candidate_test: extra\n"),
+                Row::Out(CAND_TREE, 1, "FAILED shared_candidate_test: candidate run two\n"),
+                Row::Out(BASE_TREE, 1, "FAILED main_red_test: base run three failure\n"),
+                Row::Out(BASE_TREE, 1, "FAILED main_red_test: base run four failure\n"),
+            ],
+            &[
+                "\"host_fault\":true", "\"on\":\"main\"", "\"runs\":\"1,1,1,1\"",
+                "\"test\":\"main_red_test\"", "\"message\":\"base run three failure\"",
+                "\"base_check\":\"check-tests.sh\"",
+            ],
+            &[], &[], Some((2, 2)),
+        ),
+        // C13: base3 red with a named failure, base4 exits 5 -> unstable base
+        // CannotJudge with the full 1,1,1,5 label.
+        (
+            "C13 base3 1 base4 5", CHECK_NAME, ReqKind::Check, Class::CannotJudge,
+            &[
+                Row::Out(CAND_TREE, 1, "FAILED shared_test: candidate one\n"),
+                Row::Out(CAND_TREE, 1, "FAILED shared_test: candidate two\n"),
+                Row::Out(BASE_TREE, 1, "FAILED base_only_test: three\n"),
+                Row::Out(BASE_TREE, 5, ""),
+            ],
+            &["\"runs\":\"1,1,1,5\""], &[], &[], Some((2, 2)),
+        ),
+        // C14: first candidate sandbox launch error -> sandbox/candidate fact.
+        ("C14 candidate sandbox error", CHECK_NAME, ReqKind::Check, Class::HostFault,
+            &[Row::Err(CAND_TREE, "bwrap: execvp bwrap: No such file")],
+            &["\"on\":\"sandbox\"", "\"evidence\":\"sandbox_never_started\"", "\"tree\":\"candidate\""],
+            &[], &[], Some((0, 1))),
+        // C15: shared candidate pair reaches base3, then the BASE sandbox fails
+        // to start -> sandbox/base fact carrying the 1,1,3 label.
+        (
+            "C15 base3 sandbox error", CHECK_NAME, ReqKind::Check, Class::HostFault,
+            &[
+                Row::Out(CAND_TREE, 1, "FAILED shared_test: candidate one\n"),
+                Row::Out(CAND_TREE, 1, "FAILED shared_test: candidate two\n"),
+                Row::Err(BASE_TREE, "sandbox_never_started: plan rejected"),
+            ],
+            &["\"on\":\"sandbox\"", "\"tree\":\"base\"", "\"runs\":\"1,1,3\""],
+            &[], &[], Some((1, 2)),
+        ),
+    ]
 }
 
 // ---------------------------------------------------------------------------
 // Objective (`001.sh`) matrix.
 // ---------------------------------------------------------------------------
 
-#[test]
-fn parity_objective_outcomes_all_readable() {
-    const O: &str = "001.sh";
-
-    // O1: base first run passes (solved) -> candidate first pass accepted.
-    let mut exec = ScriptedExec::new();
-    exec.push(RunTree::Base, O, 0, "");
-    exec.push(RunTree::Candidate, O, 0, "");
-    let ran = assert_case(
-        "O1 base0 cand0 accepted",
-        &objective_req(O),
-        exec,
-        Class::Accepted,
-    );
-    assert!(line(&ran, "O1").contains("\"passed\":[\"001.sh\"]"));
-
-    // O2: base red twice agreeing -> unsolved on main -> reused, no candidate.
-    let mut exec = ScriptedExec::new();
-    exec.push(RunTree::Base, O, 1, "");
-    exec.push(RunTree::Base, O, 1, "");
-    let ran = assert_case(
-        "O2 base 1,1 unsolved reused",
-        &objective_req(O),
-        exec,
-        Class::Accepted,
-    );
-    let l = line(&ran, "O2");
-    assert!(l.contains("\"reused\":[\"001.sh\"]"), "{l}");
-    assert_eq!(ran.cand_calls, 0);
-
-    // O3: base 1 then 0 -> exit 4 disagreement.
-    let mut exec = ScriptedExec::new();
-    exec.push(RunTree::Base, O, 1, "");
-    exec.push(RunTree::Base, O, 0, "");
-    let ran = assert_case(
-        "O3 base 1,0 disagrees",
-        &objective_req(O),
-        exec,
-        Class::BaseDisagrees,
-    );
-    assert!(ran.line.is_none());
-    assert!(ran.stdout_contains("exited 1, then 0 on the base"));
-
-    // O4-O7: uncached base first-code rows.
-    for (code, expected, runs) in [
-        (5, Class::CannotJudge, "5"),
-        (6, Class::CannotJudge, "6"),
-        (2, Class::HostFault, "2"),
-        (127, Class::HostFault, "127"),
-    ] {
-        let mut exec = ScriptedExec::new();
-        exec.push(RunTree::Base, O, code, "");
-        let label = format!("O4-7 objective base first {code}");
-        let ran = assert_case(&label, &objective_req(O), exec, expected);
-        let l = line(&ran, &label);
-        assert!(l.contains(&format!("\"runs\":\"{runs}\"")), "[{label}] {l}");
-        if code == 5 {
-            assert!(l.contains("\"cannot_judge\":true"), "{l}");
-            assert!(!l.contains("\"no_room\":true"), "{l}");
-        }
-        if code == 2 || code == 127 {
-            assert!(l.contains("\"on\":\"base\""), "{l}");
-        }
-    }
-
-    // O5b: base pair 1,5.
-    let mut exec = ScriptedExec::new();
-    exec.push(RunTree::Base, O, 1, "");
-    exec.push(RunTree::Base, O, 5, "");
-    let ran = assert_case("O5b base 1,5", &objective_req(O), exec, Class::CannotJudge);
-    assert!(line(&ran, "O5b").contains("\"runs\":\"1,5\""));
-
-    // O8: base sandbox error -> sandbox/base fact.
-    let mut exec = ScriptedExec::new();
-    exec.push_error(RunTree::Base, O, "bwrap: permission denied");
-    let ran = assert_case(
-        "O8 base sandbox error",
-        &objective_req(O),
-        exec,
-        Class::HostFault,
-    );
-    let l = line(&ran, "O8");
-    assert!(
-        l.contains("\"on\":\"sandbox\"") && l.contains("\"tree\":\"base\""),
-        "{l}"
-    );
-
-    // O9-O11: base solved (one base 0), candidate first-run non-vote codes.
-    for (code, runs) in [(2, "2"), (127, "127"), (5, "5"), (6, "6")] {
-        let mut exec = ScriptedExec::new();
-        exec.push(RunTree::Base, O, 0, "");
-        exec.push(RunTree::Candidate, O, code, "");
-        let label = format!("O9-11 cand first {code}");
-        let ran = assert_case(&label, &objective_req(O), exec, Class::CannotJudge);
-        let l = line(&ran, &label);
-        assert!(l.contains(&format!("\"runs\":\"{runs}\"")), "[{label}] {l}");
-        assert!(!l.contains("\"on\":\"candidate\""), "[{label}] {l}");
-    }
-
-    // O12-O15: candidate pair 1,0; late base b3=0,b4=0 unlocks the decisive
-    // third candidate run. Base queue order: classification 0, b3 0, b4 0.
-    for (third_code, expected, runs, fragment) in [
-        (0, Class::CannotJudge, "1,0,0", "\"cannot_judge\":true"),
+parity_matrix! {
+    parity_objective_outcomes_all_readable => [
+        // O1: base first run passes (solved) -> candidate first pass accepted.
+        ("O1 base0 cand0 accepted", OBJECTIVE_NAME, ReqKind::Objective, Class::Accepted,
+            &[Row::Out(BASE_TREE, 0, ""), Row::Out(CAND_TREE, 0, "")],
+            &["\"passed\":[\"001.sh\"]"], &[], &[], Some((1, 1))),
+        // O2: base red twice agreeing -> unsolved on main -> reused, no candidate.
+        ("O2 base 1,1 unsolved reused", OBJECTIVE_NAME, ReqKind::Objective, Class::Accepted,
+            &[Row::Out(BASE_TREE, 1, ""), Row::Out(BASE_TREE, 1, "")],
+            &["\"reused\":[\"001.sh\"]"], &[], &[], Some((2, 0))),
+        // O3: base 1 then 0 -> exit 4 disagreement.
+        ("O3 base 1,0 disagrees", OBJECTIVE_NAME, ReqKind::Objective, Class::BaseDisagrees,
+            &[Row::Out(BASE_TREE, 1, ""), Row::Out(BASE_TREE, 0, "")],
+            &[], &[], &["exited 1, then 0 on the base"], Some((2, 0))),
+        // O4-O7: uncached base first-code rows. The code-5 row pins
+        // cannot_judge and forbids no_room; code-2/127 pin `on:"base"`
+        // (this family does not additionally pin the tree key).
+        ("O4-7 objective base first 5", OBJECTIVE_NAME, ReqKind::Objective, Class::CannotJudge,
+            &[Row::Out(BASE_TREE, 5, "")],
+            &["\"runs\":\"5\"", "\"cannot_judge\":true"],
+            &["\"no_room\":true"], &[], Some((1, 0))),
+        ("O4-7 objective base first 6", OBJECTIVE_NAME, ReqKind::Objective, Class::CannotJudge,
+            &[Row::Out(BASE_TREE, 6, "")],
+            &["\"runs\":\"6\""], &[], &[], Some((1, 0))),
+        ("O4-7 objective base first 2", OBJECTIVE_NAME, ReqKind::Objective, Class::HostFault,
+            &[Row::Out(BASE_TREE, 2, "")],
+            &["\"runs\":\"2\"", "\"on\":\"base\""], &[], &[], Some((1, 0))),
+        ("O4-7 objective base first 127", OBJECTIVE_NAME, ReqKind::Objective, Class::HostFault,
+            &[Row::Out(BASE_TREE, 127, "")],
+            &["\"runs\":\"127\"", "\"on\":\"base\""], &[], &[], Some((1, 0))),
+        // O5b: base pair 1,5.
+        ("O5b base 1,5", OBJECTIVE_NAME, ReqKind::Objective, Class::CannotJudge,
+            &[Row::Out(BASE_TREE, 1, ""), Row::Out(BASE_TREE, 5, "")],
+            &["\"runs\":\"1,5\""], &[], &[], Some((2, 0))),
+        // O8: base sandbox error -> sandbox/base fact.
+        ("O8 base sandbox error", OBJECTIVE_NAME, ReqKind::Objective, Class::HostFault,
+            &[Row::Err(BASE_TREE, "bwrap: permission denied")],
+            &["\"on\":\"sandbox\"", "\"tree\":\"base\""], &[], &[], Some((1, 0))),
+        // O9-O11: base solved (one base 0), candidate first-run non-vote codes.
+        ("O9-11 cand first 2", OBJECTIVE_NAME, ReqKind::Objective, Class::CannotJudge,
+            &[Row::Out(BASE_TREE, 0, ""), Row::Out(CAND_TREE, 2, "")],
+            &["\"runs\":\"2\""], &["\"on\":\"candidate\""], &[], Some((1, 1))),
+        ("O9-11 cand first 127", OBJECTIVE_NAME, ReqKind::Objective, Class::CannotJudge,
+            &[Row::Out(BASE_TREE, 0, ""), Row::Out(CAND_TREE, 127, "")],
+            &["\"runs\":\"127\""], &["\"on\":\"candidate\""], &[], Some((1, 1))),
+        ("O9-11 cand first 5", OBJECTIVE_NAME, ReqKind::Objective, Class::CannotJudge,
+            &[Row::Out(BASE_TREE, 0, ""), Row::Out(CAND_TREE, 5, "")],
+            &["\"runs\":\"5\""], &["\"on\":\"candidate\""], &[], Some((1, 1))),
+        ("O9-11 cand first 6", OBJECTIVE_NAME, ReqKind::Objective, Class::CannotJudge,
+            &[Row::Out(BASE_TREE, 0, ""), Row::Out(CAND_TREE, 6, "")],
+            &["\"runs\":\"6\""], &["\"on\":\"candidate\""], &[], Some((1, 1))),
+        // O12-O15: candidate pair 1,0; late base b3=0,b4=0 unlocks the decisive
+        // third candidate run. Base queue order: classification 0, b3 0, b4 0.
+        // CannotJudge rows carry a structured `runs` key; the code-1 row is a
+        // Rejected Verdict whose chronological label lives in `reason` (so it
+        // asserts the fragment but NOT a `"runs":"1,0,1"` key).
         (
-            1,
-            Class::Rejected,
-            "1,0,1",
-            "two of three candidate runs failed (1,0,1)",
+            "O12-15 third cand 0", OBJECTIVE_NAME, ReqKind::Objective, Class::CannotJudge,
+            &[
+                Row::Out(BASE_TREE, 0, ""),  // base classification: solved
+                Row::Out(BASE_TREE, 0, ""),  // late b3
+                Row::Out(BASE_TREE, 0, ""),  // late b4
+                Row::Out(CAND_TREE, 1, ""),  // first
+                Row::Out(CAND_TREE, 0, ""),  // second
+                Row::Out(CAND_TREE, 0, ""),  // decisive third
+            ],
+            &["\"runs\":\"1,0,0\"", "\"cannot_judge\":true"],
+            &[], &[], Some((3, 3)),
         ),
-        (5, Class::CannotJudge, "1,0,5", "\"cannot_judge\":true"),
-        (2, Class::CannotJudge, "1,0,2", "\"cannot_judge\":true"),
-        (127, Class::CannotJudge, "1,0,127", "\"cannot_judge\":true"),
-    ] {
-        let mut exec = ScriptedExec::new();
-        exec.push(RunTree::Base, O, 0, ""); // base classification: solved
-        exec.push(RunTree::Base, O, 0, ""); // late b3
-        exec.push(RunTree::Base, O, 0, ""); // late b4
-        exec.push(RunTree::Candidate, O, 1, ""); // first
-        exec.push(RunTree::Candidate, O, 0, ""); // second
-        exec.push(RunTree::Candidate, O, third_code, ""); // decisive third
-        let label = format!("O12-15 third cand {third_code}");
-        let ran = assert_case(&label, &objective_req(O), exec, expected);
-        let l = line(&ran, &label);
-        // CannotJudge facts carry a structured `runs` key; the code-1 row is
-        // a Rejected Verdict whose chronological label lives in `reason`.
-        if expected == Class::CannotJudge {
-            assert!(l.contains(&format!("\"runs\":\"{runs}\"")), "[{label}] {l}");
-        }
-        assert!(l.contains(fragment), "[{label}] {l}");
-        assert_eq!(ran.base_calls, 3, "[{label}]");
-        assert_eq!(ran.cand_calls, 3, "[{label}]");
-    }
-
-    // O16: candidate 1,0; late b3 exits 1 -> validator defect 1,0,1 (no b4,
-    // no third candidate run).
-    let mut exec = ScriptedExec::new();
-    exec.push(RunTree::Base, O, 0, ""); // classification
-    exec.push(RunTree::Base, O, 1, ""); // b3 defect
-    exec.push(RunTree::Candidate, O, 1, "");
-    exec.push(RunTree::Candidate, O, 0, "");
-    let ran = assert_case(
-        "O16 late b3=1 defect 1,0,1",
-        &objective_req(O),
-        exec,
-        Class::ValidatorDefect,
-    );
-    let l = line(&ran, "O16");
-    assert!(l.contains("\"on\":\"candidate and base\""), "{l}");
-    assert!(l.contains("\"evidence\":\"validator_defect\""), "{l}");
-    assert!(l.contains("\"validator_defects\":[\"001.sh\"]"), "{l}");
-    assert!(l.contains("\"runs\":\"1,0,1\""), "{l}");
-    assert_eq!(ran.base_calls, 2);
-    assert_eq!(ran.cand_calls, 2);
-
-    // O17: b3=0, b4=1 -> late defect labelled 1,0,0,1.
-    let mut exec = ScriptedExec::new();
-    exec.push(RunTree::Base, O, 0, ""); // classification
-    exec.push(RunTree::Base, O, 0, ""); // b3
-    exec.push(RunTree::Base, O, 1, ""); // b4 defect
-    exec.push(RunTree::Candidate, O, 1, "");
-    exec.push(RunTree::Candidate, O, 0, "");
-    let ran = assert_case(
-        "O17 b4=1 defect 1,0,0,1",
-        &objective_req(O),
-        exec,
-        Class::ValidatorDefect,
-    );
-    assert!(line(&ran, "O17").contains("\"runs\":\"1,0,0,1\""));
-
-    // O18: b3=0, b4=5 -> CannotJudge 1,0,0,5.
-    let mut exec = ScriptedExec::new();
-    exec.push(RunTree::Base, O, 0, "");
-    exec.push(RunTree::Base, O, 0, "");
-    exec.push(RunTree::Base, O, 5, "");
-    exec.push(RunTree::Candidate, O, 1, "");
-    exec.push(RunTree::Candidate, O, 0, "");
-    let ran = assert_case(
-        "O18 b4=5 cannot 1,0,0,5",
-        &objective_req(O),
-        exec,
-        Class::CannotJudge,
-    );
-    assert!(line(&ran, "O18").contains("\"runs\":\"1,0,0,5\""));
-
-    // O19: b3=5 -> CannotJudge 1,0,5.
-    let mut exec = ScriptedExec::new();
-    exec.push(RunTree::Base, O, 0, "");
-    exec.push(RunTree::Base, O, 5, "");
-    exec.push(RunTree::Candidate, O, 1, "");
-    exec.push(RunTree::Candidate, O, 0, "");
-    let ran = assert_case(
-        "O19 b3=5 cannot 1,0,5",
-        &objective_req(O),
-        exec,
-        Class::CannotJudge,
-    );
-    assert!(line(&ran, "O19").contains("\"runs\":\"1,0,5\""));
-
-    // O20: candidate pair 1,1; late base b3=b4=0 -> exact regression reject,
-    // no third candidate run.
-    let mut exec = ScriptedExec::new();
-    exec.push(RunTree::Base, O, 0, ""); // classification
-    exec.push(RunTree::Base, O, 0, ""); // b3
-    exec.push(RunTree::Base, O, 0, ""); // b4
-    exec.push(RunTree::Candidate, O, 1, "");
-    exec.push(RunTree::Candidate, O, 1, "");
-    let ran = assert_case(
-        "O20 pair 1,1 late base pass rejected",
-        &objective_req(O),
-        exec,
-        Class::Rejected,
-    );
-    assert!(line(&ran, "O20").contains("regression: 001.sh fails on the candidate"));
-    assert_eq!(ran.cand_calls, 2);
-
-    // O21: cached Solved disposition skips the base phase; the candidate
-    // first run defaults to pass -> accepted with `passed`.
-    let req = cached_objective_req(O, BaseCacheResult::Solved);
-    let exec = ScriptedExec::new();
-    let ran = assert_case("O21 cached solved", &req, exec, Class::Accepted);
-    let l = line(&ran, "O21");
-    assert!(l.contains("\"passed\":[\"001.sh\"]"), "{l}");
-    assert_eq!(ran.base_calls, 0);
-    assert_eq!(ran.cand_calls, 1);
-
-    // O22: cached Unsolved -> reused, zero calls.
-    let req = cached_objective_req(O, BaseCacheResult::Unsolved);
-    let exec = ScriptedExec::new();
-    let ran = assert_case("O22 cached unsolved reused", &req, exec, Class::Accepted);
-    assert!(line(&ran, "O22").contains("\"reused\":[\"001.sh\"]"));
-    assert_eq!(ran.base_calls + ran.cand_calls, 0);
+        (
+            "O12-15 third cand 1", OBJECTIVE_NAME, ReqKind::Objective, Class::Rejected,
+            &[
+                Row::Out(BASE_TREE, 0, ""),  // base classification: solved
+                Row::Out(BASE_TREE, 0, ""),  // late b3
+                Row::Out(BASE_TREE, 0, ""),  // late b4
+                Row::Out(CAND_TREE, 1, ""),  // first
+                Row::Out(CAND_TREE, 0, ""),  // second
+                Row::Out(CAND_TREE, 1, ""),  // decisive third
+            ],
+            &["two of three candidate runs failed (1,0,1)"],
+            &[], &[], Some((3, 3)),
+        ),
+        (
+            "O12-15 third cand 5", OBJECTIVE_NAME, ReqKind::Objective, Class::CannotJudge,
+            &[
+                Row::Out(BASE_TREE, 0, ""),  // base classification: solved
+                Row::Out(BASE_TREE, 0, ""),  // late b3
+                Row::Out(BASE_TREE, 0, ""),  // late b4
+                Row::Out(CAND_TREE, 1, ""),  // first
+                Row::Out(CAND_TREE, 0, ""),  // second
+                Row::Out(CAND_TREE, 5, ""),  // decisive third
+            ],
+            &["\"runs\":\"1,0,5\"", "\"cannot_judge\":true"],
+            &[], &[], Some((3, 3)),
+        ),
+        (
+            "O12-15 third cand 2", OBJECTIVE_NAME, ReqKind::Objective, Class::CannotJudge,
+            &[
+                Row::Out(BASE_TREE, 0, ""),  // base classification: solved
+                Row::Out(BASE_TREE, 0, ""),  // late b3
+                Row::Out(BASE_TREE, 0, ""),  // late b4
+                Row::Out(CAND_TREE, 1, ""),  // first
+                Row::Out(CAND_TREE, 0, ""),  // second
+                Row::Out(CAND_TREE, 2, ""),  // decisive third
+            ],
+            &["\"runs\":\"1,0,2\"", "\"cannot_judge\":true"],
+            &[], &[], Some((3, 3)),
+        ),
+        (
+            "O12-15 third cand 127", OBJECTIVE_NAME, ReqKind::Objective, Class::CannotJudge,
+            &[
+                Row::Out(BASE_TREE, 0, ""),  // base classification: solved
+                Row::Out(BASE_TREE, 0, ""),  // late b3
+                Row::Out(BASE_TREE, 0, ""),  // late b4
+                Row::Out(CAND_TREE, 1, ""),  // first
+                Row::Out(CAND_TREE, 0, ""),  // second
+                Row::Out(CAND_TREE, 127, ""), // decisive third
+            ],
+            &["\"runs\":\"1,0,127\"", "\"cannot_judge\":true"],
+            &[], &[], Some((3, 3)),
+        ),
+        // O16: candidate 1,0; late b3 exits 1 -> validator defect 1,0,1 (no b4,
+        // no third candidate run).
+        (
+            "O16 late b3=1 defect 1,0,1", OBJECTIVE_NAME, ReqKind::Objective, Class::ValidatorDefect,
+            &[
+                Row::Out(BASE_TREE, 0, ""), // classification
+                Row::Out(BASE_TREE, 1, ""), // b3 defect
+                Row::Out(CAND_TREE, 1, ""),
+                Row::Out(CAND_TREE, 0, ""),
+            ],
+            &[
+                "\"on\":\"candidate and base\"", "\"evidence\":\"validator_defect\"",
+                "\"validator_defects\":[\"001.sh\"]", "\"runs\":\"1,0,1\"",
+            ],
+            &[], &[], Some((2, 2)),
+        ),
+        // O17: b3=0, b4=1 -> late defect labelled 1,0,0,1.
+        (
+            "O17 b4=1 defect 1,0,0,1", OBJECTIVE_NAME, ReqKind::Objective, Class::ValidatorDefect,
+            &[
+                Row::Out(BASE_TREE, 0, ""), // classification
+                Row::Out(BASE_TREE, 0, ""), // b3
+                Row::Out(BASE_TREE, 1, ""), // b4 defect
+                Row::Out(CAND_TREE, 1, ""),
+                Row::Out(CAND_TREE, 0, ""),
+            ],
+            &["\"runs\":\"1,0,0,1\""], &[], &[], Some((3, 2)),
+        ),
+        // O18: b3=0, b4=5 -> CannotJudge 1,0,0,5.
+        (
+            "O18 b4=5 cannot 1,0,0,5", OBJECTIVE_NAME, ReqKind::Objective, Class::CannotJudge,
+            &[
+                Row::Out(BASE_TREE, 0, ""),
+                Row::Out(BASE_TREE, 0, ""),
+                Row::Out(BASE_TREE, 5, ""),
+                Row::Out(CAND_TREE, 1, ""),
+                Row::Out(CAND_TREE, 0, ""),
+            ],
+            &["\"runs\":\"1,0,0,5\""], &[], &[], Some((3, 2)),
+        ),
+        // O19: b3=5 -> CannotJudge 1,0,5.
+        (
+            "O19 b3=5 cannot 1,0,5", OBJECTIVE_NAME, ReqKind::Objective, Class::CannotJudge,
+            &[
+                Row::Out(BASE_TREE, 0, ""),
+                Row::Out(BASE_TREE, 5, ""),
+                Row::Out(CAND_TREE, 1, ""),
+                Row::Out(CAND_TREE, 0, ""),
+            ],
+            &["\"runs\":\"1,0,5\""], &[], &[], Some((2, 2)),
+        ),
+        // O20: candidate pair 1,1; late base b3=b4=0 -> exact regression reject,
+        // no third candidate run.
+        (
+            "O20 pair 1,1 late base pass rejected", OBJECTIVE_NAME, ReqKind::Objective, Class::Rejected,
+            &[
+                Row::Out(BASE_TREE, 0, ""), // classification
+                Row::Out(BASE_TREE, 0, ""), // b3
+                Row::Out(BASE_TREE, 0, ""), // b4
+                Row::Out(CAND_TREE, 1, ""),
+                Row::Out(CAND_TREE, 1, ""),
+            ],
+            &["regression: 001.sh fails on the candidate"],
+            &[], &[], Some((3, 2)),
+        ),
+        // O21: cached Solved disposition skips the base phase; the candidate
+        // first run defaults to pass -> accepted with `passed`.
+        ("O21 cached solved", OBJECTIVE_NAME, ReqKind::CachedSolved, Class::Accepted,
+            &[], &["\"passed\":[\"001.sh\"]"], &[], &[], Some((0, 1))),
+        // O22: cached Unsolved -> reused, zero calls.
+        ("O22 cached unsolved reused", OBJECTIVE_NAME, ReqKind::CachedUnsolved, Class::Accepted,
+            &[], &["\"reused\":[\"001.sh\"]"], &[], &[], Some((0, 0))),
+    ]
 }
 
 // ---------------------------------------------------------------------------
@@ -1201,14 +1161,12 @@ fn parity_objective_outcomes_all_readable() {
 fn parity_reader_accepts_valid_contract_shapes() {
     // Measured slot no-room (shell `slot_no_room` emit path).
     let slot = r#"{"v":1,"no_room":true,"check":"host scenario slot","waited_ms":120,"budget":60000,"scenario":"180.sh","base":"b","candidate":"c"}"#;
-    assert_eq!(port_no_room(slot), Some("slot"));
-    assert_eq!(port_decide(5, "", Some(slot)), Class::NoRoom);
+    assert_no_room_shape(slot, Some("slot"));
 
     // Measured disk no-room (shell disk preflight emit path).
     let disk =
         r#"{"v":1,"no_room":true,"free_kb":1048576,"min_gb":2,"tmpdir":"/home/tiger/w3g2.abc"}"#;
-    assert_eq!(port_no_room(disk), Some("disk"));
-    assert_eq!(port_decide(5, "", Some(disk)), Class::NoRoom);
+    assert_no_room_shape(disk, Some("disk"));
 
     // Sandbox facts for every accepted tree.
     for (tree, expected_class) in [
@@ -1219,8 +1177,7 @@ fn parity_reader_accepts_valid_contract_shapes() {
         let line = format!(
             r#"{{"v":1,"host_fault":true,"scenario":"001.sh","on":"sandbox","runs":"1","reason":"never started","evidence":"sandbox_never_started","tree":"{tree}","base":"b","candidate":"c"}}"#
         );
-        assert_eq!(port_host_fact_class(&line), Some(expected_class), "{line}");
-        assert_eq!(port_decide(6, "", Some(&line)), expected_class);
+        assert_host_shape(&line, expected_class);
     }
 
     // `test server` facts accept tree gate/candidate only.
@@ -1228,34 +1185,27 @@ fn parity_reader_accepts_valid_contract_shapes() {
         let line = format!(
             r#"{{"v":1,"host_fault":true,"scenario":"001.sh","on":"test server","runs":"1","reason":"server","evidence":"test_server_never_started","tree":"{tree}"}}"#
         );
-        assert_eq!(
-            port_host_fact_class(&line),
-            Some(Class::HostFault),
-            "{line}"
-        );
+        assert_host_shape(&line, Class::HostFault);
     }
 
     // Plain base / candidate-and-base host faults need no evidence.
     let base =
         r#"{"v":1,"host_fault":true,"scenario":"180.sh","on":"base","runs":"2","reason":"x"}"#;
-    assert_eq!(port_host_fact_class(base), Some(Class::HostFault));
+    assert_host_shape(base, Class::HostFault);
     let both = r#"{"v":1,"host_fault":true,"scenario":"001.sh","on":"candidate and base","runs":"1,1,2","reason":"x"}"#;
-    assert_eq!(port_host_fact_class(both), Some(Class::HostFault));
+    assert_host_shape(both, Class::HostFault);
 
     // Validator defect with a non-empty name list.
     let defect = r#"{"v":1,"host_fault":true,"scenario":"001.sh","on":"candidate and base","runs":"1,0,1","reason":"d","evidence":"validator_defect","validator_defects":["001.sh"]}"#;
-    assert_eq!(port_host_fact_class(defect), Some(Class::ValidatorDefect));
-    assert_eq!(port_decide(6, "", Some(defect)), Class::ValidatorDefect);
+    assert_host_shape(defect, Class::ValidatorDefect);
 
     // Main red with a check name and a named failure.
     let main_red = r#"{"v":1,"host_fault":true,"scenario":"check-tests.sh","on":"main","runs":"1,1,1,1","reason":"r","failures":[{"test":"main_red_test","message":"m"}]}"#;
-    assert_eq!(port_host_fact_class(main_red), Some(Class::MainRed));
-    assert_eq!(port_decide(6, "", Some(main_red)), Class::MainRed);
+    assert_host_shape(main_red, Class::MainRed);
 
     // Valid cannot-judge.
     let cj = r#"{"v":1,"cannot_judge":true,"scenario":"001.sh","runs":"5","reason":"no evidence"}"#;
-    assert_eq!(port_host_fact_class(cj), Some(Class::CannotJudge));
-    assert_eq!(port_decide(6, "", Some(cj)), Class::CannotJudge);
+    assert_host_shape(cj, Class::CannotJudge);
 
     // Verdicts at exit 0.
     let accepted = r#"{"v":1,"verdict":"accepted","base":"b","candidate":"c"}"#;
@@ -1274,17 +1224,15 @@ fn parity_reader_accepts_valid_contract_shapes() {
 fn parity_reader_rejects_invalid_shapes_that_degrade_to_aborted() {
     // R1 P1-3: evidence-less bare NoRoom (the old engine constructor shape).
     let bare_no_room = r#"{"v":1,"no_room":true,"scenario":"001.sh"}"#;
-    assert_eq!(port_no_room(bare_no_room), None);
-    // exit 5 with an unreadable no-room fact falls through to Aborted.
-    assert_eq!(port_decide(5, "", Some(bare_no_room)), Class::Aborted);
+    assert_no_room_shape(bare_no_room, None);
 
     // Slot shape missing measured fields.
     let slot_missing = r#"{"v":1,"no_room":true,"check":"host scenario slot","waited_ms":10}"#;
-    assert_eq!(port_no_room(slot_missing), None);
+    assert_no_room_shape(slot_missing, None);
 
     // Disk shape with an empty tmpdir.
     let disk_empty = r#"{"v":1,"no_room":true,"free_kb":1,"min_gb":1,"tmpdir":""}"#;
-    assert_eq!(port_no_room(disk_empty), None);
+    assert_no_room_shape(disk_empty, None);
 
     // A multi-line "file" is never a single fact.
     assert_eq!(port_no_room("{\"v\":1,\"no_room\":true}\n{\"x\":1}"), None);
@@ -1292,27 +1240,26 @@ fn parity_reader_rejects_invalid_shapes_that_degrade_to_aborted() {
     // A no_room line that also carries a verdict is not a no-room fact.
     let with_verdict =
         r#"{"v":1,"no_room":true,"verdict":"rejected","free_kb":1,"min_gb":1,"tmpdir":"/t"}"#;
-    assert_eq!(port_no_room(with_verdict), None);
+    assert_no_room_shape(with_verdict, None);
 
     // R1 P1-4: the old invalid `on:"candidate"` host fault.
     let on_candidate = r#"{"v":1,"host_fault":true,"scenario":"001.sh","on":"candidate","runs":"2","reason":"harness code"}"#;
-    assert_eq!(port_host_fact_class(on_candidate), None);
-    assert_eq!(port_decide(6, "", Some(on_candidate)), Class::Aborted);
+    assert_host_shape_rejected(on_candidate);
 
     // `on:"sandbox"` without the sentinel / with a bad or missing tree.
     let sandbox_no_evidence =
         r#"{"v":1,"host_fault":true,"scenario":"001.sh","on":"sandbox","runs":"1","tree":"base"}"#;
-    assert_eq!(port_host_fact_class(sandbox_no_evidence), None);
+    assert_host_shape_rejected(sandbox_no_evidence);
     let sandbox_bad_tree = r#"{"v":1,"host_fault":true,"scenario":"001.sh","on":"sandbox","runs":"1","evidence":"sandbox_never_started","tree":"cand"}"#;
-    assert_eq!(port_host_fact_class(sandbox_bad_tree), None);
+    assert_host_shape_rejected(sandbox_bad_tree);
     let sandbox_no_tree = r#"{"v":1,"host_fault":true,"scenario":"001.sh","on":"sandbox","runs":"1","evidence":"sandbox_never_started"}"#;
-    assert_eq!(port_host_fact_class(sandbox_no_tree), None);
+    assert_host_shape_rejected(sandbox_no_tree);
 
     // `on:"test server"` only accepts tree gate/candidate.
     let test_server_base = r#"{"v":1,"host_fault":true,"scenario":"001.sh","on":"test server","runs":"1","evidence":"test_server_never_started","tree":"base"}"#;
-    assert_eq!(port_host_fact_class(test_server_base), None);
+    assert_host_shape_rejected(test_server_base);
     let test_server_wrong_evidence = r#"{"v":1,"host_fault":true,"scenario":"001.sh","on":"test server","runs":"1","evidence":"sandbox_never_started","tree":"gate"}"#;
-    assert_eq!(port_host_fact_class(test_server_wrong_evidence), None);
+    assert_host_shape_rejected(test_server_wrong_evidence);
 
     // `on:"main"` with a non-check scenario name is NOT a main_red fact
     // (the reader requires `check-<name>.sh`); it has no cannot_judge key
@@ -1320,8 +1267,7 @@ fn parity_reader_rejects_invalid_shapes_that_degrade_to_aborted() {
     // the engine's unit fixture that names the scenario `001.sh` while
     // carrying `on:"main"`.
     let main_non_check = r#"{"v":1,"host_fault":true,"scenario":"001.sh","on":"main","runs":"1,1,1,1","failures":[{"test":"x","message":"y"}]}"#;
-    assert_eq!(port_host_fact_class(main_non_check), None);
-    assert_eq!(port_decide(6, "", Some(main_non_check)), Class::Aborted);
+    assert_host_shape_rejected(main_non_check);
 
     // `on:"main"` with a check name but no named failures is not main_red.
     let main_no_failures = r#"{"v":1,"host_fault":true,"scenario":"check-tests.sh","on":"main","runs":"1,1,1,1","failures":[]}"#;
