@@ -466,6 +466,42 @@ pub fn build_scenario_profile(
     name: &str,
     ack: Option<&StartupAck>,
 ) -> Result<SandboxProfile, String> {
+    // Empty root list selects the production eight FHS roots inside
+    // `SandboxProfile::gate_scenario_with_fhs`.
+    build_scenario_profile_with_fhs(
+        tree,
+        scenarios_dir,
+        host_home,
+        approved_toolchain_paths,
+        pg_socket,
+        name,
+        ack,
+        &[],
+    )
+}
+
+/// Like [`build_scenario_profile`] but with an explicit FHS root set.
+///
+/// Tests pass controlled synthetic root trees (one directory per FHS root)
+/// so the planner's recursive socket audit is independent of the host's real
+/// `/usr`/`/etc` permissions and contents. An empty slice means the built-in
+/// production [`spawn_sandbox::DEFAULT_FHS_ROOTS`] set.
+///
+/// # Errors
+///
+/// Returns an error when `name` is not a safe basename or the underlying
+/// [`SandboxProfile::gate_scenario_with_fhs`] validation rejects a host path.
+#[allow(clippy::too_many_arguments)]
+pub fn build_scenario_profile_with_fhs(
+    tree: &Path,
+    scenarios_dir: &Path,
+    host_home: &Path,
+    approved_toolchain_paths: &[PathBuf],
+    pg_socket: Option<&Path>,
+    name: &str,
+    ack: Option<&StartupAck>,
+    fhs_roots: &[PathBuf],
+) -> Result<SandboxProfile, String> {
     validate_scenario_basename(name)?;
     let scenario_path = scenarios_dir.join(name);
     // The scenario path travels as `$1` (a distinct argv element), never
@@ -488,7 +524,15 @@ pub fn build_scenario_profile(
         scenario_path.to_string_lossy().into_owned(),
     ];
     command.extend(ack_args);
-    let mut profile = SandboxProfile::gate_scenario(
+    // Empty means "production defaults"; the sandbox constructor itself treats
+    // an explicit empty slice as an empty FHS mount set.
+    let resolved_fhs: Vec<PathBuf> = if fhs_roots.is_empty() {
+        spawn_sandbox::default_fhs_roots()
+    } else {
+        fhs_roots.to_vec()
+    };
+    let mut profile = SandboxProfile::gate_scenario_with_fhs(
+        &resolved_fhs,
         tree,
         host_home,
         approved_toolchain_paths,
@@ -526,6 +570,12 @@ pub struct ProcessExecutor {
     pub host_home: PathBuf,
     /// Approved read-only toolchain paths bind-mounted into the sandbox.
     pub approved_toolchain_paths: Vec<PathBuf>,
+    /// Explicit FHS root trees for the read-only system mounts.
+    ///
+    /// Empty selects the production eight roots (`/usr`, `/bin`, …, `/etc`).
+    /// Tests inject controlled synthetic root trees so plan-time recursive
+    /// socket audits never touch the host's real `/usr`/`/etc`.
+    pub fhs_roots: Vec<PathBuf>,
     /// Backend planner.
     pub backend: BwrapBackend,
 }
@@ -554,7 +604,7 @@ impl ScenarioExecutor for ProcessExecutor {
         // The profile carries the workdir as the bwrap `--chdir` target and
         // the tree as the read-write bind; the launcher never calls
         // `Command::current_dir`, so the sandbox and the parent cannot drift.
-        let profile = build_scenario_profile(
+        let profile = build_scenario_profile_with_fhs(
             root,
             &self.scenarios_dir,
             &self.host_home,
@@ -562,6 +612,7 @@ impl ScenarioExecutor for ProcessExecutor {
             self.pg_socket.as_deref(),
             scenario,
             Some(&ack),
+            &self.fhs_roots,
         )?;
         let plan = self
             .backend

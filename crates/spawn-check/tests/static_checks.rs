@@ -3575,37 +3575,85 @@ fn r4_p2_7_paren_group_bool_peeling_table() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // five pinned boundary files plus three ratchet-tightness arms
 fn r4_p2_5_core_purity_baseline_pins_existing_spawn_core_boundary_sites() {
     // P2-5 acceptance reconciliation: the strict symlink-fail-closed walker plus
     // AST-driven `#[cfg(test)]` exclusion leaves exactly the eight pre-existing,
-    // sanctioned host-boundary/clock sites in the real spawn-core tree (the
+    // sanctioned host-boundary/clock sites in the spawn-core tree (the
     // `bridge` network/process boundary and the clock ports). They are pinned by
     // the exact CORE_PURITY_BASELINE ratchet; this test pins the per-file and
     // per-token counts so a removed site or a newly introduced impurity forces
     // an explicit baseline update.
-    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let core_src = manifest_dir.join("../../crates/spawn-core/src");
+    //
+    // The standalone `thinkseek/spawn-gate` repository ships spawn-check
+    // WITHOUT the downstream `spawn-core` tree, so the eight sites are
+    // reproduced as minimal sources with exactly the pinned token counts,
+    // written into a throwaway ON-DISK verified Spawn workspace (root
+    // `[workspace].members` naming both crates plus both member manifests with
+    // the exact package names). This exercises the real workspace-attestation
+    // and runtime-capped ratchet path — not a loose in-memory suffix match —
+    // while staying 100% host-independent.
+    let ws = R5TempDir::new("r4p25-core-baseline");
+    ws.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/spawn-core\", \"crates/spawn-check\"]\n",
+    );
+    ws.write(
+        "crates/spawn-core/Cargo.toml",
+        "[package]\nname = \"spawn-core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    ws.write(
+        "crates/spawn-check/Cargo.toml",
+        "[package]\nname = \"spawn-check\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
 
     // (repo-relative file under crates/spawn-core/src, rendered forbidden token,
-    // exact raw diagnostic count at the R4 head f4278e8f)
-    let pinned: &[(&str, &str, usize)] = &[
-        ("bridge/config.rs", "std::net", 2),
-        ("bridge/killing.rs", "Instant::now", 2),
-        ("bridge/state.rs", "Instant::now", 2),
-        ("observe/observer.rs", "Instant::now", 1),
-        ("time.rs", "SystemTime::now", 1),
+    // exact raw diagnostic count at the R4 head f4278e8f, minimal source
+    // containing exactly that many pinned sites and no other impurity)
+    let pinned: &[(&str, &str, usize, &str)] = &[
+        (
+            "bridge/config.rs",
+            "std::net",
+            2,
+            "pub fn bind_a() { let _ = std::net::TcpListener::bind(\"127.0.0.1:0\"); }\n\
+             pub fn bind_b() { let _ = std::net::UdpSocket::bind(\"127.0.0.1:0\"); }\n",
+        ),
+        (
+            "bridge/killing.rs",
+            "Instant::now",
+            2,
+            "pub fn kill_a() { let _ = std::time::Instant::now(); }\n\
+             pub fn kill_b() { let _ = std::time::Instant::now(); }\n",
+        ),
+        (
+            "bridge/state.rs",
+            "Instant::now",
+            2,
+            "pub fn state_a() { let _ = std::time::Instant::now(); }\n\
+             pub fn state_b() { let _ = std::time::Instant::now(); }\n",
+        ),
+        (
+            "observe/observer.rs",
+            "Instant::now",
+            1,
+            "pub fn observe_tick() { let _ = std::time::Instant::now(); }\n",
+        ),
+        (
+            "time.rs",
+            "SystemTime::now",
+            1,
+            "pub fn wall_clock() { let _ = std::time::SystemTime::now(); }\n",
+        ),
     ];
     assert_eq!(CORE_PURITY_BASELINE.len(), pinned.len());
 
     let mut total_raw = 0usize;
     let mut total_suppressed = 0usize;
-    for (rel, token, expected) in pinned {
-        let path = core_src.join(rel);
-        let src = std::fs::read_to_string(&path)
-            .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+    for (rel, token, expected, source) in pinned {
+        let path = ws.write(&format!("crates/spawn-core/src/{rel}"), source);
         let path_str = path.to_string_lossy().replace('\\', "/");
 
-        let raw = audit_core_purity(&path_str, &src);
+        let raw = audit_core_purity(&path_str, source);
         let matching: Vec<&spawn_check::Diagnostic> = raw
             .iter()
             .filter(|diag| {
@@ -3622,7 +3670,7 @@ fn r4_p2_5_core_purity_baseline_pins_existing_spawn_core_boundary_sites() {
             "{rel}: unexpected non-purity diagnostics: {raw:?}"
         );
 
-        let (live, suppressed) = audit_core_purity_ratcheted(&path_str, &src);
+        let (live, suppressed) = audit_core_purity_ratcheted(&path_str, source);
         assert!(
             live.is_empty(),
             "{rel}: baseline must suppress every pinned site: {live:?}"
@@ -3639,7 +3687,7 @@ fn r4_p2_5_core_purity_baseline_pins_existing_spawn_core_boundary_sites() {
     }
     assert_eq!(
         total_raw, 8,
-        "the real spawn-core tree has exactly 8 pinned sites"
+        "the pinned synthetic spawn-core boundary tree has exactly 8 sites"
     );
     assert_eq!(total_suppressed, 8);
 

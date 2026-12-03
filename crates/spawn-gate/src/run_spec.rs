@@ -108,6 +108,8 @@ impl ExecutorConfig {
             pg_socket: self.pg_socket.clone(),
             host_home: self.host_home.clone(),
             approved_toolchain_paths: self.approved_toolchain_paths.clone(),
+            // Spec-driven production runs use the built-in eight FHS roots.
+            fhs_roots: Vec::new(),
             backend,
         }
     }
