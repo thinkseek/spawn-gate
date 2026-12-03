@@ -686,13 +686,79 @@ fn r5_assert_single_mask_proof(stdout: &str, nonce_echo: &str, marker_token: &st
     assert_text_absent(stdout, &[marker_token]);
 }
 
-/// Resolve the real bwrap binary or emit the suite's skip marker and return
-/// `None` (same skip convention as every real-bwrap integration test).
+/// Run a minimal real bwrap smoke (`--ro-bind / / /bin/true`) that exercises
+/// the same user-namespace creation and uid-map setup as every flagship
+/// workload. Resolving the binary is not enough: on Ubuntu 24.04 GitHub
+/// runners the AppArmor default `kernel.apparmor_restrict_unprivileged_userns=1`
+/// makes bwrap fail with `bwrap: setting up uid map: Permission denied` even
+/// though `/usr/bin/bwrap` exists and is executable. Returns `true` only when
+/// the host can actually create a bwrap sandbox; on failure it prints the
+/// loud skip diagnostic (including bwrap's stderr) and returns `false`, so
+/// callers take the suite's runtime-skip path instead of panicking inside a
+/// flagship workload. This is a capability gate, never an `#[ignore]`.
+fn r5_bwrap_runtime_capable(bwrap: &Path, skip_tag: &str) -> bool {
+    let probe = std::process::Command::new(bwrap)
+        .args(["--ro-bind", "/", "/", "/bin/true"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output();
+    match probe {
+        Ok(out) if out.status.success() => true,
+        Ok(out) => {
+            eprintln!(
+                "{skip_tag}_SKIP: bwrap runtime capability probe failed status={} stderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            false
+        }
+        Err(error) => {
+            eprintln!("{skip_tag}_SKIP: bwrap runtime probe spawn failed: {error}");
+            false
+        }
+    }
+}
+
+/// Deterministic tooth for [`r5_bwrap_runtime_capable`]: two executable fake
+/// bwrap programs reproduce the CI uid-map denial shape and a healthy host.
+/// The denial fake must be classified as incapable (so the flagship tests
+/// loud-skip on locked-down hosts) while the zero-exit fake passes.
+#[cfg(unix)]
+#[test]
+fn r5_bwrap_runtime_probe_gate_recognizes_uid_map_denial() {
+    let dir = r2_scratch("bwrap-probe");
+    let denied = dir.join("bwrap-uid-map-denied");
+    fs_write_bytes(
+        &denied,
+        b"#!/bin/sh\necho 'bwrap: setting up uid map: Permission denied' >&2\nexit 1\n",
+    );
+    fs_chmod(&denied, 0o755);
+    let healthy = dir.join("bwrap-healthy");
+    fs_write_bytes(&healthy, b"#!/bin/sh\nexit 0\n");
+    fs_chmod(&healthy, 0o755);
+
+    assert!(
+        !r5_bwrap_runtime_capable(&denied, "R5_BWRAP_PROBE_DENIED"),
+        "uid-map denial probe must classify bwrap as incapable"
+    );
+    assert!(
+        r5_bwrap_runtime_capable(&healthy, "R5_BWRAP_PROBE_OK"),
+        "zero-exit probe must classify bwrap as capable"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Resolve the real bwrap binary and prove it can actually set up a sandbox,
+/// or emit the suite's loud skip marker and return `None` (same runtime-skip
+/// convention as every real-bwrap integration test; never `#[ignore]`).
 fn r5_bwrap_or_skip(skip_tag: &str) -> Option<PathBuf> {
     let Some(bwrap) = r5_resolve_bwrap() else {
         eprintln!("{skip_tag}_SKIP: no executable bwrap found");
         return None;
     };
+    if !r5_bwrap_runtime_capable(&bwrap, skip_tag) {
+        return None;
+    }
     Some(bwrap)
 }
 
