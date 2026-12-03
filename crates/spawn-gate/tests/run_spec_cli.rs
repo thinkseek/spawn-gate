@@ -7,9 +7,12 @@
 //! the P1-2 contract that a verdict-write failure exits `3` (not `0`).
 //!
 //! Live tests (self-skip with a loud `RUN_SPEC_CLI_LIVE_SKIP` marker on hosts
-//! whose FHS audit blocks bwrap planning — the N252 host's
-//! `/usr/local/tao/agent` 0711 tree — and execute for real under the r4
-//! hide-overlay cargo runner or on a clean host):
+//! whose fail-closed FHS audit blocks bwrap planning — the N252 host's
+//! unreadable `/usr/local/tao/agent` tree (permission-denied shape) and
+//! GitHub ubuntu-24.04 runners carrying `/etc/alternatives/php-fpm.sock`
+//! inside the generic mounted `/etc` tree (host-socket masking shape; CI run
+//! 47149956141) — and execute for real under the r4 hide-overlay cargo
+//! runner or on a clean host):
 //!
 //! - accepted task: base exits 1 twice (agreement), candidate exits 0 three
 //!   times with exactly one `METRIC` line on the first candidate stdout ->
@@ -132,9 +135,26 @@ fn find_bwrap() -> Option<PathBuf> {
     None
 }
 
-fn is_unreadable_fhs_audit_block(detail: &str) -> bool {
-    detail.contains("while auditing a mounted tree for Unix sockets")
-        && detail.contains("permission denied")
+/// Recognize the two fail-closed FHS-audit block shapes that pollute known
+/// CI/dev hosts and make the real bwrap plan impossible:
+///
+/// - unreadable canonical-root directory (N252): the socket walk hits
+///   `"while auditing a mounted tree for Unix sockets"` together with
+///   `"permission denied"` (e.g. `/usr/local/tao/agent`);
+/// - unmasked host socket in a generic FHS root (GitHub ubuntu-24.04): the
+///   audit returns `"found inside generic mounted tree"` together with
+///   `"host-socket masking is enabled"` (e.g. `/etc/alternatives/php-fpm.sock`
+///   under the generic mounted `/etc` tree, CI run 47149956141).
+///
+/// Both are correct fail-closed audit results for a polluted host, not gate
+/// regressions; the live tests loud-skip on them. Any other planning error
+/// must still reach the `Err(other) => panic!` arm.
+fn is_known_host_fhs_pollution_block(detail: &str) -> bool {
+    let permission_shape = detail.contains("while auditing a mounted tree for Unix sockets")
+        && detail.contains("permission denied");
+    let socket_shape = detail.contains("found inside generic mounted tree")
+        && detail.contains("host-socket masking is enabled");
+    permission_shape || socket_shape
 }
 
 /// Preflight the exact bwrap plan the CLI will use. Returns `None` when real
@@ -164,10 +184,79 @@ fn live_sandbox_block_reason() -> Option<String> {
     };
     match backend.plan(&profile) {
         Ok(_) => None,
-        Err(SandboxError::BackendValidation(detail)) if is_unreadable_fhs_audit_block(&detail) => {
+        Err(SandboxError::BackendValidation(detail))
+            if is_known_host_fhs_pollution_block(&detail) =>
+        {
             Some(detail)
         }
         Err(other) => panic!("unexpected preflight bwrap plan error: {other}"),
+    }
+}
+
+/// Returns the absolute bwrap path when real sandbox E2E can run; prints the
+/// loud `RUN_SPEC_CLI_LIVE_SKIP` marker and returns `None` when the known
+/// host FHS pollution blocks planning (the calling test then returns).
+fn live_bwrap_or_skip(tag: &str) -> Option<PathBuf> {
+    if let Some(reason) = live_sandbox_block_reason() {
+        eprintln!("RUN_SPEC_CLI_LIVE_SKIP {tag}: {reason}");
+        return None;
+    }
+    Some(find_bwrap().expect("bwrap after preflight"))
+}
+
+/// Pins the generalized FHS-pollution predicate against the EXACT production
+/// `BackendValidation` messages from `spawn-sandbox::bwrap`: the CI
+/// ubuntu-24.04 php-fpm socket shape and the N252 permission-denied shape
+/// must both be recognized so the live tests loud-skip instead of hitting
+/// the `Err(other)` panic arm; an unrelated planning error must NOT be
+/// recognized and therefore still panics as a real regression.
+#[test]
+fn fhs_pollution_predicate_recognizes_both_known_host_shapes() {
+    let ci_socket_message = "Unix socket `/etc/alternatives/php-fpm.sock` found inside generic mounted tree `/etc` (sandbox path `/etc/alternatives/php-fpm.sock`); host-socket masking is enabled. Mount the socket via MountSpec::UnixSocketBind with an allow-list entry, add a later Tmpfs over its parent directory, or add a MaskFile over the socket destination";
+    assert!(
+        is_known_host_fhs_pollution_block(ci_socket_message),
+        "CI php-fpm socket shape must be recognized as a known host block"
+    );
+
+    let n252_permission_message = "cannot read directory `/usr/local/tao/agent` while auditing a mounted tree for Unix sockets: permission denied; make the tree readable or bind a narrower sub-path";
+    assert!(
+        is_known_host_fhs_pollution_block(n252_permission_message),
+        "N252 permission-denied shape must be recognized as a known host block"
+    );
+
+    let unrelated_error =
+        "bwrap: Can't find source path /nonexistent/gate-tree: No such file or directory";
+    assert!(
+        !is_known_host_fhs_pollution_block(unrelated_error),
+        "unrelated preflight errors must not be classified as host FHS pollution"
+    );
+}
+
+/// Scratch layout shared by the three real-bwrap live scenarios: one temp
+/// root holding the scenarios dir and the `w3g-base`/`w3g-cand` trees plus
+/// the dedicated host home. The `TempDir` guard removes the whole root.
+struct LiveLayout {
+    tmp: TempDir,
+    scenarios: PathBuf,
+    base_dir: PathBuf,
+    candidate_dir: PathBuf,
+    home: PathBuf,
+}
+
+impl LiveLayout {
+    fn new(label: &str) -> Self {
+        let tmp = TempDir::new(label);
+        let scenarios = tmp.mkdir("scenarios");
+        let base_dir = tmp.mkdir("w3g-base");
+        let candidate_dir = tmp.mkdir("w3g-cand");
+        let home = tmp.mkdir("home");
+        Self {
+            tmp,
+            scenarios,
+            base_dir,
+            candidate_dir,
+            home,
+        }
     }
 }
 
@@ -183,6 +272,88 @@ fn empty_fingerprints() -> Value {
         "runs_alone": {},
         "depends_on": {}
     })
+}
+
+/// Build the static-protection rejection spec (no sandbox execution): a
+/// changed path under `scripts/` yields a clean rejected verdict fact.
+fn static_rejection_spec() -> Value {
+    json!({
+        "request": {
+            "base_commit": BASE,
+            "candidate_commit": CAND,
+            "protected_rules_text": PROTECTED,
+            "changed_paths": ["scripts/rsi/gate.sh"],
+            "cargo_manifests": [],
+            "rust_sources": [],
+            "task_scenario": null,
+            "regression_scenarios": [],
+            "base_cache": {},
+            "cache_fingerprints": empty_fingerprints(),
+            "base_check": null
+        },
+        "executor": {
+            "base_dir": "/nonexistent/w3g/base",
+            "candidate_dir": "/nonexistent/w3g/cand",
+            "scenarios_dir": "/nonexistent/w3g/scenarios",
+            "host_home": "/nonexistent/w3g/home",
+            "bwrap_program": "/usr/bin/bwrap",
+            "systemd_scope": false
+        }
+    })
+}
+
+/// The shared scenario header block every task/regression spec row carries.
+fn scenario_header() -> Value {
+    json!({"ratchet": false, "task_only": false})
+}
+
+/// A `task_scenario` descriptor with the given basename.
+fn task_scenario_json(name: &str) -> Value {
+    json!({
+        "name": name,
+        "kind": "task",
+        "header": scenario_header(),
+        "quarantined": false
+    })
+}
+
+/// A one-entry `regression_scenarios` array with the given scenario path.
+fn regression_scenario_json(name: &str) -> Value {
+    json!([{
+        "name": name,
+        "kind": "objective",
+        "header": scenario_header(),
+        "quarantined": false
+    }])
+}
+
+/// Run `run --spec - --verdict-out <path>` with a spec document on stdin.
+fn run_stdin_verdict(spec_bytes: &[u8], verdict_out: &Path) -> Output {
+    run_stdin(
+        &[
+            "run",
+            "--spec",
+            "-",
+            "--verdict-out",
+            verdict_out.to_str().expect("utf8 verdict path"),
+        ],
+        spec_bytes,
+    )
+}
+
+/// The atomic verdict file must carry exactly the terminal stdout fact line
+/// followed by one LF (the last non-empty stdout line is the JSON fact).
+fn assert_verdict_file_matches_last_line(out: &Output, verdict_out: &Path) {
+    let file_bytes = fs::read(verdict_out).expect("verdict-out written");
+    // split yields a trailing empty element after the final LF; the fact line
+    // is the last non-empty element.
+    let fact_line = out
+        .stdout
+        .split(|b| *b == b'\n')
+        .rev()
+        .find(|line| !line.is_empty())
+        .unwrap();
+    assert_eq!(file_bytes, [fact_line, b"\n"].concat());
 }
 
 /// Build a spec document for a task-only gate over the given layout.
@@ -241,15 +412,24 @@ fn write_task_spec(
 
 #[test]
 fn run_requires_spec_and_rejects_unknown_flags_exit_2() {
-    let out = run(&["run"]);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("--spec"));
-
-    let out = run(&["run", "--spec"]);
-    assert_eq!(out.status.code(), Some(2));
-
-    let out = run(&["run", "--spec", "/tmp/whatever.json", "--bogus"]);
-    assert_eq!(out.status.code(), Some(2));
+    // Each row is one argv shape that must fail usage validation with rc 2;
+    // the first row additionally pins the `--spec` usage diagnostic.
+    let cases: &[(&[&str], Option<&str>)] = &[
+        (&["run"], Some("--spec")),
+        (&["run", "--spec"], None),
+        (&["run", "--spec", "/tmp/whatever.json", "--bogus"], None),
+    ];
+    for &(args, needle) in cases {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(2));
+        if let Some(needle) = needle {
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains(needle),
+                "expected `{needle}` in stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
 }
 
 #[test]
@@ -278,40 +458,10 @@ fn run_stdin_spec_drives_static_rejection_and_writes_verdict() {
     // A changed path under `scripts/` touches a protected prefix; static
     // checks run before any sandbox phase and produce a clean rejected fact
     // with exit code 0 (the integrator reads the verdict, not a gate failure).
-    let spec = json!({
-        "request": {
-            "base_commit": BASE,
-            "candidate_commit": CAND,
-            "protected_rules_text": PROTECTED,
-            "changed_paths": ["scripts/rsi/gate.sh"],
-            "cargo_manifests": [],
-            "rust_sources": [],
-            "task_scenario": null,
-            "regression_scenarios": [],
-            "base_cache": {},
-            "cache_fingerprints": empty_fingerprints(),
-            "base_check": null
-        },
-        "executor": {
-            "base_dir": "/nonexistent/w3g/base",
-            "candidate_dir": "/nonexistent/w3g/cand",
-            "scenarios_dir": "/nonexistent/w3g/scenarios",
-            "host_home": "/nonexistent/w3g/home",
-            "bwrap_program": "/usr/bin/bwrap",
-            "systemd_scope": false
-        }
-    });
-    let spec_bytes = serde_json::to_vec(&spec).unwrap();
-    let out = run_stdin(
-        &[
-            "run",
-            "--spec",
-            "-",
-            "--verdict-out",
-            verdict_out.to_str().unwrap(),
-        ],
-        &spec_bytes,
-    );
+    // The document is the shared `static_rejection_spec` (same layout used by
+    // the verdict-write-failure contract below).
+    let spec_bytes = serde_json::to_vec(&static_rejection_spec()).unwrap();
+    let out = run_stdin_verdict(&spec_bytes, &verdict_out);
 
     assert_eq!(
         out.status.code(),
@@ -326,44 +476,7 @@ fn run_stdin_spec_drives_static_rejection_and_writes_verdict() {
     assert_eq!(fact["candidate"], CAND);
 
     // The atomic verdict file carries exactly the terminal fact line + LF.
-    let file_bytes = fs::read(&verdict_out).expect("verdict-out written");
-    let stdout_lines: Vec<&[u8]> = out.stdout.split(|b| *b == b'\n').collect();
-    // split yields a trailing empty element after the final LF; the fact line
-    // is the last non-empty element.
-    let fact_line = stdout_lines
-        .into_iter()
-        .rev()
-        .find(|line| !line.is_empty())
-        .unwrap();
-    assert_eq!(file_bytes, [fact_line, b"\n"].concat());
-}
-
-/// Build the static-protection rejection spec (no sandbox execution): a
-/// changed path under `scripts/` yields a clean rejected verdict fact.
-fn static_rejection_spec() -> Value {
-    json!({
-        "request": {
-            "base_commit": BASE,
-            "candidate_commit": CAND,
-            "protected_rules_text": PROTECTED,
-            "changed_paths": ["scripts/rsi/gate.sh"],
-            "cargo_manifests": [],
-            "rust_sources": [],
-            "task_scenario": null,
-            "regression_scenarios": [],
-            "base_cache": {},
-            "cache_fingerprints": empty_fingerprints(),
-            "base_check": null
-        },
-        "executor": {
-            "base_dir": "/nonexistent/w3g/base",
-            "candidate_dir": "/nonexistent/w3g/cand",
-            "scenarios_dir": "/nonexistent/w3g/scenarios",
-            "host_home": "/nonexistent/w3g/home",
-            "bwrap_program": "/usr/bin/bwrap",
-            "systemd_scope": false
-        }
-    })
+    assert_verdict_file_matches_last_line(&out, &verdict_out);
 }
 
 #[test]
@@ -376,16 +489,7 @@ fn run_spec_verdict_out_write_failure_exits_3_but_prints_fact() {
 
     // Destination parent does not exist -> atomic create fails ENOENT.
     let bad_out = tmp.join("no-such-parent").join("verdict.json");
-    let out = run_stdin(
-        &[
-            "run",
-            "--spec",
-            "-",
-            "--verdict-out",
-            bad_out.to_str().unwrap(),
-        ],
-        &spec_bytes,
-    );
+    let out = run_stdin_verdict(&spec_bytes, &bad_out);
     assert_eq!(
         out.status.code(),
         Some(3),
@@ -402,16 +506,7 @@ fn run_spec_verdict_out_write_failure_exits_3_but_prints_fact() {
 
     // Destination is an existing directory -> File::create fails EISDIR.
     let dir_out = tmp.mkdir("verdict-dir");
-    let out = run_stdin(
-        &[
-            "run",
-            "--spec",
-            "-",
-            "--verdict-out",
-            dir_out.to_str().unwrap(),
-        ],
-        &spec_bytes,
-    );
+    let out = run_stdin_verdict(&spec_bytes, &dir_out);
     assert_eq!(out.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&out.stderr).contains("cannot write verdict"));
 }
@@ -429,26 +524,11 @@ fn run_spec_invalid_scenario_basename_exits_2_before_execution() {
         ("empty task name", static_rejection_spec()),
     ] {
         if label == "task traversal" {
-            spec["request"]["task_scenario"] = json!({
-                "name": "../escape.sh",
-                "kind": "task",
-                "header": {"ratchet": false, "task_only": false},
-                "quarantined": false
-            });
+            spec["request"]["task_scenario"] = task_scenario_json("../escape.sh");
         } else if label == "regression separator" {
-            spec["request"]["regression_scenarios"] = json!([{
-                "name": "subdir/001.sh",
-                "kind": "objective",
-                "header": {"ratchet": false, "task_only": false},
-                "quarantined": false
-            }]);
+            spec["request"]["regression_scenarios"] = regression_scenario_json("subdir/001.sh");
         } else {
-            spec["request"]["task_scenario"] = json!({
-                "name": "",
-                "kind": "task",
-                "header": {"ratchet": false, "task_only": false},
-                "quarantined": false
-            });
+            spec["request"]["task_scenario"] = task_scenario_json("");
         }
         let file_name = format!("spec-{label}.json").replace(' ', "-");
         let spec_path = tmp.write(&file_name, &serde_json::to_vec(&spec).unwrap());
@@ -515,29 +595,25 @@ exit 0
 
 #[test]
 fn live_run_spec_accepted_task_through_real_bwrap() {
-    if let Some(reason) = live_sandbox_block_reason() {
-        eprintln!("RUN_SPEC_CLI_LIVE_SKIP accepted: {reason}");
+    let Some(bwrap) = live_bwrap_or_skip("accepted") else {
         return;
-    }
-    let bwrap = find_bwrap().expect("bwrap after preflight");
-    let tmp = TempDir::new("live-accepted");
-    let scenarios = tmp.mkdir("scenarios");
-    let base_dir = tmp.mkdir("w3g-base");
-    let candidate_dir = tmp.mkdir("w3g-cand");
-    let home = tmp.mkdir("home");
-    tmp.write("scenarios/w3-task-ok.sh", OK_SCENARIO.as_bytes());
+    };
+    let layout = LiveLayout::new("live-accepted");
+    layout
+        .tmp
+        .write("scenarios/w3-task-ok.sh", OK_SCENARIO.as_bytes());
     let spec = write_task_spec(
-        &tmp,
+        &layout.tmp,
         "spec.json",
         "w3-task-ok.sh",
-        &base_dir,
-        &candidate_dir,
-        &scenarios,
-        &home,
+        &layout.base_dir,
+        &layout.candidate_dir,
+        &layout.scenarios,
+        &layout.home,
         &bwrap,
         &["crates/spawn-gate/src/run_spec.rs"],
     );
-    let verdict_out = tmp.join("verdict.json");
+    let verdict_out = layout.tmp.join("verdict.json");
 
     let out = run(&[
         "run",
@@ -581,25 +657,21 @@ fn live_run_spec_accepted_task_through_real_bwrap() {
 
 #[test]
 fn live_run_spec_candidate_red_emits_rejected_fact() {
-    if let Some(reason) = live_sandbox_block_reason() {
-        eprintln!("RUN_SPEC_CLI_LIVE_SKIP candidate-red: {reason}");
+    let Some(bwrap) = live_bwrap_or_skip("candidate-red") else {
         return;
-    }
-    let bwrap = find_bwrap().expect("bwrap after preflight");
-    let tmp = TempDir::new("live-cand-red");
-    let scenarios = tmp.mkdir("scenarios");
-    let base_dir = tmp.mkdir("w3g-base");
-    let candidate_dir = tmp.mkdir("w3g-cand");
-    let home = tmp.mkdir("home");
-    tmp.write("scenarios/w3-task-bad.sh", BAD_SCENARIO.as_bytes());
+    };
+    let layout = LiveLayout::new("live-cand-red");
+    layout
+        .tmp
+        .write("scenarios/w3-task-bad.sh", BAD_SCENARIO.as_bytes());
     let spec = write_task_spec(
-        &tmp,
+        &layout.tmp,
         "spec.json",
         "w3-task-bad.sh",
-        &base_dir,
-        &candidate_dir,
-        &scenarios,
-        &home,
+        &layout.base_dir,
+        &layout.candidate_dir,
+        &layout.scenarios,
+        &layout.home,
         &bwrap,
         &["crates/spawn-gate/src/failures.rs"],
     );
@@ -620,33 +692,27 @@ fn live_run_spec_candidate_red_emits_rejected_fact() {
 
 #[test]
 fn live_run_spec_base_disagreement_exits_4_without_fact_or_file() {
-    if let Some(reason) = live_sandbox_block_reason() {
-        eprintln!("RUN_SPEC_CLI_LIVE_SKIP disagree: {reason}");
+    let Some(bwrap) = live_bwrap_or_skip("disagree") else {
         return;
-    }
-    let bwrap = find_bwrap().expect("bwrap after preflight");
-    let tmp = TempDir::new("live-disagree");
-    let scenarios = tmp.mkdir("scenarios");
-    let base_dir = tmp.mkdir("w3g-base");
+    };
+    let layout = LiveLayout::new("live-disagree");
     // Candidate tree is never reached, but the DTO requires the path.
-    let candidate_dir = tmp.mkdir("w3g-cand");
-    let home = tmp.mkdir("home");
-    tmp.write(
+    layout.tmp.write(
         "scenarios/w3-task-disagree.sh",
         DISAGREE_SCENARIO.as_bytes(),
     );
     let spec = write_task_spec(
-        &tmp,
+        &layout.tmp,
         "spec.json",
         "w3-task-disagree.sh",
-        &base_dir,
-        &candidate_dir,
-        &scenarios,
-        &home,
+        &layout.base_dir,
+        &layout.candidate_dir,
+        &layout.scenarios,
+        &layout.home,
         &bwrap,
         &["crates/spawn-gate/src/emit.rs"],
     );
-    let verdict_out = tmp.join("verdict-should-not-exist.json");
+    let verdict_out = layout.tmp.join("verdict-should-not-exist.json");
 
     let out = run(&[
         "run",
