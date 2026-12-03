@@ -2146,6 +2146,40 @@ fn rel_path_string(root: &Path, path: &Path) -> Result<String, String> {
 mod lexer_tests {
     use super::*;
 
+    /// Assert the flat `extract_inner_attrs` compacted-`Vec<String>` contract.
+    /// `label` carries the scenario rationale that used to live in each
+    /// `assert_eq!` message; the actual vector is appended on failure.
+    fn assert_inner_attrs(src: &str, expected: &[&str], label: &str) {
+        let attrs = extract_inner_attrs(src);
+        let want: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(attrs, want, "{label}: extracted attrs {attrs:?}");
+    }
+
+    /// Single-attribute variant returning the extracted attr so callers can
+    /// additionally assert `is_crate_lint_attr`.
+    fn assert_single_inner_attr(src: &str, expected: &str, label: &str) -> String {
+        let attrs = extract_inner_attrs(src);
+        assert_eq!(
+            attrs,
+            vec![expected.to_string()],
+            "{label}: extracted attrs {attrs:?}"
+        );
+        attrs
+            .into_iter()
+            .next()
+            .expect("exactly one inner attribute")
+    }
+
+    /// Assert the scoped extractor's `(scope label, compact attr)` pairs.
+    fn assert_scoped_attrs(src: &str, expected: &[(&str, &str)], label: &str) {
+        let scoped = extract_scoped_inner_attrs(src);
+        let want: Vec<(String, String)> = expected
+            .iter()
+            .map(|(scope, attr)| (scope.to_string(), attr.to_string()))
+            .collect();
+        assert_eq!(scoped, want, "{label}: scoped attrs {scoped:?}");
+    }
+
     #[test]
     fn extracts_only_real_inner_attrs() {
         let src = "#![deny(missing_docs)]\n\
@@ -2159,11 +2193,10 @@ mod lexer_tests {
                    let e = br#\"#![allow(byte_raw)]\"#;\n\
                    let f = '#';\n\
                    let g = '\\u{23}';\n";
-        let attrs = extract_inner_attrs(src);
-        assert_eq!(
-            attrs,
-            vec!["#![deny(missing_docs)]".to_string()],
-            "commented/stringified attributes must not be extracted: {attrs:?}"
+        assert_single_inner_attr(
+            src,
+            "#![deny(missing_docs)]",
+            "commented/stringified attributes must not be extracted",
         );
     }
 
@@ -2190,51 +2223,53 @@ mod lexer_tests {
     #[test]
     fn lifetime_apostrophe_is_not_a_char_literal() {
         let src = "fn f<'a>(x: &'a str) -> &'a str { x }\n#![allow(real)]\n";
-        let attrs = extract_inner_attrs(src);
-        assert_eq!(attrs, vec!["#![allow(real)]".to_string()]);
+        assert_inner_attrs(
+            src,
+            &["#![allow(real)]"],
+            "lifetime apostrophe is not a char literal",
+        );
     }
 
     #[test]
     fn comment_inside_inner_allow_is_compacted_away() {
         // Codex R1 P1 #4c: a comment between the attr name and its paren
         // must not hide a relaxation from the diff classification.
-        let src = "#![allow /* reason */ (dead_code)]\n";
-        let attrs = extract_inner_attrs(src);
-        assert_eq!(
-            attrs,
-            vec!["#![allow(dead_code)]".to_string()],
-            "comment trivia must be stripped before classification: {attrs:?}"
+        let attr = assert_single_inner_attr(
+            "#![allow /* reason */ (dead_code)]\n",
+            "#![allow(dead_code)]",
+            "comment trivia must be stripped before classification",
         );
-        assert!(is_crate_lint_attr(&attrs[0]));
+        assert!(is_crate_lint_attr(&attr));
 
-        let nested = "#![deny(/* outer /* inner */ */ missing_docs)]\n";
-        let attrs = extract_inner_attrs(nested);
-        assert_eq!(attrs, vec!["#![deny(missing_docs)]".to_string()]);
-        assert!(is_crate_lint_attr(&attrs[0]));
+        let attr = assert_single_inner_attr(
+            "#![deny(/* outer /* inner */ */ missing_docs)]\n",
+            "#![deny(missing_docs)]",
+            "nested block-comment trivia must be stripped",
+        );
+        assert!(is_crate_lint_attr(&attr));
 
-        let line_comment = "#![warn(dead_code // trailing reason\n)]\n";
-        let attrs = extract_inner_attrs(line_comment);
-        assert_eq!(attrs, vec!["#![warn(dead_code)]".to_string()]);
+        assert_single_inner_attr(
+            "#![warn(dead_code // trailing reason\n)]\n",
+            "#![warn(dead_code)]",
+            "line-comment trivia must be stripped",
+        );
     }
 
     #[test]
     fn compaction_preserves_spaces_inside_literals() {
         // Comment stripping must not eat spaces that are part of a literal,
         // and comment-like text inside a literal stays verbatim.
-        let src = "#![allow(dead_code, reason = \"a b /* not a comment */ c\")]\n";
-        let attrs = extract_inner_attrs(src);
-        assert_eq!(
-            attrs,
-            vec!["#![allow(dead_code,reason=\"a b /* not a comment */ c\")]".to_string()]
+        assert_single_inner_attr(
+            "#![allow(dead_code, reason = \"a b /* not a comment */ c\")]\n",
+            "#![allow(dead_code,reason=\"a b /* not a comment */ c\")]",
+            "spaces inside ordinary string literals are preserved",
         );
 
         let raw = r##"#![cfg_attr(feature = "x", allow(dead_code, note = r#"keep  spaces"#))]"##;
-        let attrs = extract_inner_attrs(raw);
-        assert_eq!(
-            attrs,
-            vec![
-                "#![cfg_attr(feature=\"x\",allow(dead_code,note=r#\"keep  spaces\"#))]".to_string()
-            ]
+        assert_inner_attrs(
+            raw,
+            &["#![cfg_attr(feature=\"x\",allow(dead_code,note=r#\"keep  spaces\"#))]"],
+            "spaces inside nested raw-string literals are preserved",
         );
     }
 
@@ -2242,25 +2277,20 @@ mod lexer_tests {
     fn inner_attr_accepts_trivia_between_hash_bang_and_bracket() {
         // Codex R2 finding 6: whitespace and comments are legal trivia between
         // `#`/`!`/`[`; the lexer must not require adjacent `#!` / `![`.
-        let spaced = "# ! [allow(dead_code)]\n";
-        assert_eq!(
-            extract_inner_attrs(spaced),
-            vec!["#![allow(dead_code)]".to_string()],
-            "spaces around the inner-attr punctuation must normalize"
+        assert_single_inner_attr(
+            "# ! [allow(dead_code)]\n",
+            "#![allow(dead_code)]",
+            "spaces around the inner-attr punctuation must normalize",
         );
-
-        let commented = "#/*c*/!\n[allow(dead_code)]\n";
-        assert_eq!(
-            extract_inner_attrs(commented),
-            vec!["#![allow(dead_code)]".to_string()],
-            "block comment + newline between #/!/[ must normalize"
+        assert_single_inner_attr(
+            "#/*c*/!\n[allow(dead_code)]\n",
+            "#![allow(dead_code)]",
+            "block comment + newline between #/!/[ must normalize",
         );
-
-        let line_comment = "# // x\n! // y\n[allow(unused_variables)]\n";
-        assert_eq!(
-            extract_inner_attrs(line_comment),
-            vec!["#![allow(unused_variables)]".to_string()],
-            "line comments and newlines between punctuation must normalize"
+        assert_single_inner_attr(
+            "# // x\n! // y\n[allow(unused_variables)]\n",
+            "#![allow(unused_variables)]",
+            "line comments and newlines between punctuation must normalize",
         );
 
         // A `#` followed by trivia but NOT `!`/`[` is ordinary code and must
@@ -2281,20 +2311,15 @@ mod lexer_tests {
                    fn f() {\n\
                    #![allow(in_function_block)]\n\
                    }\n";
-        let scoped = extract_scoped_inner_attrs(src);
-        assert_eq!(
-            scoped,
-            vec![
-                ("<crate>".to_string(), "#![allow(root_lint)]".to_string()),
-                ("mod a".to_string(), "#![allow(in_mod_a)]".to_string()),
-                ("mod a::b".to_string(), "#![deny(in_mod_a_b)]".to_string()),
-                (
-                    "block#1".to_string(),
-                    "#![allow(in_function_block)]".to_string()
-                ),
+        assert_scoped_attrs(
+            src,
+            &[
+                ("<crate>", "#![allow(root_lint)]"),
+                ("mod a", "#![allow(in_mod_a)]"),
+                ("mod a::b", "#![deny(in_mod_a_b)]"),
+                ("block#1", "#![allow(in_function_block)]"),
             ],
-            "scope tracker must compose nested module paths and number \
-             non-module braces: {scoped:?}"
+            "scope tracker must compose nested module paths and number non-module braces",
         );
     }
 
@@ -2309,14 +2334,10 @@ mod lexer_tests {
                    #![allow(in_m)]\n\
                    let _c = '{';\n\
                    }\n";
-        let scoped = extract_scoped_inner_attrs(src);
-        assert_eq!(
-            scoped,
-            vec![
-                ("<crate>".to_string(), "#![allow(root)]".to_string()),
-                ("mod m".to_string(), "#![allow(in_m)]".to_string()),
-            ],
-            "braces in comments/literals/char literals must not move scope: {scoped:?}"
+        assert_scoped_attrs(
+            src,
+            &[("<crate>", "#![allow(root)]"), ("mod m", "#![allow(in_m)]")],
+            "braces in comments/literals/char literals must not move scope",
         );
     }
 
@@ -2368,22 +2389,20 @@ mod lexer_tests {
         ];
         for ws in ws_chars {
             let src = format!("#{ws}!{ws}[allow(dead_code)]");
-            let scoped = extract_scoped_inner_attrs(&src);
-            assert_eq!(
-                scoped,
-                vec![("<crate>".to_string(), "#![allow(dead_code)]".to_string())],
+            let label = format!(
                 "whitespace scalar U+{:04X} between #/!/[ must normalize",
                 ws as u32
             );
+            assert_scoped_attrs(&src, &[("<crate>", "#![allow(dead_code)]")], &label);
         }
 
         // The exact regression input from the finding: VT between `#` and `!`,
         // form feed between `!` and `[`.
         let exact = "#\u{000B}!\u{000C}[allow(dead_code)]";
-        assert_eq!(
-            extract_inner_attrs(exact),
-            vec!["#![allow(dead_code)]".to_string()],
-            "VT/FF trivia must compact to the canonical inner attribute"
+        assert_single_inner_attr(
+            exact,
+            "#![allow(dead_code)]",
+            "VT/FF trivia must compact to the canonical inner attribute",
         );
     }
 
@@ -2394,18 +2413,15 @@ mod lexer_tests {
         // to `mod r`), and moving an inner lint between them must be detected.
         let type_src = "mod r#type {\n#![allow(dead_code)]\n}\n";
         let match_src = "mod r#match {\n#![allow(dead_code)]\n}\n";
-        assert_eq!(
-            extract_scoped_inner_attrs(type_src),
-            vec![("mod r#type".to_string(), "#![allow(dead_code)]".to_string())],
-            "raw r#type scope label"
+        assert_scoped_attrs(
+            type_src,
+            &[("mod r#type", "#![allow(dead_code)]")],
+            "raw r#type scope label",
         );
-        assert_eq!(
-            extract_scoped_inner_attrs(match_src),
-            vec![(
-                "mod r#match".to_string(),
-                "#![allow(dead_code)]".to_string()
-            )],
-            "raw r#match scope label"
+        assert_scoped_attrs(
+            match_src,
+            &[("mod r#match", "#![allow(dead_code)]")],
+            "raw r#match scope label",
         );
 
         let mut base = BTreeSet::new();
@@ -2424,20 +2440,18 @@ mod lexer_tests {
 
         // Unicode identifiers are decoded by char classification as well.
         let unicode_src = "mod tést {\n#![allow(dead_code)]\n}\n";
-        assert_eq!(
-            extract_scoped_inner_attrs(unicode_src),
-            vec![("mod tést".to_string(), "#![allow(dead_code)]".to_string())],
-            "Unicode module path must keep its characters"
+        assert_scoped_attrs(
+            unicode_src,
+            &[("mod tést", "#![allow(dead_code)]")],
+            "Unicode module path must keep its characters",
         );
 
         // A raw identifier in a nested path composes with `::`.
         let nested = "mod outer {\nmod r#type {\n#![allow(dead_code)]\n}\n}\n";
-        assert_eq!(
-            extract_scoped_inner_attrs(nested),
-            vec![(
-                "mod outer::r#type".to_string(),
-                "#![allow(dead_code)]".to_string()
-            )]
+        assert_scoped_attrs(
+            nested,
+            &[("mod outer::r#type", "#![allow(dead_code)]")],
+            "raw identifier composes with the nested module path",
         );
     }
 
@@ -2450,13 +2464,13 @@ mod lexer_tests {
         // must split `mod<NEL>foo` from `mod<NEL>bar` into distinct scopes.
         let nel_src = "mod\u{0085}foo {\n#![allow(dead_code)]\n}\n\
                        mod\u{0085}bar {\n#![allow(dead_code)]\n}\n";
-        assert_eq!(
-            extract_scoped_inner_attrs(nel_src),
-            vec![
-                ("mod foo".to_string(), "#![allow(dead_code)]".to_string()),
-                ("mod bar".to_string(), "#![allow(dead_code)]".to_string()),
+        assert_scoped_attrs(
+            nel_src,
+            &[
+                ("mod foo", "#![allow(dead_code)]"),
+                ("mod bar", "#![allow(dead_code)]"),
             ],
-            "NEL must be a boundary between the mod keyword and its path"
+            "NEL must be a boundary between the mod keyword and its path",
         );
 
         // U+00B7 (middle dot) is XID_Continue but not XID_Start:
@@ -2464,21 +2478,15 @@ mod lexer_tests {
         // module scopes carrying the inner lint.
         let dot_first = "mod a\u{00B7}b {\n#![allow(dead_code)]\n}\n";
         let dot_second = "mod a\u{00B7}c {\n#![allow(dead_code)]\n}\n";
-        assert_eq!(
-            extract_scoped_inner_attrs(dot_first),
-            vec![(
-                "mod a\u{00B7}b".to_string(),
-                "#![allow(dead_code)]".to_string()
-            )],
-            "middle dot must stay inside the module path"
+        assert_scoped_attrs(
+            dot_first,
+            &[("mod a\u{00B7}b", "#![allow(dead_code)]")],
+            "middle dot must stay inside the module path",
         );
-        assert_eq!(
-            extract_scoped_inner_attrs(dot_second),
-            vec![(
-                "mod a\u{00B7}c".to_string(),
-                "#![allow(dead_code)]".to_string()
-            )],
-            "middle-dot sibling module must parse"
+        assert_scoped_attrs(
+            dot_second,
+            &[("mod a\u{00B7}c", "#![allow(dead_code)]")],
+            "middle-dot sibling module must parse",
         );
         assert_ne!(
             extract_scoped_inner_attrs(dot_first),
@@ -2514,27 +2522,34 @@ mod lexer_tests {
     #[test]
     fn build_key_detection_is_structural() {
         let parse = |s: &str| toml::from_str::<toml::Table>(s).expect("valid TOML");
-        assert!(table_contains_build_key(&parse(
-            "[package]\nbuild = \"gen.rs\"\n"
-        )));
-        assert!(table_contains_build_key(&parse(
-            "package = { name = \"x\", \"build\" = \"gen.rs\" }\n"
-        )));
-        assert!(table_contains_build_key(&parse(
-            "package.build = \"gen.rs\"\n"
-        )));
-        assert!(table_contains_build_key(&parse(
-            "[[bin]]\nname = \"x\"\nbuild = false\n"
-        )));
-        assert!(!table_contains_build_key(&parse(
-            "# build = \"commented.rs\"\n[package]\nname = \"x\"\n"
-        )));
-        assert!(!table_contains_build_key(&parse(
-            "[build-dependencies]\ncc = \"1\"\n[profile.dev.build-override]\nopt-level = 1\n"
-        )));
-        assert!(!table_contains_build_key(&parse(
-            "[package]\nname = \"x\"\ndescription = \"the build key is just prose\"\n"
-        )));
+        // Each row pins one structural spelling and whether the build-key
+        // detector must fire. Note `build = false` under `[[bin]]` still
+        // matches the syntactic build key (the detector is structural).
+        let cases: &[(&str, bool)] = &[
+            ("[package]\nbuild = \"gen.rs\"\n", true),
+            ("package = { name = \"x\", \"build\" = \"gen.rs\" }\n", true),
+            ("package.build = \"gen.rs\"\n", true),
+            ("[[bin]]\nname = \"x\"\nbuild = false\n", true),
+            (
+                "# build = \"commented.rs\"\n[package]\nname = \"x\"\n",
+                false,
+            ),
+            (
+                "[build-dependencies]\ncc = \"1\"\n[profile.dev.build-override]\nopt-level = 1\n",
+                false,
+            ),
+            (
+                "[package]\nname = \"x\"\ndescription = \"the build key is just prose\"\n",
+                false,
+            ),
+        ];
+        for (toml_src, expected) in cases {
+            assert_eq!(
+                table_contains_build_key(&parse(toml_src)),
+                *expected,
+                "build-key spelling case: {toml_src:?}"
+            );
+        }
     }
 
     #[test]
@@ -2571,9 +2586,30 @@ mod diff_audit_tests {
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
-    fn scratch(tag: &str) -> PathBuf {
+    /// RAII scratch tree: the directory returned by [`scratch`] is removed
+    /// when the guard leaves scope (including on an assertion panic), which
+    /// is the same cleanup the explicit `fs::remove_dir_all` teardowns did.
+    struct Scratch {
+        path: PathBuf,
+    }
+
+    impl std::ops::Deref for Scratch {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn scratch(tag: &str) -> Scratch {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
+        let path = std::env::temp_dir().join(format!(
             "spawn-gate-diff-{tag}-{}-{}-{seq}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -2581,8 +2617,71 @@ mod diff_audit_tests {
                 .unwrap()
                 .as_nanos()
         ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+        fs::create_dir_all(&path).unwrap();
+        Scratch { path }
+    }
+
+    /// Write `Cargo.toml` into `dir`, creating the directory tree first.
+    fn write_cargo_toml(dir: &Path, manifest: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+    }
+
+    /// Build the lint-stage input over a base/candidate pair.
+    fn lint_input<'a>(base: Option<&'a Path>, candidate: Option<&'a Path>) -> StaticCheckInput<'a> {
+        StaticCheckInput {
+            base_dir: base,
+            candidate_dir: candidate,
+            ..StaticCheckInput::default()
+        }
+    }
+
+    /// Run the LintsAndTests stage and expect a deterministic rejection.
+    fn expect_lint_rejection(input: &StaticCheckInput<'_>, context: &str) -> StaticRejection {
+        run_static_checks(StaticCheckStage::LintsAndTests, input)
+            .unwrap()
+            .expect(context)
+    }
+
+    /// Assert the rejection reason contains `needle` (same diagnostic shape
+    /// as the inline `assert!(rej.reason.contains(...), "reason: {}", ...)`).
+    fn assert_reason_contains(rej: &StaticRejection, needle: &str) {
+        assert!(rej.reason.contains(needle), "reason: {}", rej.reason);
+    }
+
+    /// Assert the first stdout diagnostic line contains `needle`.
+    fn assert_stdout0_contains(rej: &StaticRejection, needle: &str) {
+        assert!(
+            rej.stdout_lines[0].contains(needle),
+            "stdout: {:?}",
+            rej.stdout_lines
+        );
+    }
+
+    /// One touched entry at the canonical single `(1, 1)` range.
+    fn one_entry(rel_path: &str) -> Vec<TouchedEntry> {
+        vec![TouchedEntry {
+            rel_path: rel_path.to_string(),
+            ranges: vec![(1, 1)],
+        }]
+    }
+
+    /// Run a git command inside a scratch repo with the gate's env
+    /// convention; a spawn failure or non-zero status is a hard test failure.
+    fn git_capture(dir: &Path, args: &[&str]) -> std::process::Output {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_PAGER", "cat")
+            .env("PAGER", "cat")
+            .output()
+            .expect("git subprocess spawns");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
     }
 
     #[test]
@@ -2643,34 +2742,65 @@ mod diff_audit_tests {
 
     #[test]
     fn malformed_diff_headers_fail_closed() {
-        assert!(parse_touched_diff(b"+++ b/src/a.rs\n@@ -0,0 +x,3 @@\n").is_err());
-        assert!(parse_touched_diff(b"+++ \"b/src/a.rs\n@@ -0,0 +1 @@\n").is_err());
-        assert!(
-            parse_touched_diff(b"+++ b/src/a.rs\n@@ -0,0 +1,999999999999999999999 @@\n").is_err()
-        );
-        assert!(decode_git_c_quoted(b"a\\q").is_err());
-        assert!(decode_git_c_quoted(b"a\\400").is_err());
-        assert!(decode_git_c_quoted(b"a\\").is_err());
+        // Each malformed diff header must be a hard parse error; the label
+        // records which fail-closed arm the row pins.
+        let bad_diff_headers: &[(&[u8], &str)] = &[
+            (
+                b"+++ b/src/a.rs\n@@ -0,0 +x,3 @@\n",
+                "non-numeric hunk count",
+            ),
+            (
+                b"+++ \"b/src/a.rs\n@@ -0,0 +1 @@\n",
+                "unterminated quoted header",
+            ),
+            (
+                b"+++ b/src/a.rs\n@@ -0,0 +1,999999999999999999999 @@\n",
+                "overflowing hunk count",
+            ),
+        ];
+        for (input, why) in bad_diff_headers {
+            assert!(
+                parse_touched_diff(input).is_err(),
+                "malformed diff header ({why}) must fail closed: {input:?}"
+            );
+        }
+
+        let bad_c_quoted: &[(&[u8], &str)] = &[
+            (b"a\\q", "unknown C escape"),
+            (b"a\\400", "octal escape out of byte range"),
+            (b"a\\", "trailing backslash"),
+        ];
+        for (input, why) in bad_c_quoted {
+            assert!(
+                decode_git_c_quoted(input).is_err(),
+                "malformed C-quoted path ({why}) must fail closed: {input:?}"
+            );
+        }
     }
 
     #[test]
     fn confine_rejects_absolute_parent_and_control_paths() {
         let root = Path::new("/tmp/spawn-gate-confine-root");
-        assert!(confine_relative(root, "../escape.rs").is_err());
-        assert!(confine_relative(root, "src/../../escape.rs").is_err());
-        assert!(confine_relative(root, "/etc/passwd").is_err());
-        assert!(confine_relative(root, "").is_err());
-        assert!(confine_relative(root, "a\0b").is_err());
-        assert!(confine_relative(root, "a\rb").is_err());
-        assert!(confine_relative(root, "a\nb").is_err());
         // Codex R2 finding 8: every path component must be a normal
         // component; `.` (CurDir) is rejected rather than normalized away.
-        assert!(
-            confine_relative(root, "./src/./lib.rs").is_err(),
-            "`.` components must be rejected fail-closed"
-        );
-        assert!(confine_relative(root, "src/./lib.rs").is_err());
-        assert!(confine_relative(root, "src/../lib.rs").is_err());
+        let bad_paths = [
+            "../escape.rs",
+            "src/../../escape.rs",
+            "/etc/passwd",
+            "",
+            "a\0b",
+            "a\rb",
+            "a\nb",
+            "./src/./lib.rs",
+            "src/./lib.rs",
+            "src/../lib.rs",
+        ];
+        for bad in bad_paths {
+            assert!(
+                confine_relative(root, bad).is_err(),
+                "path {bad:?} must be rejected fail-closed"
+            );
+        }
     }
 
     #[test]
@@ -2678,12 +2808,21 @@ mod diff_audit_tests {
         assert!(parse_touched_tsv("src/a.rs\t1-3\n").is_ok());
         let good = parse_touched_tsv("src/a.rs\t1-2 4-5\n").unwrap();
         assert_eq!(good[0].ranges, vec![(1, 2), (4, 5)]);
-        assert!(parse_touched_tsv("src/a.rs\n").is_err(), "missing tab");
-        assert!(parse_touched_tsv("src/a.rs\t1-3 2-x\n").is_err());
-        assert!(parse_touched_tsv("src/a.rs\t0-3\n").is_err());
-        assert!(parse_touched_tsv("src/a.rs\t3-1\n").is_err());
-        assert!(parse_touched_tsv("src/a.rs\t\n").is_err());
-        assert!(parse_touched_tsv("src/a.rs\t1-3\nx").is_err());
+        // Each malformed row keeps its original rationale as the row label.
+        let malformed: &[(&str, &str)] = &[
+            ("src/a.rs\n", "missing tab"),
+            ("src/a.rs\t1-3 2-x\n", "non-numeric range"),
+            ("src/a.rs\t0-3\n", "zero start"),
+            ("src/a.rs\t3-1\n", "reversed range"),
+            ("src/a.rs\t\n", "empty ranges"),
+            ("src/a.rs\t1-3\nx", "trailing line"),
+        ];
+        for (line, why) in malformed {
+            assert!(
+                parse_touched_tsv(line).is_err(),
+                "malformed TSV line ({why}) must reject: {line:?}"
+            );
+        }
     }
 
     #[test]
@@ -2723,6 +2862,10 @@ mod diff_audit_tests {
         );
 
         // End-to-end through run_static_checks (lint stage has no manifests).
+        // The explicit `touched_diff_path` wires the same diff through the
+        // LintsAndTests dispatch: check_lints_stage runs first (this tree has
+        // no manifests) and then the touched-diff audit that produced
+        // `rejection` above.
         let base = dir.join("missing-base");
         let input = StaticCheckInput {
             base_dir: Some(&base),
@@ -2734,29 +2877,19 @@ mod diff_audit_tests {
             .unwrap()
             .expect("dispatch must surface the rejection");
         assert_eq!(via_dispatch.reason, rejection.reason);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn audit_fails_closed_on_escape_missing_and_directory() {
         let dir = scratch("failclosed");
-        let escape = vec![TouchedEntry {
-            rel_path: "../escape.rs".to_string(),
-            ranges: vec![(1, 1)],
-        }];
+        let escape = one_entry("../escape.rs");
         assert!(audit_touched_entries(&dir, &escape).is_err());
 
-        let missing = vec![TouchedEntry {
-            rel_path: "src/missing.rs".to_string(),
-            ranges: vec![(1, 1)],
-        }];
+        let missing = one_entry("src/missing.rs");
         assert!(audit_touched_entries(&dir, &missing).is_err());
 
         fs::create_dir_all(dir.join("src/adir")).unwrap();
-        let directory = vec![TouchedEntry {
-            rel_path: "src/adir".to_string(),
-            ranges: vec![(1, 1)],
-        }];
+        let directory = one_entry("src/adir");
         assert!(audit_touched_entries(&dir, &directory).is_err());
 
         // A symlink to a regular file is not accepted as a plain file.
@@ -2766,13 +2899,9 @@ mod diff_audit_tests {
         std::os::unix::fs::symlink(&target, dir.join("link.rs")).unwrap();
         #[cfg(unix)]
         {
-            let link = vec![TouchedEntry {
-                rel_path: "link.rs".to_string(),
-                ranges: vec![(1, 1)],
-            }];
+            let link = one_entry("link.rs");
             assert!(audit_touched_entries(&dir, &link).is_err());
         }
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -2791,10 +2920,7 @@ mod diff_audit_tests {
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&outside, candidate.join("sub_link")).unwrap();
-            let escaped = vec![TouchedEntry {
-                rel_path: "sub_link/secret.rs".to_string(),
-                ranges: vec![(1, 1)],
-            }];
+            let escaped = one_entry("sub_link/secret.rs");
             assert!(
                 audit_touched_entries(&candidate, &escaped).is_err(),
                 "a symlinked intermediate directory must fail closed"
@@ -2817,10 +2943,7 @@ mod diff_audit_tests {
             let mut buf = String::new();
             std::io::Read::read_to_string(&mut opened, &mut buf).unwrap();
             assert!(buf.contains("pub fn ok"), "read from verified fd: {buf}");
-            let ok_entry = vec![TouchedEntry {
-                rel_path: "src/ok.rs".to_string(),
-                ranges: vec![(1, 1)],
-            }];
+            let ok_entry = one_entry("src/ok.rs");
             assert!(
                 audit_touched_entries(&candidate, &ok_entry).is_ok(),
                 "a genuine in-root file audits fine"
@@ -2830,7 +2953,6 @@ mod diff_audit_tests {
         {
             assert!(confine_relative(&candidate, "sub_link/../secret.rs").is_err());
         }
-        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -2859,30 +2981,15 @@ mod diff_audit_tests {
         let dir = scratch("real-git-u0");
         // The mandated test environment puts the N252 toolchain git 2.52 on
         // PATH first; system git 2.20 also supports every flag used here.
-        let git = "git";
-        let run_git = |args: &[&str]| {
-            let out = std::process::Command::new(git)
-                .args(args)
-                .current_dir(&dir)
-                .env("GIT_PAGER", "cat")
-                .env("PAGER", "cat")
-                .output()
-                .expect("git subprocess spawns");
-            assert!(
-                out.status.success(),
-                "git {args:?} failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            out
-        };
-        run_git(&["init", "-q"]);
-        run_git(&["config", "user.name", "t"]);
-        run_git(&["config", "user.email", "t@localhost"]);
-        run_git(&["config", "commit.gpgsign", "false"]);
+        // `git_capture` invokes plain `git` through that PATH.
+        git_capture(&dir, &["init", "-q"]);
+        git_capture(&dir, &["config", "user.name", "t"]);
+        git_capture(&dir, &["config", "user.email", "t@localhost"]);
+        git_capture(&dir, &["config", "commit.gpgsign", "false"]);
         fs::write(dir.join("base.rs"), "fn base() {}\n").unwrap();
-        run_git(&["add", "-A"]);
-        run_git(&["commit", "-qm", "base"]);
-        let base_sha = String::from_utf8(run_git(&["rev-parse", "HEAD"]).stdout)
+        git_capture(&dir, &["add", "-A"]);
+        git_capture(&dir, &["commit", "-qm", "base"]);
+        let base_sha = String::from_utf8(git_capture(&dir, &["rev-parse", "HEAD"]).stdout)
             .unwrap()
             .trim()
             .to_string();
@@ -2903,12 +3010,13 @@ mod diff_audit_tests {
             "fn spoof_marker() {}\n/*\n++ b/fake.rs\n*/\n",
         )
         .unwrap();
-        run_git(&["add", "-A"]);
-        run_git(&["commit", "-qm", "candidate"]);
+        git_capture(&dir, &["add", "-A"]);
+        git_capture(&dir, &["commit", "-qm", "candidate"]);
 
         // Mirror scripts/rsi/gate.sh's exact touched-diff invocation.
-        let diff = std::process::Command::new(git)
-            .args([
+        let diff = git_capture(
+            &dir,
+            &[
                 "-c",
                 "core.quotePath=false",
                 "diff",
@@ -2919,20 +3027,11 @@ mod diff_audit_tests {
                 "--no-textconv",
                 "--src-prefix=a/",
                 "--dst-prefix=b/",
-                &base_sha,
+                base_sha.as_str(),
                 "HEAD",
                 "--",
                 "*.rs",
-            ])
-            .current_dir(&dir)
-            .env("GIT_PAGER", "cat")
-            .env("PAGER", "cat")
-            .output()
-            .expect("git diff subprocess spawns");
-        assert!(
-            diff.status.success(),
-            "git diff failed: {}",
-            String::from_utf8_lossy(&diff.stderr)
+            ],
         );
         let raw = String::from_utf8_lossy(&diff.stdout);
         assert!(
@@ -2990,7 +3089,6 @@ mod diff_audit_tests {
             audit.is_none(),
             "benign real-git fixtures must pass: {audit:?}"
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -3012,9 +3110,7 @@ mod diff_audit_tests {
             ),
         ];
         for (name, manifest) in cases {
-            let sub = dir.join(name);
-            fs::create_dir_all(&sub).unwrap();
-            fs::write(sub.join("Cargo.toml"), manifest).unwrap();
+            write_cargo_toml(&dir.join(name), manifest);
         }
         // Package-scoped `lints` keys are NOT root lint configuration:
         // dotted and inline spellings nested under `[package]` must project
@@ -3027,17 +3123,10 @@ mod diff_audit_tests {
             ),
         ];
         for (name, manifest) in negatives {
-            let sub = dir.join(name);
-            fs::create_dir_all(&sub).unwrap();
-            fs::write(sub.join("Cargo.toml"), manifest).unwrap();
+            write_cargo_toml(&dir.join(name), manifest);
         }
         let ws = dir.join("wsroot");
-        fs::create_dir_all(&ws).unwrap();
-        fs::write(
-            ws.join("Cargo.toml"),
-            "[workspace.lints.clippy]\nall = \"warn\"\n",
-        )
-        .unwrap();
+        write_cargo_toml(&ws, "[workspace.lints.clippy]\nall = \"warn\"\n");
 
         let collection = collect_manifest_lint_configs(&dir).unwrap();
         assert!(
@@ -3089,7 +3178,6 @@ mod diff_audit_tests {
             .as_ref()
             .expect("workspace lints projected");
         assert!(ws_lints.as_table().unwrap().contains_key("clippy"));
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -3098,27 +3186,19 @@ mod diff_audit_tests {
         let base = root.join("base");
         let cand_ok = root.join("cand-ok");
         let cand_bad = root.join("cand-bad");
-        fs::create_dir_all(&base).unwrap();
-        fs::create_dir_all(&cand_ok).unwrap();
-        fs::create_dir_all(&cand_bad).unwrap();
         let base_toml = "[package]\nname = \"root\"\nversion = \"0.1.0\"\n\
                          [lints]\nworkspace = true\n";
-        fs::write(base.join("Cargo.toml"), base_toml).unwrap();
+        write_cargo_toml(&base, base_toml);
         // Candidate only re-spells the same inheritance projection: the
         // dotted root key must appear BEFORE any table header (Codex R2
         // finding 5 — a `lints.workspace` key after `[package]` is
         // package-scoped and ignored by Cargo).
-        fs::write(
-            cand_ok.join("Cargo.toml"),
+        write_cargo_toml(
+            &cand_ok,
             "lints.workspace = true\n\
              [package]\nname = \"root\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
-        let ok_input = StaticCheckInput {
-            base_dir: Some(&base),
-            candidate_dir: Some(&cand_ok),
-            ..StaticCheckInput::default()
-        };
+        );
+        let ok_input = lint_input(Some(&base), Some(&cand_ok));
         assert_eq!(
             run_static_checks(StaticCheckStage::LintsAndTests, &ok_input).unwrap(),
             None,
@@ -3126,21 +3206,14 @@ mod diff_audit_tests {
         );
 
         // Candidate adds a real `[lints.clippy]` table.
-        fs::write(
-            cand_bad.join("Cargo.toml"),
+        write_cargo_toml(
+            &cand_bad,
             "[package]\nname = \"root\"\nversion = \"0.1.0\"\n\
              [lints]\nworkspace = true\n\
              [lints.clippy]\nall = \"deny\"\n",
-        )
-        .unwrap();
-        let bad_input = StaticCheckInput {
-            base_dir: Some(&base),
-            candidate_dir: Some(&cand_bad),
-            ..StaticCheckInput::default()
-        };
-        let rej = run_static_checks(StaticCheckStage::LintsAndTests, &bad_input)
-            .unwrap()
-            .expect("new lint table rejects");
+        );
+        let bad_input = lint_input(Some(&base), Some(&cand_bad));
+        let rej = expect_lint_rejection(&bad_input, "new lint table rejects");
         assert_eq!(rej.reason, "candidate changes lint configuration");
         assert_eq!(
             rej.stdout_lines,
@@ -3149,7 +3222,6 @@ mod diff_audit_tests {
                     .to_string()
             ]
         );
-        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -3161,35 +3233,22 @@ mod diff_audit_tests {
         fs::create_dir_all(&base).unwrap();
         fs::create_dir_all(new_crate.join("src")).unwrap();
         // `["package"]` is the quoted-key spelling of `[package]`.
-        fs::write(
-            new_crate.join("Cargo.toml"),
+        write_cargo_toml(
+            &new_crate,
             "[\"package\"]\nname = \"newcrate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-        )
-        .unwrap();
+        );
         fs::write(new_crate.join("src/lib.rs"), "pub fn x() {}\n").unwrap();
 
-        let input = StaticCheckInput {
-            base_dir: Some(&base),
-            candidate_dir: Some(&cand),
-            ..StaticCheckInput::default()
-        };
-        let rej = run_static_checks(StaticCheckStage::LintsAndTests, &input)
-            .unwrap()
-            .expect("new package without inheritance rejects");
-        assert!(
-            rej.stdout_lines[0].contains(
-                "| crates new in the candidate without [lints] workspace = true: ./newcrate/Cargo.toml "
-            ),
-            "stdout: {:?}",
-            rej.stdout_lines
+        let input = lint_input(Some(&base), Some(&cand));
+        let rej = expect_lint_rejection(&input, "new package without inheritance rejects");
+        assert_stdout0_contains(
+            &rej,
+            "| crates new in the candidate without [lints] workspace = true: ./newcrate/Cargo.toml ",
         );
-        assert!(
-            rej.reason
-                .contains("crate newcrate is new and lacks `[lints] workspace = true`"),
-            "reason: {}",
-            rej.reason
+        assert_reason_contains(
+            &rej,
+            "crate newcrate is new and lacks `[lints] workspace = true`",
         );
-        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -3199,19 +3258,17 @@ mod diff_audit_tests {
         let root = scratch("lint-parity");
         let base = root.join("base");
         let cand = root.join("cand");
-        for side in [&base, &cand] {
+        for side in [base.as_path(), cand.as_path()] {
             fs::create_dir_all(side.join("crates/lib/src")).unwrap();
-            fs::write(
-                side.join("Cargo.toml"),
+            write_cargo_toml(
+                side,
                 "[workspace]\nmembers = [\"crates/lib\"]\n\n\
                  [workspace.lints.clippy]\nall = \"deny\"\n",
-            )
-            .unwrap();
-            fs::write(
-                side.join("crates/lib/Cargo.toml"),
+            );
+            write_cargo_toml(
+                &side.join("crates/lib"),
                 "[package]\nname = \"lib\"\nversion = \"0.1.0\"\n\n[lints]\nworkspace = true\n",
-            )
-            .unwrap();
+            );
             fs::write(
                 side.join("crates/lib/src/lib.rs"),
                 "#![deny(missing_docs)]\n//! A library.\n",
@@ -3219,95 +3276,70 @@ mod diff_audit_tests {
             .unwrap();
         }
         let kdf = cand.join("crates/kdf");
-        fs::create_dir_all(&kdf).unwrap();
 
         let run = || {
-            let input = StaticCheckInput {
-                base_dir: Some(&base),
-                candidate_dir: Some(&cand),
-                ..StaticCheckInput::default()
-            };
+            let input = lint_input(Some(&base), Some(&cand));
             run_static_checks(StaticCheckStage::LintsAndTests, &input)
         };
 
         // Dotted key spelling at the ROOT (before any table header)
         // normalizes to pure workspace inheritance.
-        fs::write(
-            kdf.join("Cargo.toml"),
+        write_cargo_toml(
+            &kdf,
             "lints.workspace=true\n\
              [package]\nname = \"kdf\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
+        );
         assert_eq!(run().unwrap(), None, "root dotted spelling must inherit");
 
         // Inline table spelling at the root with arbitrary spacing likewise.
-        fs::write(
-            kdf.join("Cargo.toml"),
+        write_cargo_toml(
+            &kdf,
             "lints = {  workspace =true }\n\
              [package]\nname = \"kdf\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
+        );
         assert_eq!(run().unwrap(), None, "root inline spelling must inherit");
 
         // A dotted `lints.workspace` key placed AFTER `[package]` is
         // package-scoped: Cargo ignores it as a lint configuration, so the
         // new crate fails the root-inheritance obligation (Codex R2 f5).
-        fs::write(
-            kdf.join("Cargo.toml"),
+        write_cargo_toml(
+            &kdf,
             "[package]\nname = \"kdf\"\nversion = \"0.1.0\"\n\nlints.workspace=true\n",
-        )
-        .unwrap();
+        );
         let rej = run()
             .unwrap()
             .expect("package-scoped dotted lints must reject");
-        assert!(
-            rej.reason
-                .contains("crate crates/kdf is new and lacks `[lints] workspace = true`"),
-            "reason: {}",
-            rej.reason
+        assert_reason_contains(
+            &rej,
+            "crate crates/kdf is new and lacks `[lints] workspace = true`",
         );
-        assert!(
-            rej.stdout_lines[0].contains("./crates/kdf/Cargo.toml"),
-            "stdout: {:?}",
-            rej.stdout_lines
-        );
+        assert_stdout0_contains(&rej, "./crates/kdf/Cargo.toml");
 
         // The inline-table spelling nested under `[package]` is likewise not
         // a root lint configuration.
-        fs::write(
-            kdf.join("Cargo.toml"),
+        write_cargo_toml(
+            &kdf,
             "[package]\nname = \"kdf\"\n\nlints = {  workspace =true }\n",
-        )
-        .unwrap();
+        );
         let rej = run()
             .unwrap()
             .expect("package-scoped inline lints must reject");
-        assert!(
-            rej.reason
-                .contains("crate crates/kdf is new and lacks `[lints] workspace = true`"),
-            "reason: {}",
-            rej.reason
+        assert_reason_contains(
+            &rej,
+            "crate crates/kdf is new and lacks `[lints] workspace = true`",
         );
 
         // `workspace = true` under [dependencies] is NOT a lint inheritance.
-        fs::write(
-            kdf.join("Cargo.toml"),
+        write_cargo_toml(
+            &kdf,
             "[package]\nname = \"kdf\"\n\n[dependencies]\nworkspace = true\n",
-        )
-        .unwrap();
+        );
         let rej = run().unwrap().expect("non-lint workspace marker rejects");
-        assert!(
-            rej.reason
-                .contains("crate crates/kdf is new and lacks `[lints] workspace = true`"),
-            "reason: {}",
-            rej.reason
+        assert_reason_contains(
+            &rej,
+            "crate crates/kdf is new and lacks `[lints] workspace = true`",
         );
-        assert!(
-            rej.stdout_lines[0].contains("./crates/kdf/Cargo.toml"),
-            "stdout: {:?}",
-            rej.stdout_lines
-        );
-        fs::remove_dir_all(&root).unwrap();
+        assert_stdout0_contains(&rej, "./crates/kdf/Cargo.toml");
     }
 
     #[test]
@@ -3322,42 +3354,27 @@ mod diff_audit_tests {
         fs::create_dir_all(&base).unwrap();
         fs::create_dir_all(cand_bad.join("src")).unwrap();
         fs::create_dir_all(cand_ok.join("src")).unwrap();
-        fs::write(
-            base.join("Cargo.toml"),
+        write_cargo_toml(
+            &base,
             "[workspace]\nmembers = []\n\n[workspace.lints.clippy]\nall = \"deny\"\n",
-        )
-        .unwrap();
+        );
 
         // Candidate gains [package] but no root [lints] inheritance marker,
         // while PRESERVING the base's [workspace.lints] table: the transition
         // must still be rejected as a new crate lacking root
         // `[lints] workspace = true` (Codex R3 P1 #5 negative b).
-        fs::write(
-            cand_bad.join("Cargo.toml"),
+        write_cargo_toml(
+            &cand_bad,
             "[workspace]\nmembers = []\n\n[workspace.lints.clippy]\nall = \"deny\"\n\n[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
+        );
         fs::write(cand_bad.join("src/lib.rs"), "pub fn x() {}\n").unwrap();
-        let bad_input = StaticCheckInput {
-            base_dir: Some(&base),
-            candidate_dir: Some(&cand_bad),
-            ..StaticCheckInput::default()
-        };
-        let rej = run_static_checks(StaticCheckStage::LintsAndTests, &bad_input)
-            .unwrap()
-            .expect("virtual->package without root lints rejects");
-        assert!(
-            rej.stdout_lines[0].contains(
-                "crates new in the candidate without [lints] workspace = true: ./Cargo.toml "
-            ),
-            "stdout: {:?}",
-            rej.stdout_lines
+        let bad_input = lint_input(Some(&base), Some(&cand_bad));
+        let rej = expect_lint_rejection(&bad_input, "virtual->package without root lints rejects");
+        assert_stdout0_contains(
+            &rej,
+            "crates new in the candidate without [lints] workspace = true: ./Cargo.toml ",
         );
-        assert!(
-            rej.reason.contains("crate . is new and lacks"),
-            "reason: {}",
-            rej.reason
-        );
+        assert_reason_contains(&rej, "crate . is new and lacks");
 
         // Same transition but with a proper root [lints] workspace=true AND
         // the unchanged [workspace.lints] table preserved: accepted (the
@@ -3366,23 +3383,17 @@ mod diff_audit_tests {
         // the Codex R3 P1 #5 fixed positive fixture (the old fixture silently
         // dropped [workspace.lints], which the transition comparison now
         // rejects).
-        fs::write(
-            cand_ok.join("Cargo.toml"),
+        write_cargo_toml(
+            &cand_ok,
             "[workspace]\nmembers = []\n\n[workspace.lints.clippy]\nall = \"deny\"\n\n[lints]\nworkspace = true\n\n[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
+        );
         fs::write(cand_ok.join("src/lib.rs"), "pub fn x() {}\n").unwrap();
-        let ok_input = StaticCheckInput {
-            base_dir: Some(&base),
-            candidate_dir: Some(&cand_ok),
-            ..StaticCheckInput::default()
-        };
+        let ok_input = lint_input(Some(&base), Some(&cand_ok));
         assert_eq!(
             run_static_checks(StaticCheckStage::LintsAndTests, &ok_input).unwrap(),
             None,
             "virtual->package with preserved workspace.lints and root workspace lints must pass"
         );
-        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -3398,53 +3409,43 @@ mod diff_audit_tests {
         fs::create_dir_all(&base).unwrap();
         fs::create_dir_all(removed.join("src")).unwrap();
         fs::create_dir_all(weakened.join("src")).unwrap();
-        fs::write(
-            base.join("Cargo.toml"),
+        write_cargo_toml(
+            &base,
             "[workspace]\nmembers = []\n\n[workspace.lints.clippy]\nall = \"deny\"\n",
-        )
-        .unwrap();
+        );
 
         // (a1) The transition adds [package] + root inheritance but DROPS
         // [workspace.lints] entirely.
-        fs::write(
-            removed.join("Cargo.toml"),
+        write_cargo_toml(
+            &removed,
             "[workspace]\nmembers = []\n\n[lints]\nworkspace = true\n\n[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
+        );
         fs::write(removed.join("src/lib.rs"), "pub fn x() {}\n").unwrap();
-        let removed_input = StaticCheckInput {
-            base_dir: Some(&base),
-            candidate_dir: Some(&removed),
-            ..StaticCheckInput::default()
-        };
-        let rej = run_static_checks(StaticCheckStage::LintsAndTests, &removed_input)
-            .unwrap()
-            .expect("dropping [workspace.lints] during transition rejects");
+        let removed_input = lint_input(Some(&base), Some(&removed));
+        let rej = expect_lint_rejection(
+            &removed_input,
+            "dropping [workspace.lints] during transition rejects",
+        );
         assert_eq!(
             rej.reason, "candidate changes lint configuration",
             "removal must be the generic lint-config rejection: {rej:?}"
         );
 
         // (a2) The transition preserves the table but weakens `all` deny -> warn.
-        fs::write(
-            weakened.join("Cargo.toml"),
+        write_cargo_toml(
+            &weakened,
             "[workspace]\nmembers = []\n\n[workspace.lints.clippy]\nall = \"warn\"\n\n[lints]\nworkspace = true\n\n[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
+        );
         fs::write(weakened.join("src/lib.rs"), "pub fn x() {}\n").unwrap();
-        let weakened_input = StaticCheckInput {
-            base_dir: Some(&base),
-            candidate_dir: Some(&weakened),
-            ..StaticCheckInput::default()
-        };
-        let rej = run_static_checks(StaticCheckStage::LintsAndTests, &weakened_input)
-            .unwrap()
-            .expect("weakening [workspace.lints] during transition rejects");
+        let weakened_input = lint_input(Some(&base), Some(&weakened));
+        let rej = expect_lint_rejection(
+            &weakened_input,
+            "weakening [workspace.lints] during transition rejects",
+        );
         assert_eq!(
             rej.reason, "candidate changes lint configuration",
             "weakening must be the generic lint-config rejection: {rej:?}"
         );
-        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -3473,14 +3474,13 @@ mod diff_audit_tests {
 
         // (b1) Brand-new package with pure inheritance PLUS its own
         // `[workspace]`/`[workspace.lints]` table: rejected.
-        fs::write(
-            with_ws_lints.join("Cargo.toml"),
+        write_cargo_toml(
+            &with_ws_lints,
             "[package]\nname = \"newcrate\"\nversion = \"0.1.0\"\n\
              \n[lints]\nworkspace = true\n\
              \n[workspace]\nmembers = []\n\
              \n[workspace.lints.clippy]\nall = \"deny\"\n",
-        )
-        .unwrap();
+        );
         let rej = check_lints_stage(&base, &with_ws_lints)
             .unwrap()
             .expect("brand-new manifest with its own [workspace.lints] rejects");
@@ -3491,13 +3491,12 @@ mod diff_audit_tests {
 
         // (b2) A bare `[workspace]` table on a brand-new package is enough
         // to reject (the key presence, not the lints projection).
-        fs::write(
-            bare_workspace.join("Cargo.toml"),
+        write_cargo_toml(
+            &bare_workspace,
             "[package]\nname = \"newcrate2\"\nversion = \"0.1.0\"\n\
              \n[lints]\nworkspace = true\n\
              \n[workspace]\nmembers = [\"crates/newcrate2\"]\n",
-        )
-        .unwrap();
+        );
         assert!(
             check_lints_stage(&base, &bare_workspace).unwrap().is_some(),
             "a brand-new manifest declaring [workspace] must reject"
@@ -3505,12 +3504,11 @@ mod diff_audit_tests {
 
         // (b3) Positive control: the canonical new-crate manifest —
         // `[package]` + pure inheritance, no `[workspace]` — passes.
-        fs::write(
-            pure_inherit.join("Cargo.toml"),
+        write_cargo_toml(
+            &pure_inherit,
             "[package]\nname = \"newcrate3\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
              \n[lints]\nworkspace = true\n",
-        )
-        .unwrap();
+        );
         assert_eq!(
             check_lints_stage(&base, &pure_inherit).unwrap(),
             None,
@@ -3521,24 +3519,21 @@ mod diff_audit_tests {
         // on the base as a virtual workspace manifest keeps its
         // `[workspace]`/`[workspace.lints]` when it transitions to a package
         // with inheritance, as long as the workspace lints are unchanged.
-        fs::write(
-            base.join("Cargo.toml"),
+        write_cargo_toml(
+            &base,
             "[workspace]\nmembers = []\n\n[workspace.lints.clippy]\nall = \"deny\"\n",
-        )
-        .unwrap();
-        fs::write(
-            transition_ok.join("Cargo.toml"),
+        );
+        write_cargo_toml(
+            &transition_ok,
             "[workspace]\nmembers = []\n\n[workspace.lints.clippy]\nall = \"deny\"\n\
              \n[lints]\nworkspace = true\n\n[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
+        );
         assert_eq!(
             check_lints_stage(&base, &transition_ok).unwrap(),
             None,
             "the base-existing virtual→package transition with preserved \
              [workspace.lints] must pass"
         );
-        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -3548,16 +3543,10 @@ mod diff_audit_tests {
         let cand = root.join("cand");
         fs::create_dir_all(&base).unwrap();
         fs::create_dir_all(&cand).unwrap();
-        fs::write(base.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
-        fs::write(cand.join("Cargo.toml"), "[package\nname = \"broken\"\n").unwrap();
-        let input = StaticCheckInput {
-            base_dir: Some(&base),
-            candidate_dir: Some(&cand),
-            ..StaticCheckInput::default()
-        };
-        let rej = run_static_checks(StaticCheckStage::LintsAndTests, &input)
-            .unwrap()
-            .expect("malformed TOML is a deterministic rejection");
+        write_cargo_toml(&base, "[package]\nname = \"x\"\n");
+        write_cargo_toml(&cand, "[package\nname = \"broken\"\n");
+        let input = lint_input(Some(&base), Some(&cand));
+        let rej = expect_lint_rejection(&input, "malformed TOML is a deterministic rejection");
         assert!(
             rej.reason
                 .starts_with("candidate Cargo.toml does not parse: Cargo.toml"),
@@ -3567,6 +3556,5 @@ mod diff_audit_tests {
         assert!(rej.stdout_lines[0].starts_with(
             "| candidate Cargo.toml is malformed and cannot be audited: Cargo.toml ("
         ));
-        fs::remove_dir_all(&root).unwrap();
     }
 }
