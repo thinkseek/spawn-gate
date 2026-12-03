@@ -1027,6 +1027,9 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
     struct TempDir {
@@ -1072,15 +1075,62 @@ mod tests {
             .collect()
     }
 
+    /// Minimal `[package]` manifest shared by the layout and membership
+    /// fixtures (name `demo`, version `0.1.0`, no edition line).
+    const DEMO_PKG_TOML: &[u8] = b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n";
+
+    /// Path-less package-named `[[bin]]` under an explicit edition 2015 with
+    /// `autobins = false` (the R5 legacy-chain matrix spelling).
+    const PATHLESS_PKG_BIN_TOML_2015: &str = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2015\"\n\
+         autobins = false\n\n[[bin]]\nname = \"demo\"\n";
+
+    /// Edition-inheriting path-less package-named bin member manifest used by
+    /// the R6/R7/R8/R9 workspace fixtures. The member carries no edition
+    /// literal; the selected (nearest applicable) workspace supplies it.
+    const INHERITED_EDITION_PKG_BIN_TOML: &[u8] =
+        b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition.workspace = true\n\
+          autobins = false\n\n[[bin]]\nname = \"demo\"\n";
+
+    /// Parse a workspace Cargo.toml fragment into its root table for the
+    /// lexical `ancestor_workspace_applies` pins.
+    fn parse_workspace_table(text: &str) -> toml::Table {
+        toml::from_str::<toml::Value>(text)
+            .expect("parse workspace toml")
+            .as_table()
+            .expect("table")
+            .clone()
+    }
+
+    /// Collect the Bin targets of a discovery result (the repeated
+    /// `kind == CrateTargetKind::Bin` filter in the path-less bin matrix).
+    fn bin_targets(targets: &[CrateTarget]) -> Vec<&CrateTarget> {
+        targets
+            .iter()
+            .filter(|t| t.kind == CrateTargetKind::Bin)
+            .collect()
+    }
+
+    /// Relative display paths of discovered targets, stripped against the
+    /// crate root (the assertion shape used by the explicit target-list
+    /// tests).
+    fn target_rel_paths(root: &Path, targets: &[CrateTarget]) -> Vec<String> {
+        targets
+            .iter()
+            .map(|t| {
+                t.path
+                    .strip_prefix(root)
+                    .unwrap_or(&t.path)
+                    .display()
+                    .to_string()
+            })
+            .collect()
+    }
+
     #[test]
     fn discovers_flat_and_nested_bin_layouts_and_default_roots() {
         let tmp = TempDir::new("layouts");
         let crate_dir = tmp.path().join("demo");
-        write(
-            &crate_dir,
-            "Cargo.toml",
-            b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-        );
+        write(&crate_dir, "Cargo.toml", DEMO_PKG_TOML);
         write(&crate_dir, "src/lib.rs", b"pub fn x() {}\n");
         write(&crate_dir, "src/main.rs", b"fn main() {}\n");
         write(&crate_dir, "src/bin/tool.rs", b"fn main() {}\n");
@@ -1120,16 +1170,7 @@ mod tests {
         write(&crate_dir, "src/bin/tool.rs", b"fn main() {}\n");
 
         let targets = discover_crate_targets(&crate_dir).expect("discover");
-        let rel: Vec<String> = targets
-            .iter()
-            .map(|t| {
-                t.path
-                    .strip_prefix(&crate_dir)
-                    .unwrap_or(&t.path)
-                    .display()
-                    .to_string()
-            })
-            .collect();
+        let rel = target_rel_paths(&crate_dir, &targets);
         assert!(rel.contains(&"src/custom_lib.rs".to_string()));
         // An explicit [lib] path REPLACES the implicit src/lib.rs target
         // (verified against `cargo metadata` target discovery).
@@ -1213,11 +1254,7 @@ mod tests {
     fn explicit_file_membership_classifies_bin_layouts_as_roots() {
         let tmp = TempDir::new("membership");
         let crate_dir = tmp.path().join("demo");
-        write(
-            &crate_dir,
-            "Cargo.toml",
-            b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-        );
+        write(&crate_dir, "Cargo.toml", DEMO_PKG_TOML);
         write(&crate_dir, "src/lib.rs", b"#![forbid(unsafe_code)]\n");
         write(&crate_dir, "src/main.rs", b"fn main() {}\n");
         write(&crate_dir, "src/bin/tool.rs", b"fn main() {}\n");
@@ -1242,14 +1279,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn symlinked_root_file_membership_resolves() {
-        use std::os::unix::fs::symlink;
         let tmp = TempDir::new("symlink-member");
         let crate_dir = tmp.path().join("demo");
-        write(
-            &crate_dir,
-            "Cargo.toml",
-            b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-        );
+        write(&crate_dir, "Cargo.toml", DEMO_PKG_TOML);
         write(&crate_dir, "src/real_main.rs", b"fn main() {}\n");
         symlink(
             crate_dir.join("src/real_main.rs"),
@@ -1274,10 +1306,7 @@ mod tests {
         write(&crate_dir, "src/main.rs", b"fn main() {}\n");
 
         let targets = discover_crate_targets(&crate_dir).expect("pathless pkg bin resolves");
-        let bins: Vec<&CrateTarget> = targets
-            .iter()
-            .filter(|t| t.kind == CrateTargetKind::Bin)
-            .collect();
+        let bins = bin_targets(&targets);
         assert_eq!(bins.len(), 1, "exactly one bin target: {targets:?}");
         assert!(
             bins[0].path.ends_with("src/main.rs"),
@@ -1389,20 +1418,20 @@ mod tests {
         // 1.95 `cargo metadata` (matrix case H_MTFN_2015 -> src/demo.rs;
         // Cargo additionally emits an "erroneously implicitly accepted"
         // warning). Only that one bin target exists because autobins=false.
-        let toml = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2015\"\nautobins = false\n\n[[bin]]\nname = \"demo\"\n";
         let tmp = TempDir::new("r5-legacy-all-four");
         let crate_dir = tmp.path().join("demo");
-        write(&crate_dir, "Cargo.toml", toml.as_bytes());
+        write(
+            &crate_dir,
+            "Cargo.toml",
+            PATHLESS_PKG_BIN_TOML_2015.as_bytes(),
+        );
         write(&crate_dir, "src/main.rs", b"fn main() {}\n");
         write(&crate_dir, "src/demo.rs", b"fn main() {}\n");
         write(&crate_dir, "src/bin/demo.rs", b"fn main() {}\n");
         write(&crate_dir, "src/bin/demo/main.rs", b"fn main() {}\n");
 
         let targets = discover_crate_targets(&crate_dir).expect("legacy chain resolves");
-        let bins: Vec<&CrateTarget> = targets
-            .iter()
-            .filter(|t| t.kind == CrateTargetKind::Bin)
-            .collect();
+        let bins = bin_targets(&targets);
         assert_eq!(
             bins.len(),
             1,
@@ -1582,10 +1611,7 @@ mod tests {
                 (Some(suffix), None) => {
                     let targets = discover_crate_targets(&crate_dir)
                         .unwrap_or_else(|e| panic!("{tag}: expected resolution, got {e}"));
-                    let bins: Vec<&CrateTarget> = targets
-                        .iter()
-                        .filter(|t| t.kind == CrateTargetKind::Bin)
-                        .collect();
+                    let bins = bin_targets(&targets);
                     assert_eq!(bins.len(), 1, "{tag}: exactly one bin target: {targets:?}");
                     assert!(
                         bins[0].path.ends_with(suffix),
@@ -1708,11 +1734,7 @@ mod tests {
         // manifest in the same file or any ancestor: explicit hard error.
         let orphan = TempDir::new("r5-orphan-edition-workspace");
         let orphan_dir = orphan.path().join("orphan");
-        write(
-            &orphan_dir,
-            "Cargo.toml",
-            b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition.workspace = true\nautobins = false\n\n[[bin]]\nname = \"demo\"\n",
-        );
+        write(&orphan_dir, "Cargo.toml", INHERITED_EDITION_PKG_BIN_TOML);
         write(&orphan_dir, "src/main.rs", b"fn main() {}\n");
         let err = discover_crate_targets(&orphan_dir)
             .expect_err("orphan edition.workspace=true must fail closed");
@@ -2048,11 +2070,7 @@ mod tests {
         let inner = outer.join("inner");
         write(&inner, "Cargo.toml", b"[workspace]\nmembers = [\"demo\"]\n");
         let member = inner.join("demo");
-        write(
-            &member,
-            "Cargo.toml",
-            b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition.workspace = true\nautobins = false\n\n[[bin]]\nname = \"demo\"\n",
-        );
+        write(&member, "Cargo.toml", INHERITED_EDITION_PKG_BIN_TOML);
         write(&member, "src/main.rs", b"fn main() {}\n");
 
         let err = discover_crate_targets(&member)
@@ -2077,7 +2095,6 @@ mod tests {
         // src/main.rs as the one inferred match. The old code followed the
         // link, saw main + nested (+legacy), and the zero/>=2 branch ran the
         // 2015 legacy chain to wrongly return src/demo.rs.
-        use std::os::unix::fs::symlink;
 
         let tmp = TempDir::new("r6-p1-2-symlink-nested");
         let crate_dir = tmp.path().join("demo");
@@ -2090,7 +2107,7 @@ mod tests {
         write(
             &crate_dir,
             "Cargo.toml",
-            b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2015\"\nautobins = false\n\n[[bin]]\nname = \"demo\"\n",
+            PATHLESS_PKG_BIN_TOML_2015.as_bytes(),
         );
         write(&crate_dir, "src/main.rs", b"fn main() {}\n");
         write(&crate_dir, "src/demo.rs", b"fn main() {}\n");
@@ -2098,10 +2115,7 @@ mod tests {
         symlink(&outside, crate_dir.join("src/bin/demo")).expect("symlink src/bin/demo");
 
         let targets = discover_crate_targets(&crate_dir).expect("resolves src/main.rs");
-        let bins: Vec<&CrateTarget> = targets
-            .iter()
-            .filter(|target| target.kind == CrateTargetKind::Bin)
-            .collect();
+        let bins = bin_targets(&targets);
         assert_eq!(bins.len(), 1, "exactly one bin target: {targets:?}");
         assert!(
             bins[0].path.ends_with("src/main.rs"),
@@ -2132,7 +2146,6 @@ mod tests {
         // .rs extension branch follows the link when the root is opened).
         // Pinned with real cargo metadata (probes V3/V6 under
         // /tmp/r6-p1-probe).
-        use std::os::unix::fs::symlink;
 
         let tmp = TempDir::new("r6-p1-2-autobin-symlinks");
         let root = tmp.path();
@@ -2175,19 +2188,13 @@ mod tests {
         let inner_dir = ws_root.join("inner");
         let crates_demo_manifest = ws_root.join("inner/crates/demo/Cargo.toml");
 
-        let table = |text: &str| {
-            toml::from_str::<toml::Value>(text)
-                .expect("parse workspace toml")
-                .as_table()
-                .expect("table")
-                .clone()
-        };
-
         // Headline R8 case (E): inner `members = ["crates/*"]` (glob) plus
         // literal `exclude = ["crates/demo"]`. The glob member does NOT
         // prefix-match `crates/demo` (the `*` is a literal component), but
         // the literal exclude does -> the inner workspace is excluded.
-        let e_inner = table("[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/demo\"]\n");
+        let e_inner = parse_workspace_table(
+            "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/demo\"]\n",
+        );
         assert!(
             !ancestor_workspace_applies(&e_inner, &inner_dir, &crates_demo_manifest),
             "glob members must not claim crates/demo; literal exclude must"
@@ -2195,7 +2202,7 @@ mod tests {
 
         // d1: a glob in `exclude = ["crates/*"]` alone does NOT exclude
         // `crates/demo` during the root walk -> the inner workspace applies.
-        let d1_inner = table("[workspace]\nexclude = [\"crates/*\"]\n");
+        let d1_inner = parse_workspace_table("[workspace]\nexclude = [\"crates/*\"]\n");
         assert!(
             ancestor_workspace_applies(&d1_inner, &inner_dir, &crates_demo_manifest),
             "a glob exclude is compared literally and must not match"
@@ -2203,7 +2210,7 @@ mod tests {
 
         // d2/d3: a LITERAL `members = ["crates/demo"]` prefix hits and beats
         // the glob `exclude = ["crates/*"]` -> the inner workspace applies.
-        let d2_inner = table(
+        let d2_inner = parse_workspace_table(
             "[workspace]\nmembers = [\"crates/demo\"]\nexclude = [\"crates/*\"]\n\n\
              [workspace.package]\nedition = \"2015\"\n",
         );
@@ -2213,7 +2220,7 @@ mod tests {
         );
 
         // Plain directory exclude covers descendant packages component-wise.
-        let c_inner = table("[workspace]\nexclude = [\"sub\"]\n");
+        let c_inner = parse_workspace_table("[workspace]\nexclude = [\"sub\"]\n");
         assert!(
             !ancestor_workspace_applies(
                 &c_inner,
@@ -2233,7 +2240,8 @@ mod tests {
         );
 
         // A plain exact member prefix claims the package (case a/b style).
-        let plain_member = table("[workspace]\nmembers = [\"demo\"]\nexclude = [\"demo\"]\n");
+        let plain_member =
+            parse_workspace_table("[workspace]\nmembers = [\"demo\"]\nexclude = [\"demo\"]\n");
         assert!(ancestor_workspace_applies(
             &plain_member,
             &inner_dir,
@@ -2241,7 +2249,7 @@ mod tests {
         ));
 
         // No members/exclude hits -> the ancestor is the nearest applicable ws.
-        let empty = table("[workspace]\n");
+        let empty = parse_workspace_table("[workspace]\n");
         assert!(ancestor_workspace_applies(
             &empty,
             &inner_dir,
@@ -2249,7 +2257,7 @@ mod tests {
         ));
 
         // `./` and trailing `/` spellings normalize to the same literal prefix.
-        let dotted = table("[workspace]\nexclude = [\"./crates/demo/\"]\n");
+        let dotted = parse_workspace_table("[workspace]\nexclude = [\"./crates/demo/\"]\n");
         assert!(!ancestor_workspace_applies(
             &dotted,
             &inner_dir,
@@ -2275,12 +2283,7 @@ mod tests {
             write(root, &format!("{inner_rel}/Cargo.toml"), inner);
         }
         let member = root.join(member_rel);
-        write(
-            &member,
-            "Cargo.toml",
-            b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition.workspace = true\n\
-              autobins = false\n\n[[bin]]\nname = \"demo\"\n",
-        );
+        write(&member, "Cargo.toml", INHERITED_EDITION_PKG_BIN_TOML);
         write(&member, "src/main.rs", b"fn main() {}\n");
         write(&member, "src/bin/demo.rs", b"fn main() {}\n");
         write(&member, "src/demo.rs", b"fn main() {}\n");
@@ -2461,12 +2464,7 @@ mod tests {
         write(root, "Cargo.toml", R7_OUTER_2024_CRATES);
         write(root, "inner/Cargo.toml", inner_toml);
         let member = root.join("inner/crates/demo");
-        write(
-            &member,
-            "Cargo.toml",
-            b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition.workspace = true\n\
-              autobins = false\n\n[[bin]]\nname = \"demo\"\n",
-        );
+        write(&member, "Cargo.toml", INHERITED_EDITION_PKG_BIN_TOML);
         write(
             &member,
             "src/main.rs",
@@ -2474,16 +2472,7 @@ mod tests {
         );
         let targets =
             discover_crate_targets(&member).expect("E-clean resolves the single main bin");
-        let rel: Vec<String> = targets
-            .iter()
-            .map(|t| {
-                t.path
-                    .strip_prefix(&member)
-                    .unwrap_or(&t.path)
-                    .display()
-                    .to_string()
-            })
-            .collect();
+        let rel = target_rel_paths(&member, &targets);
         assert_eq!(
             rel,
             vec!["src/main.rs".to_string()],
@@ -2500,16 +2489,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn r7_explicit_symlink_outside_package_uses_lexical_manifest_walk() {
-        use std::os::unix::fs::symlink;
-
         let tmp = TempDir::new("r7-symlink-outside");
         let root = tmp.path();
         let crate_dir = root.join("demo");
-        write(
-            &crate_dir,
-            "Cargo.toml",
-            b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-        );
+        write(&crate_dir, "Cargo.toml", DEMO_PKG_TOML);
         // The real binary implementation lives OUTSIDE the package tree.
         write(
             root,
@@ -2550,16 +2533,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn r8_directory_symlink_alias_above_package_canonical_fallback() {
-        use std::os::unix::fs::symlink;
-
         let tmp = TempDir::new("r8-alias-dir-symlink");
         let root = tmp.path();
         let demo = root.join("demo");
-        write(
-            &demo,
-            "Cargo.toml",
-            b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-        );
+        write(&demo, "Cargo.toml", DEMO_PKG_TOML);
         // The real flat bin exists (content need not carry forbid for the
         // classification unit; the CLI test enforces the policy end to end).
         write(&demo, "src/bin/tool.rs", b"fn main() {}\n");
@@ -2602,8 +2579,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn r9_p1_1_autobins_false_symlinked_main_heuristic_gated() {
-        use std::os::unix::fs::symlink;
-
         let tmp = TempDir::new("r9-p1-1-heuristic-gate");
         let root = tmp.path();
         let demo = root.join("demo");
@@ -2657,19 +2632,11 @@ mod tests {
         let inner_dir = ws_root.join("inner");
         let demo_manifest = ws_root.join("inner/crates/demo/Cargo.toml");
 
-        let table = |text: &str| {
-            toml::from_str::<toml::Value>(text)
-                .expect("parse workspace toml")
-                .as_table()
-                .expect("table")
-                .clone()
-        };
-
         // `crates/../crates/demo` retains its literal ParentDir component
         // under the raw starts_with and does NOT prefix-match
         // `crates/demo/Cargo.toml` -> the inner workspace APPLIES (real cargo
         // F/K: demo inherits inner edition 2015 and resolves src/demo.rs).
-        let dotdot_exclude = table(
+        let dotdot_exclude = parse_workspace_table(
             "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/../crates/demo\"]\n\n\
              [workspace.package]\nedition = \"2015\"\n",
         );
@@ -2681,16 +2648,18 @@ mod tests {
         // The same `..` spelling in a members entry does not claim either;
         // the glob exclude `crates/*` is a literal `*` component and misses,
         // so the workspace still applies.
-        let dotdot_member =
-            table("[workspace]\nmembers = [\"crates/../crates/demo\"]\nexclude = [\"crates/*\"]\n");
+        let dotdot_member = parse_workspace_table(
+            "[workspace]\nmembers = [\"crates/../crates/demo\"]\nexclude = [\"crates/*\"]\n",
+        );
         assert!(
             ancestor_workspace_applies(&dotdot_member, &inner_dir, &demo_manifest),
             "a literal `..` members entry does not prefix-match; no exclude hit -> applies"
         );
 
         // Control: a plain literal exclude still excludes the package.
-        let plain_exclude =
-            table("[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/demo\"]\n");
+        let plain_exclude = parse_workspace_table(
+            "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/demo\"]\n",
+        );
         assert!(
             !ancestor_workspace_applies(&plain_exclude, &inner_dir, &demo_manifest),
             "a plain crates/demo exclude must still exclude"
@@ -2700,7 +2669,8 @@ mod tests {
         // the literal CurDir (live cargo L: the inner ws is skipped -> outer
         // 2024). This pins that the R8 `./` spelling behavior is preserved by
         // the raw comparison.
-        let dotslash_exclude = table("[workspace]\nexclude = [\"./crates/demo/\"]\n");
+        let dotslash_exclude =
+            parse_workspace_table("[workspace]\nexclude = [\"./crates/demo/\"]\n");
         assert!(
             !ancestor_workspace_applies(&dotslash_exclude, &inner_dir, &demo_manifest),
             "./crates/demo/ must still prefix-match (CurDir is ignored by starts_with)"
@@ -2730,12 +2700,7 @@ mod tests {
               [workspace.package]\nedition = \"2015\"\n",
         );
         let member = root.join("inner/crates/demo");
-        write(
-            &member,
-            "Cargo.toml",
-            b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition.workspace = true\n\
-              autobins = false\n\n[[bin]]\nname = \"demo\"\n",
-        );
+        write(&member, "Cargo.toml", INHERITED_EDITION_PKG_BIN_TOML);
         write(&member, "src/main.rs", b"fn main() {}\n");
         write(&member, "src/bin/demo.rs", b"fn main() {}\n");
         write(
@@ -2760,16 +2725,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn r9_p1_3_combined_directory_alias_and_file_symlink_rescued() {
-        use std::os::unix::fs::symlink;
-
         let tmp = TempDir::new("r9-p1-3-combined-alias");
         let root = tmp.path();
         let demo = root.join("demo");
-        write(
-            &demo,
-            "Cargo.toml",
-            b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-        );
+        write(&demo, "Cargo.toml", DEMO_PKG_TOML);
         // The flat bin file is itself a symlink to an out-of-tree impl.
         write(root, "shared/tool_impl.rs", b"fn main() {}\n");
         fs::create_dir_all(demo.join("src/bin")).expect("create demo/src/bin");
