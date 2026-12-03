@@ -26,6 +26,17 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap uidmap
 
+      - name: Allow bwrap uid-map setup (Ubuntu 24.04 AppArmor userns default)
+        run: |
+          # Ubuntu 24.04 ships kernel.apparmor_restrict_unprivileged_userns=1,
+          # which makes a real `bwrap` fail with "setting up uid map:
+          # Permission denied" on the runner. Relax the restriction for this
+          # job so the real-bwrap flagship tests execute. The suites also run
+          # a runtime capability probe and loud-skip (never #[ignore]) on any
+          # host where bwrap genuinely cannot create its namespace.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null \
+            || echo "apparmor userns sysctl unavailable; bwrap probes will loud-skip"
+
       - name: Install Rust 1.95.0 (pinned by rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@1.95.0
         with:
