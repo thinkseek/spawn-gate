@@ -748,6 +748,42 @@ fn r5_bwrap_runtime_probe_gate_recognizes_uid_map_denial() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// systemd-run's transient-scope announcement wording changed across systemd
+/// releases: Debian 10 / systemd 237 (N252) prints
+/// `Running scope as unit: <unit>.scope`, while Ubuntu 24.04 / systemd 255
+/// (GitHub runners) prints `Running as unit: <unit>.scope; invocation ID: …`.
+/// Both spellings prove the production chain ran inside the announced scope;
+/// the `.scope` suffix anchors the unit identity. CI run 47153476139 exposed
+/// the newer wording after the bwrap uid-map probe unblocked the workload.
+fn systemd_scope_announced(stderr: &str) -> bool {
+    stderr.contains(".scope")
+        && (stderr.contains("Running scope as unit") || stderr.contains("Running as unit"))
+}
+
+/// Deterministic tooth for [`systemd_scope_announced`]: both real systemd
+/// announcement wordings must be recognized, and an unrelated bwrap error
+/// must not satisfy the scope-announcement assertion.
+#[cfg(unix)]
+#[test]
+fn systemd_scope_announcement_predicate_accepts_both_wordings() {
+    let old_wording = "Running scope as unit: r6-p2-1-production-flagship.scope.";
+    let new_wording = "Running as unit: r6-p2-1-production-flagship.scope; \
+                       invocation ID: 433634cf70ad4c3b8921ad0c644a3604";
+    let unrelated = "bwrap: setting up uid map: Permission denied";
+    assert!(
+        systemd_scope_announced(old_wording),
+        "legacy systemd 237 wording must be recognized"
+    );
+    assert!(
+        systemd_scope_announced(new_wording),
+        "systemd 255 wording must be recognized"
+    );
+    assert!(
+        !systemd_scope_announced(unrelated),
+        "a bare bwrap error must not count as a scope announcement"
+    );
+}
+
 /// Resolve the real bwrap binary and prove it can actually set up a sandbox,
 /// or emit the suite's loud skip marker and return `None` (same runtime-skip
 /// convention as every real-bwrap integration test; never `#[ignore]`).
@@ -7839,8 +7875,10 @@ fn r6_p2_1_production_systemd_fd_pin_real_exec() {
         output.status
     );
     assert!(
-        stderr.contains("Running scope as unit"),
-        "systemd-run must announce the scope on stderr: {stderr}"
+        systemd_scope_announced(&stderr),
+        "systemd-run must announce the scope on stderr (accepted wordings: \
+         'Running scope as unit' on systemd <=237/Debian10 and \
+         'Running as unit' on systemd 255/Ubuntu24.04): {stderr}"
     );
     r5_assert_single_mask_proof(
         &stdout,
