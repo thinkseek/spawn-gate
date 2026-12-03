@@ -7933,15 +7933,22 @@ fn find_block_comment_end(bytes: &[u8], mut cursor: usize) -> usize {
 }
 
 #[cfg(test)]
-mod r6_move_check_unit_tests {
-    //! Codex High R6 (PR #409) unit tests for the cfg-atom / include-family
-    //! helpers that are `pub(crate)` or private to this module.
+mod d_slim_support {
+    //! Shared test-only helpers for the r6–r15 `move_check` regression
+    //! clusters. Every rN module keeps its own named `#[test]` functions,
+    //! fixtures and R-round rationale comments; this module only removes
+    //! byte-identical helper copies (one-item attribute parsing, the context
+    //! verifier entry points, the probe macro-name collector and the
+    //! boundary-sequence parser). The helper bodies are the exact unions of
+    //! the per-module copies they replace.
     use super::*;
 
-    /// Parse a fixture source (one item with leading outer attributes) and
-    /// return that item's attributes.
-    fn attrs_of(src: &str) -> Vec<Attribute> {
-        let file = syn::parse_file(src).expect("parse r6 fixture file");
+    /// Parse a one-item fixture source (with leading outer attributes) and
+    /// return that item's attributes. The match covers every item kind the
+    /// R-round fixtures spell; the shorter per-module `attrs_of` copies were
+    /// strict subsets of this full match.
+    pub(crate) fn fixture_attrs(src: &str) -> Vec<Attribute> {
+        let file = syn::parse_file(src).expect("parse fixture file");
         let Some(item) = file.items.into_iter().next() else {
             panic!("fixture has one item");
         };
@@ -7960,6 +7967,82 @@ mod r6_move_check_unit_tests {
             _ => Vec::new(),
         }
     }
+
+    /// Run the full context-aware verifier with an explicit head tree and no
+    /// target roots (standard Cargo spelling rules), mirroring the
+    /// integration `r5_ctx` helper but callable from the in-crate unit
+    /// modules. This is the exact body shared by the r10–r13 `rN_ctx`
+    /// copies.
+    pub(crate) fn run_ctx(
+        source: &str,
+        base: &str,
+        head: &str,
+        added: &[(&str, &str)],
+        tree: &[&str],
+    ) -> MoveCheckReport {
+        let tree_paths: Vec<String> = tree.iter().map(ToString::to_string).collect();
+        verify_pure_move_with_context(source, base, head, added, Some(&tree_paths), None)
+    }
+
+    /// [`run_ctx`] with the fixed declaring path `src/lib.rs` used by the
+    /// r15 pipeline fixtures (which enter through the tree-modes entry with
+    /// `None` modes, exactly equivalent to [`verify_pure_move_with_context`]).
+    pub(crate) fn run_lib_ctx(
+        base: &str,
+        head: &str,
+        added: &[(&str, &str)],
+        tree: &[&str],
+    ) -> MoveCheckReport {
+        run_ctx("src/lib.rs", base, head, added, tree)
+    }
+
+    /// r14 P1-5 entry: the fixed `src/lib.rs` + `src/moved.rs` tree with the
+    /// single added `src/moved.rs` blob, plus the head non-regular mode map
+    /// (symlinks `120000` / gitlinks `160000`).
+    pub(crate) fn run_lib_modes(
+        base: &str,
+        head: &str,
+        moved: &str,
+        modes: Option<&BTreeMap<String, String>>,
+    ) -> MoveCheckReport {
+        let tree_paths: Vec<String> = vec!["src/lib.rs".to_string(), "src/moved.rs".to_string()];
+        let added = [("src/moved.rs", moved)];
+        verify_pure_move_with_tree_modes(
+            "src/lib.rs",
+            base,
+            head,
+            &added,
+            Some(&tree_paths),
+            None,
+            modes,
+        )
+    }
+
+    /// Wrap a body in a probe function and collect its macro invocation
+    /// names. The wrapper function's own name is irrelevant to the scan;
+    /// this is the shared body of the r12/r13/r14/r15 probe helpers.
+    pub(crate) fn probe_macro_names(body: &str) -> Vec<String> {
+        let src = format!("fn d_slim_probe() {{\n{body}\n}}");
+        let file = syn::parse_file(&src).expect("probe parses");
+        let item = file.items.into_iter().next().expect("probe has one item");
+        macro_invocation_names(&item)
+    }
+
+    /// Parse a source and return its macro boundary sequence; shared by the
+    /// r14/r15 `rN_sequence` copies.
+    pub(crate) fn boundary_sequence(source: &str) -> Vec<BoundaryEntry> {
+        let file = syn::parse_file(source).expect("source parses");
+        macro_boundary_sequence(source, &file.items)
+    }
+}
+
+#[cfg(test)]
+mod r6_move_check_unit_tests {
+    //! Codex High R6 (PR #409) unit tests for the cfg-atom / include-family
+    //! helpers that are `pub(crate)` or private to this module.
+    use super::*;
+
+    use super::d_slim_support::fixture_attrs as attrs_of;
 
     #[test]
     fn r6_p1_4_cfg_atom_set_walks_cfg_attr_nested_cfg() {
@@ -8166,33 +8249,13 @@ mod r7_move_check_unit_tests {
     //! package target-root classification (P1-2).
     use super::*;
 
+    use super::d_slim_support::fixture_attrs as attrs_of;
+
     /// Parse a cfg predicate source (e.g. `all(unix, any())`) as an
     /// expression and evaluate it with the restricted static evaluator.
     fn eval_predicate(src: &str) -> Option<bool> {
         let expr: Expr = syn::parse_str(src).expect("parse cfg predicate");
         eval_cfg_expr(&expr)
-    }
-
-    /// Parse one fixture item and return its outer attributes.
-    fn attrs_of(src: &str) -> Vec<Attribute> {
-        let file = syn::parse_file(src).expect("parse r7 fixture file");
-        let Some(item) = file.items.into_iter().next() else {
-            panic!("fixture has one item");
-        };
-        match item {
-            Item::Fn(item) => item.attrs,
-            Item::Struct(item) => item.attrs,
-            Item::Mod(item) => item.attrs,
-            Item::Enum(item) => item.attrs,
-            Item::Use(item) => item.attrs,
-            Item::Const(item) => item.attrs,
-            Item::Static(item) => item.attrs,
-            Item::Trait(item) => item.attrs,
-            Item::Impl(item) => item.attrs,
-            Item::Type(item) => item.attrs,
-            Item::Macro(item) => item.attrs,
-            _ => Vec::new(),
-        }
     }
 
     #[test]
@@ -8369,20 +8432,7 @@ mod r9_move_check_unit_tests {
     //! demotion (P1-2) and the nested `cfg_attr` atom wrapping (P1-3).
     use super::*;
 
-    fn attrs_of(src: &str) -> Vec<Attribute> {
-        let file = syn::parse_file(src).expect("parse r9 fixture file");
-        let Some(item) = file.items.into_iter().next() else {
-            panic!("fixture has one item");
-        };
-        match item {
-            Item::Fn(item) => item.attrs,
-            Item::Struct(item) => item.attrs,
-            Item::Mod(item) => item.attrs,
-            Item::Use(item) => item.attrs,
-            Item::Macro(item) => item.attrs,
-            _ => Vec::new(),
-        }
-    }
+    use super::d_slim_support::fixture_attrs as attrs_of;
 
     #[test]
     fn r9_p1_2_explicit_lib_path_demotes_default_src_lib_to_module() {
@@ -8557,35 +8607,8 @@ mod r10_move_check_unit_tests {
     /// P1-1 fixture so token-vector equality is exact.
     const R10_DUP_MACRO: &str = "macro_rules! r10_p1_1_m {\n    () => { 1 };\n}\n";
 
-    /// Run the full context-aware verifier with an explicit head tree and no
-    /// target roots (standard Cargo spelling rules), mirroring the integration
-    /// `r5_ctx` helper but callable from the in-crate unit module.
-    fn r10_ctx(
-        source: &str,
-        base: &str,
-        head: &str,
-        added: &[(&str, &str)],
-        tree: &[&str],
-    ) -> MoveCheckReport {
-        let tree_paths: Vec<String> = tree.iter().map(ToString::to_string).collect();
-        verify_pure_move_with_context(source, base, head, added, Some(&tree_paths), None)
-    }
-
-    /// Parse one fixture file and return its top-level item attributes.
-    fn r10_attrs_of(src: &str) -> Vec<Attribute> {
-        let file = syn::parse_file(src).expect("parse r10 fixture file");
-        let Some(item) = file.items.into_iter().next() else {
-            panic!("r10 fixture has one item");
-        };
-        match item {
-            Item::Fn(item) => item.attrs,
-            Item::Mod(item) => item.attrs,
-            Item::Struct(item) => item.attrs,
-            Item::Use(item) => item.attrs,
-            Item::Macro(item) => item.attrs,
-            _ => Vec::new(),
-        }
-    }
+    use super::d_slim_support::fixture_attrs as r10_attrs_of;
+    use super::d_slim_support::run_ctx as r10_ctx;
 
     #[test]
     fn r10_p1_1_duplicate_macro_later_retention_subset_accepted() {
@@ -8830,31 +8853,8 @@ mod r11_move_check_unit_tests {
     const R11_F2_M: &str = "macro_rules! r11_f2_m {\n    () => { 1 };\n}\n";
     const R11_F1_M: &str = "macro_rules! r11_f1_m {\n    () => { 1 };\n}\n";
 
-    fn r11_ctx(
-        source: &str,
-        base: &str,
-        head: &str,
-        added: &[(&str, &str)],
-        tree: &[&str],
-    ) -> MoveCheckReport {
-        let tree_paths: Vec<String> = tree.iter().map(ToString::to_string).collect();
-        verify_pure_move_with_context(source, base, head, added, Some(&tree_paths), None)
-    }
-
-    fn r11_attrs_of(src: &str) -> Vec<Attribute> {
-        let file = syn::parse_file(src).expect("parse r11 fixture file");
-        let Some(item) = file.items.into_iter().next() else {
-            panic!("r11 fixture has one item");
-        };
-        match item {
-            Item::Fn(item) => item.attrs,
-            Item::Mod(item) => item.attrs,
-            Item::Struct(item) => item.attrs,
-            Item::Use(item) => item.attrs,
-            Item::Macro(item) => item.attrs,
-            _ => Vec::new(),
-        }
-    }
+    use super::d_slim_support::fixture_attrs as r11_attrs_of;
+    use super::d_slim_support::run_ctx as r11_ctx;
 
     fn sixteen_macros() -> String {
         (0..16).map(|_| R11_F1_M.to_string()).collect::<String>()
@@ -9223,16 +9223,7 @@ mod r12_move_check_unit_tests {
     //! candidate exploration (F7) fixes.
     use super::*;
 
-    fn r12_ctx(
-        source: &str,
-        base: &str,
-        head: &str,
-        added: &[(&str, &str)],
-        tree: &[&str],
-    ) -> MoveCheckReport {
-        let tree_paths: Vec<String> = tree.iter().map(ToString::to_string).collect();
-        verify_pure_move_with_context(source, base, head, added, Some(&tree_paths), None)
-    }
+    use super::d_slim_support::run_ctx as r12_ctx;
 
     // ------------------------------------------------------------------
     // Finding 1 (P1): swapped distinct retained macro definitions must
@@ -9457,19 +9448,26 @@ mod r12_move_check_unit_tests {
 
     const R12_F3_M: &str = "macro_rules! r12_f3_m {\n    () => { 1 };\n}\n";
 
-    fn r12_f3_names_of_probe(body: &str) -> Vec<String> {
-        let src = format!("fn r12_f3_probe() {{\n{body}\n}}");
-        let file = syn::parse_file(&src).expect("r12 F3 probe parses");
-        let item = file.items.into_iter().next().expect("probe has one item");
-        macro_invocation_names(&item)
-    }
+    // The four lexical-scope shapes exercised at collector, checker-contract
+    // and end-to-end levels. They are shared verbatim (up to the insignificant
+    // leading indentation of a probe body) by the F3 tests below so the same
+    // fixture cannot drift between the three adjudication layers.
+    const R12_F3_QUALIFIED: &str =
+        "other::r12_f3_m!();\n    ::r12_f3_m!();\n    crate::r12_f3_m!();\n    self::r12_f3_m!();";
+    const R12_F3_LOCAL_BEFORE: &str =
+        "macro_rules! r12_f3_m {\n        () => { 1 };\n    }\n    r12_f3_m!();";
+    const R12_F3_CALL_BEFORE: &str =
+        "r12_f3_m!();\n    macro_rules! r12_f3_m {\n        () => { 1 };\n    }";
+    const R12_F3_SCOPE_EXIT: &str = "{\n        macro_rules! r12_f3_m {\n            () => { 1 };\n        }\n        \
+                                     r12_f3_m!();\n    }\n    r12_f3_m!();";
+
+    use super::d_slim_support::probe_macro_names as r12_f3_names_of_probe;
 
     #[test]
     fn r12_f3_collector_qualification_and_lexical_shadow_stack() {
         // Qualified / leading-colon / crate / self paths never refer to a
         // bare top-level `macro_rules! r12_f3_m`.
-        let qualified = "    other::r12_f3_m!();\n    ::r12_f3_m!();\n    \
-                         crate::r12_f3_m!();\n    self::r12_f3_m!();";
+        let qualified = R12_F3_QUALIFIED;
         assert!(
             r12_f3_names_of_probe(qualified).is_empty(),
             "qualified paths must not be collected as bare macro names"
@@ -9477,8 +9475,7 @@ mod r12_move_check_unit_tests {
 
         // A function-local macro_rules defined BEFORE the call shadows the
         // top-level name for the remainder of the function block.
-        let local_before = "    macro_rules! r12_f3_m {\n        () => { 1 };\n    }\n    \
-                            r12_f3_m!();";
+        let local_before = R12_F3_LOCAL_BEFORE;
         assert!(
             r12_f3_names_of_probe(local_before).is_empty(),
             "a preceding local macro_rules must shadow the top-level name"
@@ -9486,8 +9483,7 @@ mod r12_move_check_unit_tests {
 
         // A call BEFORE the local definition is visited first and still
         // resolves to the outer top-level binding (source order).
-        let call_before =
-            "    r12_f3_m!();\n    macro_rules! r12_f3_m {\n        () => { 1 };\n    }";
+        let call_before = R12_F3_CALL_BEFORE;
         assert_eq!(
             r12_f3_names_of_probe(call_before),
             vec!["r12_f3_m".to_string()],
@@ -9496,8 +9492,7 @@ mod r12_move_check_unit_tests {
 
         // A local rule inside a nested block shadows only inside that block;
         // the outer call after the block exits binds the top-level macro.
-        let scope_exit = "    {\n        macro_rules! r12_f3_m {\n            () => { 1 };\n        }\n        \
-                          r12_f3_m!();\n    }\n    r12_f3_m!();";
+        let scope_exit = R12_F3_SCOPE_EXIT;
         assert_eq!(
             r12_f3_names_of_probe(scope_exit),
             vec!["r12_f3_m".to_string()],
@@ -9520,21 +9515,19 @@ mod r12_move_check_unit_tests {
 
     #[test]
     fn r12_f3_checker_contract_four_shapes() {
-        let qualified = "other::r12_f3_m!();\n    ::r12_f3_m!();\n    \
-                         crate::r12_f3_m!();\n    self::r12_f3_m!();";
+        let qualified = R12_F3_QUALIFIED;
         assert!(
             r12_f3_contract_violations(qualified).is_empty(),
             "qualified calls with top-level m moved must be checker-clean"
         );
 
-        let local_before = "macro_rules! r12_f3_m {\n        () => { 1 };\n    }\n    \
-                            r12_f3_m!();";
+        let local_before = R12_F3_LOCAL_BEFORE;
         assert!(
             r12_f3_contract_violations(local_before).is_empty(),
             "a local shadowing definition before the call must be checker-clean"
         );
 
-        let call_before = "r12_f3_m!();\n    macro_rules! r12_f3_m {\n        () => { 1 };\n    }";
+        let call_before = R12_F3_CALL_BEFORE;
         let bad = r12_f3_contract_violations(call_before);
         assert!(
             bad.iter().any(|v| v.message.contains("is moved out")),
@@ -9542,8 +9535,7 @@ mod r12_move_check_unit_tests {
              binding: {bad:#?}"
         );
 
-        let scope_exit = "{\n        macro_rules! r12_f3_m {\n            () => { 1 };\n        }\n        \
-                          r12_f3_m!();\n    }\n    r12_f3_m!();";
+        let scope_exit = R12_F3_SCOPE_EXIT;
         let bad = r12_f3_contract_violations(scope_exit);
         assert!(
             bad.iter().any(|v| v.message.contains("is moved out")),
@@ -9557,10 +9549,7 @@ mod r12_move_check_unit_tests {
         // m moved into moved.rs, a kept fn whose calls are all qualified or
         // locally shadowed must be accepted (the adjusted greedy-default
         // adjudication closes the unambiguous single-macro case).
-        let shapes = [
-            "other::r12_f3_m!();\n    ::r12_f3_m!();\n    crate::r12_f3_m!();\n    self::r12_f3_m!();",
-            "macro_rules! r12_f3_m {\n        () => { 1 };\n    }\n    r12_f3_m!();",
-        ];
+        let shapes = [R12_F3_QUALIFIED, R12_F3_LOCAL_BEFORE];
         for shape in shapes {
             let base =
                 format!("{R12_F3_M}pub fn r12_f3_keep() -> u32 {{\n    {shape}\n    2\n}}\n");
@@ -9587,11 +9576,7 @@ mod r12_move_check_unit_tests {
         // End-to-end REJECTS mandated by Finding 3: a kept call that
         // textually binds the moved top-level m (call before the local def,
         // or after a nested shadow scope exits) must still fail.
-        let shapes = [
-            "r12_f3_m!();\n    macro_rules! r12_f3_m {\n        () => { 1 };\n    }",
-            "{\n        macro_rules! r12_f3_m {\n            () => { 1 };\n        }\n        \
-             r12_f3_m!();\n    }\n    r12_f3_m!();",
-        ];
+        let shapes = [R12_F3_CALL_BEFORE, R12_F3_SCOPE_EXIT];
         for shape in shapes {
             let base =
                 format!("{R12_F3_M}pub fn r12_f3_keep() -> u32 {{\n    {shape}\n    2\n}}\n");
@@ -9799,23 +9784,8 @@ mod r13_move_check_unit_tests {
     //!   256 duplicate groups without materializing tail combo lists.
     use super::*;
 
-    fn r13_ctx(
-        source: &str,
-        base: &str,
-        head: &str,
-        added: &[(&str, &str)],
-        tree: &[&str],
-    ) -> MoveCheckReport {
-        let tree_paths: Vec<String> = tree.iter().map(ToString::to_string).collect();
-        verify_pure_move_with_context(source, base, head, added, Some(&tree_paths), None)
-    }
-
-    fn r13_names_of_probe(body: &str) -> Vec<String> {
-        let src = format!("fn r13_probe() {{\n{body}\n}}");
-        let file = syn::parse_file(&src).expect("r13 probe parses");
-        let item = file.items.into_iter().next().expect("probe has one item");
-        macro_invocation_names(&item)
-    }
+    use super::d_slim_support::probe_macro_names as r13_names_of_probe;
+    use super::d_slim_support::run_ctx as r13_ctx;
 
     // ------------------------------------------------------------------
     // Finding 1: cfg-gated shadowing definitions are not definite shadows.
@@ -10274,17 +10244,9 @@ mod r14_move_check_unit_tests {
     //! with block-local shadows (P2-1).
     use super::*;
 
-    fn r14_names_of_probe(body: &str) -> Vec<String> {
-        let src = format!("fn r14_probe() {{\n{body}\n}}");
-        let file = syn::parse_file(&src).expect("r14 probe parses");
-        let item = file.items.into_iter().next().expect("probe has one item");
-        macro_invocation_names(&item)
-    }
-
-    fn r14_sequence(source: &str) -> Vec<BoundaryEntry> {
-        let file = syn::parse_file(source).expect("r14 source parses");
-        macro_boundary_sequence(source, &file.items)
-    }
+    use super::d_slim_support::boundary_sequence as r14_sequence;
+    use super::d_slim_support::probe_macro_names as r14_names_of_probe;
+    use super::d_slim_support::run_lib_modes as r14_p1_5_run;
 
     // ------------------------------------------------------------------
     // P1-1: possible_preceding_macro_bindings provider-set walk.
@@ -10745,25 +10707,6 @@ mod r14_move_check_unit_tests {
         (base, head, moved)
     }
 
-    fn r14_p1_5_run(
-        base: &str,
-        head: &str,
-        moved: &str,
-        modes: Option<&BTreeMap<String, String>>,
-    ) -> MoveCheckReport {
-        let tree_paths: Vec<String> = vec!["src/lib.rs".to_string(), "src/moved.rs".to_string()];
-        let added = [("src/moved.rs", moved)];
-        verify_pure_move_with_tree_modes(
-            "src/lib.rs",
-            base,
-            head,
-            &added,
-            Some(&tree_paths),
-            None,
-            modes,
-        )
-    }
-
     #[test]
     fn r14_p1_5_matching_nonregular_entry_exact_and_ancestor() {
         let mut modes = BTreeMap::new();
@@ -10987,35 +10930,9 @@ mod r15_move_check_unit_tests {
     //!   definite same-name binding.
     use super::*;
 
-    fn r15_sequence(source: &str) -> Vec<BoundaryEntry> {
-        let file = syn::parse_file(source).expect("r15 source parses");
-        macro_boundary_sequence(source, &file.items)
-    }
-
-    fn r15_probe_names(body: &str) -> Vec<String> {
-        let src = format!("fn r15_probe() {{\n{body}\n}}");
-        let file = syn::parse_file(&src).expect("r15 probe parses");
-        let item = file.items.into_iter().next().expect("probe has one item");
-        macro_invocation_names(&item)
-    }
-
-    fn r15_pipeline(
-        base: &str,
-        head: &str,
-        added: &[(&str, &str)],
-        tree: &[&str],
-    ) -> MoveCheckReport {
-        let tree_paths: Vec<String> = tree.iter().copied().map(str::to_string).collect();
-        verify_pure_move_with_tree_modes(
-            "src/lib.rs",
-            base,
-            head,
-            added,
-            Some(&tree_paths),
-            None,
-            None,
-        )
-    }
+    use super::d_slim_support::boundary_sequence as r15_sequence;
+    use super::d_slim_support::probe_macro_names as r15_probe_names;
+    use super::d_slim_support::run_lib_ctx as r15_pipeline;
 
     fn r15_violation_text(report: &MoveCheckReport) -> String {
         report
