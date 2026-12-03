@@ -1933,40 +1933,133 @@ fn emit_move_report(report: &MoveCheckReport, source: &str, added_count: usize) 
 }
 
 #[cfg(test)]
-mod r5_main_tests {
-    //! Codex High R5 regression tests for the bin-local trust resolver and the
-    //! absolute-key cfg-test exclusion walker (P1-1, P1-6, P2-2, P2-3, P2-4).
+mod j_slim_support {
+    //! Shared scratch/audit/git mechanics extracted from the ten R5-R15
+    //! bin-local regression modules in this file.
+    //!
+    //! Each round module originally carried its own byte-identical TempDir
+    //! RAII guard (only the historical `/tmp` prefix tag and the sequence
+    //! static name differed), its own `excluded_keys`/`abs_key` wrappers
+    //! around the production audit walker, and the same trusted-git runner
+    //! prelude. This module is the single home for those copies; the
+    //! per-round modules keep their test names, fixtures and assertions and
+    //! reach the shared helpers through `use super::j_slim_support::... as
+    //! <LocalName>` aliases, so every call site and every fully-qualified
+    //! test path is unchanged.
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    static R5_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+    /// Process-wide sequence for scratch paths. The original per-module
+    /// statics each started at zero; the pid plus the per-call label and the
+    /// distinct historical prefix tags already kept paths unique. A shared
+    /// sequence preserves uniqueness across modules as well.
+    static J_SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    /// Unique scratch directory under the system temp root, removed on drop.
-    struct R5TempDir {
+    /// Unique per-test scratch directory under the system temp root, removed
+    /// recursively on [`Drop`].
+    ///
+    /// `prefix` is the exact historical tag the module-local guard embedded
+    /// (for example `pr409-r6-main` for the `r5_main_tests` guard, which kept
+    /// its original PR409 round spelling); `label` is the scenario tag. The
+    /// path shape is `<temp>/<prefix>-<label>-<pid>-<seq>`, identical to the
+    /// original guards apart from the shared sequence counter.
+    pub(crate) struct JTempDir {
         path: PathBuf,
     }
 
-    impl R5TempDir {
-        fn new(label: &str) -> Self {
-            let seq = R5_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "pr409-r6-main-{label}-{}-{seq}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&path).expect("create r5 scratch dir");
+    impl JTempDir {
+        /// Create the scratch tree (all parent directories) and return the
+        /// guard. Creation failures panic exactly as the original
+        /// `create_dir_all(...).expect(...)` guards did.
+        pub(crate) fn new(prefix: &str, label: &str) -> Self {
+            let seq = J_SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("{prefix}-{label}-{}-{seq}", std::process::id()));
+            fs::create_dir_all(&path).expect("create j slim shared scratch dir");
             Self { path }
         }
 
-        fn path(&self) -> &Path {
+        /// Root of the scratch tree.
+        pub(crate) fn path(&self) -> &Path {
             &self.path
         }
     }
 
-    impl Drop for R5TempDir {
+    impl Drop for JTempDir {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
     }
+
+    /// Collect every `.rs` file under `root` with the strict collector and
+    /// compute the cfg-test exclusion set through the production phase seed
+    /// scan. This is the exact body of the `excluded_keys` copies carried by
+    /// the r5/r6/r7/r9/r10/r11 modules.
+    pub(crate) fn excluded_keys(root: &Path) -> BTreeSet<String> {
+        let mut files = Vec::new();
+        collect_rust_files_strict(root, &mut files).expect("strict collect");
+        let roots = vec![root.to_path_buf()];
+        cfg_test_excluded_paths(&files, &roots)
+    }
+
+    /// Canonical absolute key for a fixture path; thin wrapper over the
+    /// production [`audit_abs_key`], matching every module-local `abs_key`.
+    pub(crate) fn abs_key(path: &Path) -> String {
+        audit_abs_key(path)
+    }
+
+    /// Collect every `.rs` file under `root` with the strict collector,
+    /// returning the file list. This is the exact body of the r13
+    /// `r13_collected_files` helper.
+    pub(crate) fn collected_rust_files(root: &Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        collect_rust_files_strict(root, &mut files).expect("strict collect");
+        files
+    }
+
+    /// Resolve the trusted host git for `repo` and build the same
+    /// panic-on-failure runner closure the per-round tests used.
+    ///
+    /// Returns `(git_bin, repo_str, git)`: the binary path and owned repo
+    /// string are returned so callers can still pass them to
+    /// `resolve_commit` / `head_all_tree_entries`; the closure owns clones
+    /// of both values and keeps the original panic text
+    /// (`git {args:?} failed: {err}`).
+    pub(crate) fn git_test_harness(repo: &Path) -> (PathBuf, String, impl Fn(&[&str]) -> String) {
+        let git_bin =
+            crate::trusted_git::resolve_trusted_git(repo).expect("the host provides a trusted git");
+        let repo_str = repo.to_string_lossy().into_owned();
+        let runner_bin = git_bin.clone();
+        let runner_repo = repo_str.clone();
+        let git = move |args: &[&str]| {
+            run_git(&runner_bin, &runner_repo, args)
+                .unwrap_or_else(|err| panic!("git {args:?} failed: {err}"))
+        };
+        (git_bin, repo_str, git)
+    }
+
+    /// Run the version-portable repository prelude shared by the real-git
+    /// fixtures: `init -q`, force the `main` branch name with
+    /// `symbolic-ref` (the trusted resolver may select a host git older than
+    /// `git init -b`), and configure the per-round test identity supplied by
+    /// the caller (the `r5`/`r6`/`r14` identity strings stay at the call
+    /// sites).
+    pub(crate) fn git_init_main<G: Fn(&[&str]) -> String>(git: &G, email: &str, name: &str) {
+        git(&["init", "-q"]);
+        git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+        git(&["config", "user.email", email]);
+        git(&["config", "user.name", name]);
+    }
+}
+
+#[cfg(test)]
+mod r5_main_tests {
+    //! Codex High R5 regression tests for the bin-local trust resolver and the
+    //! absolute-key cfg-test exclusion walker (P1-1, P1-6, P2-2, P2-3, P2-4).
+    use super::j_slim_support::{
+        JTempDir as R5TempDir, abs_key, excluded_keys, git_init_main, git_test_harness,
+    };
+    use super::*;
 
     /// Write a shell-script executable at `path` (parent dirs created).
     fn make_executable(path: &Path) -> PathBuf {
@@ -1986,7 +2079,7 @@ mod r5_main_tests {
 
     #[test]
     fn r5_p1_1_trusted_git_from_skips_decoys_and_contained_bins() {
-        let tmp = R5TempDir::new("git-resolve");
+        let tmp = R5TempDir::new("pr409-r6-main", "git-resolve");
         let repo = tmp.path().join("repo");
         fs::create_dir_all(&repo).expect("create repo root");
 
@@ -2060,28 +2153,18 @@ mod r5_main_tests {
         // target must have BOTH paths in the regular split of the single
         // head `ls-tree` listing (R5 P1-6 removed the `.rs` extension filter;
         // R14 P1-5 keeps one listing and splits modes).
-        let tmp = R5TempDir::new("git-tree");
+        let tmp = R5TempDir::new("pr409-r6-main", "git-tree");
         let repo = tmp.path().join("repo");
         fs::create_dir_all(repo.join("src")).expect("create src");
-        let repo_str = repo.to_string_lossy().into_owned();
-
-        let git_bin = crate::trusted_git::resolve_trusted_git(&repo)
-            .expect("the host provides a trusted git");
+        let (git_bin, repo_str, git) = git_test_harness(&repo);
         assert!(
             git_bin.is_absolute(),
             "trusted git must be an absolute path"
         );
-        let git = |args: &[&str]| {
-            run_git(&git_bin, &repo_str, args)
-                .unwrap_or_else(|err| panic!("git {args:?} failed: {err}"))
-        };
         // The trusted resolver prefers the fixed /usr/bin/git (which may be
         // older than the toolchain git on PATH); use the version-portable
         // symbolic-ref idiom instead of `git init -b`.
-        git(&["init", "-q"]);
-        git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
-        git(&["config", "user.email", "r5@example.com"]);
-        git(&["config", "user.name", "r5"]);
+        git_init_main(&git, "r5@example.com", "r5");
         fs::write(repo.join("src/lib.rs"), "fn main() {}\n").expect("lib.rs");
         fs::write(
             repo.join("src/policy.inc"),
@@ -2203,7 +2286,7 @@ mod r5_main_tests {
     #[cfg(unix)]
     #[test]
     fn r5_p2_4_symlinked_ancestor_prefix_is_rejected() {
-        let tmp = R5TempDir::new("symlink");
+        let tmp = R5TempDir::new("pr409-r6-main", "symlink");
         // On macOS the system temp root itself is reached through the OS
         // `/var -> /private/var` symlink; skip rather than false-fail there.
         if fs::canonicalize(tmp.path()).unwrap().as_path() != tmp.path() {
@@ -2241,21 +2324,9 @@ mod r5_main_tests {
         );
     }
 
-    /// Collect every `.rs` file under `root` and compute the R5 exclusion set.
-    fn excluded_keys(root: &Path) -> BTreeSet<String> {
-        let mut files = Vec::new();
-        collect_rust_files_strict(root, &mut files).expect("strict collect");
-        let roots = vec![root.to_path_buf()];
-        cfg_test_excluded_paths(&files, &roots)
-    }
-
-    fn abs_key(path: &Path) -> String {
-        audit_abs_key(path)
-    }
-
     #[test]
     fn r5_p2_3_inline_test_subtree_excluded_but_shared_production_route_kept() {
-        let tmp = R5TempDir::new("excl-shared");
+        let tmp = R5TempDir::new("pr409-r6-main", "excl-shared");
         let root = tmp.path().join("ws/src");
         fs::create_dir_all(root.join("inner")).expect("inner dir");
         // `#[cfg(test)] mod inner { mod sub; }` must exclude inner/sub.rs via
@@ -2298,7 +2369,7 @@ mod r5_main_tests {
 
     #[test]
     fn r5_p2_2_conservative_cfg_edges_remain_production_reachable() {
-        let tmp = R5TempDir::new("cfg-conservative");
+        let tmp = R5TempDir::new("pr409-r6-main", "cfg-conservative");
         let root = tmp.path().join("ws/src");
         fs::create_dir_all(&root).expect("src dir");
         fs::write(
@@ -2321,7 +2392,7 @@ mod r5_main_tests {
 
     #[test]
     fn r5_p2_3_inner_cfg_test_orphan_excluded_plain_tests_dir_kept() {
-        let tmp = R5TempDir::new("orphan");
+        let tmp = R5TempDir::new("pr409-r6-main", "orphan");
         let root = tmp.path().join("ws/src");
         fs::create_dir_all(root.join("tests")).expect("tests dir");
         fs::write(root.join("lib.rs"), "pub fn prod() {}\n").expect("lib");
@@ -2352,50 +2423,10 @@ mod r5_main_tests {
 mod r6_main_tests {
     //! Codex High R6 bin-local regression tests (P2-2 ls-tree modes and the
     //! exact Cargo.toml path filter; later R6 audit state-graph cases).
+    use super::j_slim_support::{
+        JTempDir as R6MainTempDir, abs_key, excluded_keys, git_init_main, git_test_harness,
+    };
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static R6_MAIN_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    /// Unique scratch directory under the system temp root, removed on drop.
-    struct R6MainTempDir {
-        path: PathBuf,
-    }
-
-    impl R6MainTempDir {
-        fn new(label: &str) -> Self {
-            let seq = R6_MAIN_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "pr409-r7-main-{label}-{}-{seq}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&path).expect("create r6 main scratch dir");
-            Self { path }
-        }
-
-        fn path(&self) -> &Path {
-            &self.path
-        }
-    }
-
-    impl Drop for R6MainTempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
-
-    /// Collect every `.rs` file under `root` and compute the R6 exclusion set
-    /// (mirrors the r5 helper so the R6 state-graph cases stay self-contained).
-    fn excluded_keys(root: &Path) -> BTreeSet<String> {
-        let mut files = Vec::new();
-        collect_rust_files_strict(root, &mut files).expect("strict collect");
-        let roots = vec![root.to_path_buf()];
-        cfg_test_excluded_paths(&files, &roots)
-    }
-
-    fn abs_key(path: &Path) -> String {
-        audit_abs_key(path)
-    }
 
     #[test]
     fn r6_p2_2_ls_tree_modes_filter_and_exact_manifest_paths() {
@@ -2405,23 +2436,13 @@ mod r6_main_tests {
         // non-regular entry (120000 symlinks) into the mode map;
         // `head_manifest_blobs_from_entries` selects manifests by an exact
         // root-or-`/Cargo.toml` suffix test over regular entries only.
-        let tmp = R6MainTempDir::new("ls-tree-modes");
+        let tmp = R6MainTempDir::new("pr409-r7-main", "ls-tree-modes");
         let repo = tmp.path().join("repo");
         fs::create_dir_all(repo.join("crates/foo/src")).expect("foo src");
         fs::create_dir_all(repo.join("crates/linkmember")).expect("linkmember");
         fs::create_dir_all(repo.join("scripts")).expect("scripts");
-        let repo_str = repo.to_string_lossy().into_owned();
-
-        let git_bin = crate::trusted_git::resolve_trusted_git(&repo)
-            .expect("the host provides a trusted git");
-        let git = |args: &[&str]| {
-            run_git(&git_bin, &repo_str, args)
-                .unwrap_or_else(|err| panic!("git {args:?} failed: {err}"))
-        };
-        git(&["init", "-q"]);
-        git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
-        git(&["config", "user.email", "r6@example.com"]);
-        git(&["config", "user.name", "r6"]);
+        let (git_bin, repo_str, git) = git_test_harness(&repo);
+        git_init_main(&git, "r6@example.com", "r6");
 
         fs::write(
             repo.join("Cargo.toml"),
@@ -2530,7 +2551,7 @@ mod r6_main_tests {
     /// seed through the `(loader, true)` state and excluded.
     #[test]
     fn r6_p2_4_explicit_path_force_parent_state_graph() {
-        let tmp = R6MainTempDir::new("p24-force-state");
+        let tmp = R6MainTempDir::new("pr409-r7-main", "p24-force-state");
         let root = tmp.path().join("ws/src");
         fs::create_dir_all(root.join("custom")).expect("custom dir");
         fs::write(
@@ -2593,7 +2614,7 @@ mod r6_main_tests {
     /// not weaken the R5 test-tree exclusion contract.
     #[test]
     fn r6_p2_4_gated_explicit_path_twin_without_production_route_excluded() {
-        let tmp = R6MainTempDir::new("p24-gated-twin");
+        let tmp = R6MainTempDir::new("pr409-r7-main", "p24-gated-twin");
         let root = tmp.path().join("ws/src");
         fs::create_dir_all(root.join("custom")).expect("custom dir");
         fs::write(
@@ -2626,47 +2647,8 @@ mod r7_main_tests {
     //! Codex High R7 bin-local regression tests (finding P2-2: the test-tree
     //! seed scan must use only the force-parent modes actually reached by the
     //! production BFS for each file).
+    use super::j_slim_support::{JTempDir as R7MainTempDir, abs_key, excluded_keys};
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static R7_MAIN_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    struct R7MainTempDir {
-        path: PathBuf,
-    }
-
-    impl R7MainTempDir {
-        fn new(label: &str) -> Self {
-            let seq = R7_MAIN_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "pr409-r8-main-{label}-{}-{seq}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&path).expect("create r7 main scratch dir");
-            Self { path }
-        }
-
-        fn path(&self) -> &Path {
-            &self.path
-        }
-    }
-
-    impl Drop for R7MainTempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
-
-    fn excluded_keys(root: &Path) -> BTreeSet<String> {
-        let mut files = Vec::new();
-        collect_rust_files_strict(root, &mut files).expect("strict collect");
-        let roots = vec![root.to_path_buf()];
-        cfg_test_excluded_paths(&files, &roots)
-    }
-
-    fn abs_key(path: &Path) -> String {
-        audit_abs_key(path)
-    }
 
     /// R7 P2-2 (the exact Codex layout proof): the crate root loads a file
     /// ONLY through an explicit `#[path = "custom/loader.rs"]` edge, so
@@ -2681,7 +2663,7 @@ mod r7_main_tests {
     /// decoy.
     #[test]
     fn r7_p2_2_explicit_path_only_loader_seeds_force_parent_test_child() {
-        let tmp = R7MainTempDir::new("p22-force-only");
+        let tmp = R7MainTempDir::new("pr409-r8-main", "p22-force-only");
         let root = tmp.path().join("ws/src");
         fs::create_dir_all(root.join("custom/loader")).expect("custom/loader dir");
 
@@ -2756,7 +2738,7 @@ mod r7_main_tests {
     /// The R7 map-driven seed must not drop the default for unreached files.
     #[test]
     fn r7_p2_2_orphan_file_keeps_default_force_false_seed() {
-        let tmp = R7MainTempDir::new("p22-orphan-default");
+        let tmp = R7MainTempDir::new("pr409-r8-main", "p22-orphan-default");
         let root = tmp.path().join("ws/src");
         fs::create_dir_all(root.join("orphan_entry")).expect("orphan stem dir");
         // Crate root with no edge to orphan_entry at all.
@@ -2788,47 +2770,8 @@ mod r9_main_tests {
     //! force-parent mode via the phase-1 gated-edge seed and queue drain, and
     //! must never run the wrong `force=false` stem scan that excludes an
     //! unrelated production decoy at `custom/loader/helper.rs`.
+    use super::j_slim_support::{JTempDir as R9MainTempDir, abs_key, excluded_keys};
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static R9_MAIN_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    struct R9MainTempDir {
-        path: PathBuf,
-    }
-
-    impl R9MainTempDir {
-        fn new(label: &str) -> Self {
-            let seq = R9_MAIN_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "pr409-r9-main-{label}-{}-{seq}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&path).expect("create r9 main scratch dir");
-            Self { path }
-        }
-
-        fn path(&self) -> &Path {
-            &self.path
-        }
-    }
-
-    impl Drop for R9MainTempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
-
-    fn excluded_keys(root: &Path) -> BTreeSet<String> {
-        let mut files = Vec::new();
-        collect_rust_files_strict(root, &mut files).expect("strict collect");
-        let roots = vec![root.to_path_buf()];
-        cfg_test_excluded_paths(&files, &roots)
-    }
-
-    fn abs_key(path: &Path) -> String {
-        audit_abs_key(path)
-    }
 
     /// R9 P2-2 exact Codex scenario: the crate root's only loader edge is
     /// both `#[cfg(test)]`-gated and explicit-`#[path]`. The loader is not
@@ -2839,7 +2782,7 @@ mod r9_main_tests {
     /// test route and must remain audited.
     #[test]
     fn r9_p2_2_cfg_test_gated_explicit_loader_keeps_stem_decoy_audited() {
-        let tmp = R9MainTempDir::new("gated-explicit-loader");
+        let tmp = R9MainTempDir::new("pr409-r9-main", "gated-explicit-loader");
         let root = tmp.path().join("ws/src");
         fs::create_dir_all(root.join("custom/loader")).expect("custom/loader dir");
 
@@ -2902,7 +2845,7 @@ mod r9_main_tests {
     /// stem decoy stays audited.
     #[test]
     fn r9_p2_2_phase2_orphan_explicit_loader_uses_incoming_force() {
-        let tmp = R9MainTempDir::new("phase2-orphan-explicit");
+        let tmp = R9MainTempDir::new("pr409-r9-main", "phase2-orphan-explicit");
         let root = tmp.path().join("ws/src");
         fs::create_dir_all(root.join("sub/loader")).expect("sub/loader dir");
 
@@ -2964,51 +2907,12 @@ mod r10_main_tests {
     //! decoy `custom/loader/helper.rs`. A standalone inner-test orphan must
     //! still be seeded (phase 2 key seed under the default force mode) and
     //! excluded.
+    use super::j_slim_support::{JTempDir as R10MainTempDir, abs_key, excluded_keys};
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static R10_MAIN_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    struct R10MainTempDir {
-        path: PathBuf,
-    }
-
-    impl R10MainTempDir {
-        fn new(label: &str) -> Self {
-            let seq = R10_MAIN_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "pr409-r10-main-{label}-{}-{seq}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&path).expect("create r10 main scratch dir");
-            Self { path }
-        }
-
-        fn path(&self) -> &Path {
-            &self.path
-        }
-    }
-
-    impl Drop for R10MainTempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
-
-    fn excluded_keys(root: &Path) -> BTreeSet<String> {
-        let mut files = Vec::new();
-        collect_rust_files_strict(root, &mut files).expect("strict collect");
-        let roots = vec![root.to_path_buf()];
-        cfg_test_excluded_paths(&files, &roots)
-    }
-
-    fn abs_key(path: &Path) -> String {
-        audit_abs_key(path)
-    }
 
     #[test]
     fn r10_p2_1_inner_cfg_test_loader_single_force_keeps_stem_decoy_and_excludes_orphan() {
-        let tmp = R10MainTempDir::new("inner-loader-single-force");
+        let tmp = R10MainTempDir::new("pr409-r10-main", "inner-loader-single-force");
         let root = tmp.path().join("ws/src");
         fs::create_dir_all(root.join("custom/loader")).expect("custom/loader dir");
 
@@ -3102,47 +3006,8 @@ mod r11_main_tests {
     //! (`custom/inner/leaf/helper.rs`) instead of the real parent-twin
     //! (`custom/inner/helper.rs`). The R11 worklist propagates upgraded
     //! `target_force=true` states across the whole chain.
+    use super::j_slim_support::{JTempDir as R11MainTempDir, abs_key, excluded_keys};
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static R11_MAIN_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    struct R11MainTempDir {
-        path: PathBuf,
-    }
-
-    impl R11MainTempDir {
-        fn new(label: &str) -> Self {
-            let seq = R11_MAIN_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "pr409-r11-main-{label}-{}-{seq}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&path).expect("create r11 main scratch dir");
-            Self { path }
-        }
-
-        fn path(&self) -> &Path {
-            &self.path
-        }
-    }
-
-    impl Drop for R11MainTempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
-
-    fn excluded_keys(root: &Path) -> BTreeSet<String> {
-        let mut files = Vec::new();
-        collect_rust_files_strict(root, &mut files).expect("strict collect");
-        let roots = vec![root.to_path_buf()];
-        cfg_test_excluded_paths(&files, &roots)
-    }
-
-    fn abs_key(path: &Path) -> String {
-        audit_abs_key(path)
-    }
 
     /// The unrelated stem-resolution decoy must remain in the audited set and
     /// its host-IO call must still produce the canonical `std::fs` path
@@ -3164,7 +3029,7 @@ mod r11_main_tests {
 
     #[test]
     fn r11_f4_exact_orphan_nested_inline_path_chain_excludes_real_helper() {
-        let tmp = R11MainTempDir::new("exact-orphan-nested-chain");
+        let tmp = R11MainTempDir::new("pr409-r11-main", "exact-orphan-nested-chain");
         let root = tmp.path().join("ws/src");
         fs::create_dir_all(root.join("custom/inner/leaf")).expect("create chain dirs");
 
@@ -3254,7 +3119,7 @@ mod loader;
 
     #[test]
     fn r11_f4_arbitrary_depth_four_hop_chain_propagates_force() {
-        let tmp = R11MainTempDir::new("deep-four-hop-chain");
+        let tmp = R11MainTempDir::new("pr409-r11-main", "deep-four-hop-chain");
         let root = tmp.path().join("ws/src");
         fs::create_dir_all(root.join("deep/inner/leaf")).expect("create deep chain dirs");
 
@@ -3356,51 +3221,14 @@ mod r12_main_tests {
     //! `..` explicit paths must exclude exactly the inner-test leaf and its
     //! PARENT-relative helper, while the stem-relative host-IO decoy stays
     //! audited and still reports `ImpureCoreIo` / `` `std::fs` ``.
+    use super::j_slim_support::{
+        JTempDir as R12MainTempDir, abs_key as r12_abs_key, excluded_keys as r12_excluded_keys,
+    };
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static R12_MAIN_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    struct R12MainTempDir {
-        path: PathBuf,
-    }
-
-    impl R12MainTempDir {
-        fn new(label: &str) -> Self {
-            let seq = R12_MAIN_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "pr409-r12-main-{label}-{}-{seq}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&path).expect("create r12 main scratch dir");
-            Self { path }
-        }
-
-        fn path(&self) -> &Path {
-            &self.path
-        }
-    }
-
-    impl Drop for R12MainTempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
-
-    fn r12_excluded_keys(root: &Path) -> BTreeSet<String> {
-        let mut files = Vec::new();
-        collect_rust_files_strict(root, &mut files).expect("strict collect");
-        let roots = vec![root.to_path_buf()];
-        cfg_test_excluded_paths(&files, &roots)
-    }
-
-    fn r12_abs_key(path: &Path) -> String {
-        audit_abs_key(path)
-    }
 
     #[test]
     fn r12_f4_exact_workspace_sibling_custom_path_fixture() {
-        let tmp = R12MainTempDir::new("exact-workspace-sibling-custom");
+        let tmp = R12MainTempDir::new("pr409-r12-main", "exact-workspace-sibling-custom");
         // The audited root is `ws` itself: `src/` and `custom/` are siblings,
         // so the orphan `#[path]` spellings climb one `..` component.
         let ws = tmp.path().join("ws");
@@ -3516,42 +3344,10 @@ mod r13_main_tests {
     //!   `BTreeMap<String, BTreeSet<bool>>`; a self-oscillating cyclic graph
     //!   terminates on the freshly derived consistent map (all `{false}` for
     //!   the minimal gadget), and an explicit edge converges to `{true}`.
+    use super::j_slim_support::{
+        JTempDir as R13MainTempDir, collected_rust_files as r13_collected_files,
+    };
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static R13_MAIN_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    struct R13MainTempDir {
-        path: PathBuf,
-    }
-
-    impl R13MainTempDir {
-        fn new(label: &str) -> Self {
-            let seq = R13_MAIN_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "pr409-r13-main-{label}-{}-{seq}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&path).expect("create r13 main scratch dir");
-            Self { path }
-        }
-
-        fn path(&self) -> &Path {
-            &self.path
-        }
-    }
-
-    impl Drop for R13MainTempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
-
-    fn r13_collected_files(root: &Path) -> Vec<PathBuf> {
-        let mut files = Vec::new();
-        collect_rust_files_strict(root, &mut files).expect("strict collect");
-        files
-    }
 
     // ------------------------------------------------------------------
     // Finding 4: inline `#[path = "../custom"]` with lexical `..` climb.
@@ -3559,7 +3355,7 @@ mod r13_main_tests {
 
     #[test]
     fn r13_f4_inline_parent_path_climbs_to_custom_helper() {
-        let tmp = R13MainTempDir::new("inline-parent-path");
+        let tmp = R13MainTempDir::new("pr409-r13-main", "inline-parent-path");
         let ws = tmp.path().join("ws");
         fs::create_dir_all(ws.join("src/inner")).expect("create ws/src/inner");
         fs::create_dir_all(ws.join("custom")).expect("create ws/custom");
@@ -3810,37 +3606,8 @@ mod r14_main_tests {
     //! `src/dormant` (either a symlink-to-file `src/dormant.rs` or a
     //! symlinked directory `src/dormant`). The head `src/lib.rs` optionally
     //! gains the activating `mod dormant;`.
+    use super::j_slim_support::{JTempDir as R14MainTempDir, git_init_main, git_test_harness};
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static R14_MAIN_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    /// Unique scratch directory under the system temp root, removed on drop.
-    struct R14MainTempDir {
-        path: PathBuf,
-    }
-
-    impl R14MainTempDir {
-        fn new(label: &str) -> Self {
-            let seq = R14_MAIN_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "pr409-r14-main-{label}-{}-{seq}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&path).expect("create r14 main scratch dir");
-            Self { path }
-        }
-
-        fn path(&self) -> &Path {
-            &self.path
-        }
-    }
-
-    impl Drop for R14MainTempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
 
     /// Build the two-commit fixture. `link_kind` is `"file"` (the link itself
     /// is `src/dormant.rs`, mode 120000, pointing at a regular target) or
@@ -3850,7 +3617,10 @@ mod r14_main_tests {
         link_kind: &str,
         add_dormant_mod: bool,
     ) -> (R14MainTempDir, String) {
-        let tmp = R14MainTempDir::new(&format!("p15-{link_kind}-{add_dormant_mod}"));
+        let tmp = R14MainTempDir::new(
+            "pr409-r14-main",
+            &format!("p15-{link_kind}-{add_dormant_mod}"),
+        );
         let repo = tmp.path().join("repo");
         fs::create_dir_all(repo.join("src")).expect("src dir");
         fs::write(
@@ -3891,17 +3661,8 @@ mod r14_main_tests {
             }
         }
 
-        let repo_str = repo.to_string_lossy().into_owned();
-        let git_bin = crate::trusted_git::resolve_trusted_git(&repo)
-            .expect("the host provides a trusted git");
-        let git = |args: &[&str]| {
-            run_git(&git_bin, &repo_str, args)
-                .unwrap_or_else(|err| panic!("git {args:?} failed: {err}"))
-        };
-        git(&["init", "-q"]);
-        git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
-        git(&["config", "user.email", "r14@example.com"]);
-        git(&["config", "user.name", "r14"]);
+        let (git_bin, repo_str, git) = git_test_harness(&repo);
+        git_init_main(&git, "r14@example.com", "r14");
         git(&["add", "-A"]);
         git(&["commit", "-q", "-m", "r14 base"]);
         let base_oid = resolve_commit(&git_bin, &repo_str, "HEAD").expect("base commit oid");
@@ -3982,7 +3743,7 @@ mod r14_main_tests {
 
     #[test]
     fn r14_p2_2_inline_rs_suffix_path_directory_geometry() {
-        let tmp = R14MainTempDir::new("p22-inline-rs-dir");
+        let tmp = R14MainTempDir::new("pr409-r14-main", "p22-inline-rs-dir");
         let repo = tmp.path().join("crate");
         // A real DIRECTORY whose name ends in `.rs` (the rustc layout the
         // finding proves: `fixtures.rs/helper.rs`).
@@ -4055,7 +3816,7 @@ mod r14_main_tests {
 
     #[test]
     fn r14_p2_3_audit_core_crate_root_keeps_shared_production_helper() {
-        let tmp = R14MainTempDir::new("p23-audit-core-root");
+        let tmp = R14MainTempDir::new("pr409-r14-main", "p23-audit-core-root");
         let repo = tmp.path().join("r14p23crate");
         fs::create_dir_all(repo.join("src")).expect("src directory");
         fs::write(
@@ -4223,40 +3984,12 @@ mod r15_main_tests {
     //! Codex High R15 F5 bin-local regression tests: raw module identifiers
     //! (`mod r#type;`) must resolve audit candidate keys through the filesystem
     //! name `type` while the raw spelling stays in the parsed identifier.
+    use super::j_slim_support::JTempDir as R15MainTempDir;
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static R15_MAIN_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    struct R15MainTempDir {
-        path: PathBuf,
-    }
-
-    impl R15MainTempDir {
-        fn new(label: &str) -> Self {
-            let seq = R15_MAIN_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "pr409-r15-main-{label}-{}-{seq}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&path).expect("create r15 main scratch dir");
-            Self { path }
-        }
-
-        fn path(&self) -> &Path {
-            &self.path
-        }
-    }
-
-    impl Drop for R15MainTempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
 
     #[test]
     fn r15_f5_audit_candidates_strip_raw_prefix() {
-        let tmp = R15MainTempDir::new("raw-mod-candidates");
+        let tmp = R15MainTempDir::new("pr409-r15-main", "raw-mod-candidates");
         let crate_root = tmp.path().join("crate");
         // The audit walker's root_abs is the audited source directory
         // (`.../crate/src`), so `src/lib.rs` strips to the target-root spelling
@@ -4299,7 +4032,7 @@ mod r15_main_tests {
 
     #[test]
     fn r15_f5_walk_audit_mod_raw_inline_default_base() {
-        let tmp = R15MainTempDir::new("raw-inline-walk");
+        let tmp = R15MainTempDir::new("pr409-r15-main", "raw-inline-walk");
         let crate_root = tmp.path().join("crate");
         let src_root = crate_root.join("src");
         fs::create_dir_all(&src_root).expect("src dir");
