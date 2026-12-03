@@ -40,8 +40,8 @@ jobs:
       - name: Clippy (workspace, all targets, warnings denied)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Run workspace test suite
-        run: cargo test --workspace --locked
+      - name: Run workspace test suite (all targets, no fail-fast)
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Release build of both binaries
         run: cargo build --release --locked --bin spawn-gate --bin spawn-check
