@@ -56,8 +56,13 @@ chmod +x spawn-gate-linux-x86_64 spawn-check-linux-x86_64
 ./spawn-gate-linux-x86_64 --help
 ```
 
-The binaries target glibc ≤ 2.28 (built on Ubuntu 24.04) and run on current
-Debian/Ubuntu/RHEL-family hosts. The sandbox planner emits
+The CI binaries are built on `ubuntu-24.04` runners against the stock
+Ubuntu 24.04 glibc (2.39 for the x86_64 and aarch64 release assets), so
+they run on current Debian/Ubuntu/RHEL-family hosts with glibc ≥ 2.39.
+The repository's own N252 smoke builds (Debian 10, glibc 2.28, pinned
+Rust 1.95 toolchain) additionally prove the source and a local release
+build work on older glibc; build from source on such hosts with the pinned
+toolchain. The sandbox planner emits
 [`bubblewrap`](https://github.com/containers/bubblewrap) (`bwrap`) argv;
 install `bubblewrap` (and `uidmap` for unprivileged user namespaces) on the
 host where gate scenarios actually execute. Planning and static checking do
