@@ -11,8 +11,208 @@ use spawn_check::{
     is_regular_diff_mode, module_directory, module_directory_with_roots, parse_ls_tree_modes,
     parse_ls_tree_name_only_z, parse_raw_diff_z, resolve_mod_candidates,
     resolve_mod_candidates_with_roots, tree_mode_map, verify_pure_move,
-    verify_pure_move_with_context, verify_pure_move_with_head_tree,
+    verify_pure_move_with_context,
 };
+
+// ───────────────────────────────────────────────────────────────────────────
+// Shared harness for the static_checks acceptance matrix (Fork B slimming).
+//
+// These helpers remove only repeated scaffolding: the exact fixtures, expected
+// substrings, counts, line numbers and exit codes remain at each scenario's
+// call site (or in a named shared constant next to the cluster that owns the
+// duplicated fixture). Every helper preserves the fail-closed semantics of the
+// inline `assert!`/`.any(...)` chains it replaces.
+// ───────────────────────────────────────────────────────────────────────────
+
+/// All diagnostics of `kind`, returned as references for line/count checks.
+fn diags_of_kind(
+    diags: &[spawn_check::Diagnostic],
+    kind: CheckKind,
+) -> Vec<&spawn_check::Diagnostic> {
+    diags.iter().filter(|d| d.kind == kind).collect()
+}
+
+/// Whether any diagnostic has exactly `kind`.
+fn diag_has_kind(diags: &[spawn_check::Diagnostic], kind: CheckKind) -> bool {
+    diags.iter().any(|d| d.kind == kind)
+}
+
+/// Whether any diagnostic has `kind` AND `fragment` in its message.
+fn diag_matches(diags: &[spawn_check::Diagnostic], kind: CheckKind, fragment: &str) -> bool {
+    diags
+        .iter()
+        .any(|d| d.kind == kind && d.message.contains(fragment))
+}
+
+/// Whether any diagnostic message contains `fragment`.
+fn diag_contains(diags: &[spawn_check::Diagnostic], fragment: &str) -> bool {
+    diags.iter().any(|d| d.message.contains(fragment))
+}
+
+/// Diagnostics whose message contains `fragment`, returned as references for
+/// line/index/count checks.
+fn diags_containing<'a>(
+    diags: &'a [spawn_check::Diagnostic],
+    fragment: &str,
+) -> Vec<&'a spawn_check::Diagnostic> {
+    diags
+        .iter()
+        .filter(|d| d.message.contains(fragment))
+        .collect()
+}
+
+/// Whether any diagnostic message contains EVERY fragment (AND semantics).
+fn diag_contains_all(diags: &[spawn_check::Diagnostic], fragments: &[&str]) -> bool {
+    diags
+        .iter()
+        .any(|d| fragments.iter().all(|f| d.message.contains(f)))
+}
+
+/// Assert that at least one diagnostic of `kind` carries `fragment` in its
+/// message; the panic payload prints the full diagnostic vector.
+fn assert_diag(diags: &[spawn_check::Diagnostic], kind: CheckKind, fragment: &str) {
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.kind == kind && d.message.contains(fragment)),
+        "expected {kind:?} diagnostic containing {fragment:?}; got {diags:?}"
+    );
+}
+
+/// Assert that no diagnostic message contains `fragment`.
+fn assert_no_diag_fragment(diags: &[spawn_check::Diagnostic], fragment: &str) {
+    assert!(
+        !diag_contains(diags, fragment),
+        "unexpected diagnostic containing {fragment:?}: {diags:?}"
+    );
+}
+
+/// Assert that no diagnostic has exactly `kind`.
+fn assert_no_diag_kind(diags: &[spawn_check::Diagnostic], kind: CheckKind) {
+    assert!(
+        !diag_has_kind(diags, kind),
+        "unexpected {kind:?} diagnostic: {diags:?}"
+    );
+}
+
+/// Assert that at least one diagnostic has exactly `kind`.
+fn assert_diag_kind(diags: &[spawn_check::Diagnostic], kind: CheckKind) {
+    assert!(
+        diag_has_kind(diags, kind),
+        "expected {kind:?} diagnostic; got {diags:?}"
+    );
+}
+
+/// Whether any move-check violation message contains `fragment`.
+fn viol_contains(report: &spawn_check::MoveCheckReport, fragment: &str) -> bool {
+    report
+        .violations
+        .iter()
+        .any(|v| v.message.contains(fragment))
+}
+
+/// Violations whose message contains `fragment`, returned as references for
+/// exact-count and per-label checks on a filtered subset.
+fn viols_containing<'a>(
+    report: &'a spawn_check::MoveCheckReport,
+    fragment: &str,
+) -> Vec<&'a spawn_check::MoveViolation> {
+    report
+        .violations
+        .iter()
+        .filter(|v| v.message.contains(fragment))
+        .collect()
+}
+
+/// Assert a move-check report carries a violation whose message contains
+/// `fragment`.
+fn assert_violation(report: &spawn_check::MoveCheckReport, fragment: &str) {
+    assert!(
+        viol_contains(report, fragment),
+        "expected move violation containing {fragment:?}; report={report:?}"
+    );
+}
+
+/// Assert a move-check report carries NO violation message containing
+/// `fragment`.
+fn assert_no_violation(report: &spawn_check::MoveCheckReport, fragment: &str) {
+    assert!(
+        !viol_contains(report, fragment),
+        "unexpected move violation containing {fragment:?}: {report:?}"
+    );
+}
+
+/// Messages of every violation containing `fragment`, joined by newlines.
+/// Used by the multi-label rank/containment assertions.
+fn viol_messages_joined(report: &spawn_check::MoveCheckReport, fragment: &str) -> String {
+    report
+        .violations
+        .iter()
+        .filter(|v| v.message.contains(fragment))
+        .map(|v| v.message.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Whether one violation message contains EVERY fragment (AND semantics).
+fn viol_contains_all(report: &spawn_check::MoveCheckReport, fragments: &[&str]) -> bool {
+    report
+        .violations
+        .iter()
+        .any(|v| fragments.iter().all(|f| v.message.contains(f)))
+}
+
+/// Assert a move-check report carries a violation containing every fragment.
+fn assert_violation_all(report: &spawn_check::MoveCheckReport, fragments: &[&str]) {
+    assert!(
+        viol_contains_all(report, fragments),
+        "expected move violation containing all of {fragments:?}; report={report:?}"
+    );
+}
+
+/// Run the plain pure-move verifier (no head tree, no target roots).
+fn pm(
+    source_path: &str,
+    base: &str,
+    head: &str,
+    added: &[(&str, &str)],
+) -> spawn_check::MoveCheckReport {
+    verify_pure_move(source_path, base, head, added)
+}
+
+/// Run the pure-move verifier with an explicit head tree (`Vec<String>`) and
+/// no target roots — the common `Some(&tree), None` context shape.
+fn pm_tree(
+    source_path: &str,
+    base: &str,
+    head: &str,
+    added: &[(&str, &str)],
+    tree: &[String],
+) -> spawn_check::MoveCheckReport {
+    verify_pure_move_with_context(source_path, base, head, added, Some(tree), None)
+}
+
+/// Run the roots-aware pure-move verifier (R4 P1-3 / R7 P1-2 shape).
+fn pm_roots(
+    source_path: &str,
+    base: &str,
+    head: &str,
+    added: &[(&str, &str)],
+    tree: &[String],
+    roots: &BTreeSet<String>,
+) -> spawn_check::MoveCheckReport {
+    verify_pure_move_with_context(source_path, base, head, added, Some(tree), Some(roots))
+}
+
+/// Run the spawn-check integration binary with the exact argv words pinned at
+/// each scenario; `label` only labels the spawn panic. The argv slice keeps
+/// the same `&str`/`PathBuf` words as the inline `Command` chains replaced.
+fn run_spawn_check(label: &str, args: &[&dyn AsRef<std::ffi::OsStr>]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_spawn-check"))
+        .args(args.iter().copied())
+        .output()
+        .unwrap_or_else(|err| panic!("failed to run spawn-check {label}: {err}"))
+}
 
 #[test]
 fn catches_empty_tautological_no_assert_and_swallowed_tests() {
@@ -69,35 +269,24 @@ fn catches_empty_tautological_no_assert_and_swallowed_tests() {
     ";
 
     let diags = audit_rust_tests("crates/demo/src/lib.rs", src);
-    let kinds: Vec<CheckKind> = diags.iter().map(|d| d.kind).collect();
-    assert!(kinds.contains(&CheckKind::EmptyTestBody), "{diags:?}");
+    assert!(diag_has_kind(&diags, CheckKind::EmptyTestBody), "{diags:?}");
     // Codex High R3 P2-8: only `assert!(true)` is a provably deterministic
     // tautology here. `assert_eq!(value, value)` compares a variable and
     // `assert!(x == x)` is a binary comparison with potentially overloaded
     // `PartialEq`; both are meaningful checks and no longer flagged.
     assert_eq!(
-        kinds
-            .iter()
-            .filter(|&&k| k == CheckKind::TautologicalAssertion)
-            .count(),
+        diags_of_kind(&diags, CheckKind::TautologicalAssertion).len(),
         1,
         "{diags:?}"
     );
-    assert!(kinds.contains(&CheckKind::NoAssertions), "{diags:?}");
-    assert!(kinds.contains(&CheckKind::SwallowedResult), "{diags:?}");
+    assert!(diag_has_kind(&diags, CheckKind::NoAssertions), "{diags:?}");
+    assert!(
+        diag_has_kind(&diags, CheckKind::SwallowedResult),
+        "{diags:?}"
+    );
     // Valid tests must not produce any diagnostics.
-    assert!(
-        !diags
-            .iter()
-            .any(|d| d.message.contains("valid_test_with_cleanup")),
-        "{diags:?}"
-    );
-    assert!(
-        !diags
-            .iter()
-            .any(|d| d.message.contains("panic_test_needs_no_assert")),
-        "{diags:?}"
-    );
+    assert_no_diag_fragment(&diags, "valid_test_with_cleanup");
+    assert_no_diag_fragment(&diags, "panic_test_needs_no_assert");
 }
 
 #[test]
@@ -108,11 +297,7 @@ fn cargo_manifest_and_crate_lint_guards() {
         version = "0.1.0"
     "#;
     let diags = audit_cargo_manifest("crates/rogue/Cargo.toml", missing_lints, true);
-    assert!(
-        diags
-            .iter()
-            .any(|d| d.kind == CheckKind::MissingWorkspaceLints)
-    );
+    assert!(diag_has_kind(&diags, CheckKind::MissingWorkspaceLints));
 
     let override_lints = r#"
         [package]
@@ -143,16 +328,8 @@ fn cargo_manifest_and_crate_lint_guards() {
         pub fn f() {}
     ";
     let rust_diags = audit_crate_lint_attrs("crates/good/src/lib.rs", smuggled_rust, true);
-    assert!(
-        rust_diags
-            .iter()
-            .any(|d| d.kind == CheckKind::DisallowedCrateAllow)
-    );
-    assert!(
-        rust_diags
-            .iter()
-            .any(|d| d.kind == CheckKind::MissingForbidUnsafe)
-    );
+    assert!(diag_has_kind(&rust_diags, CheckKind::DisallowedCrateAllow));
+    assert!(diag_has_kind(&rust_diags, CheckKind::MissingForbidUnsafe));
 
     let clean_rust = r"
         #![forbid(unsafe_code)]
@@ -199,7 +376,7 @@ fn pure_move_verifier_accepts_visibility_promotion_and_rejects_edits() {
             v[0] + v[1]
         }
     ";
-    let report = verify_pure_move(
+    let report = pm(
         "crates/demo/src/lib.rs",
         base,
         head,
@@ -210,7 +387,7 @@ fn pure_move_verifier_accepts_visibility_promotion_and_rejects_edits() {
 
     // Mutating `+ 1` -> `+ 2` must fail pure move.
     let altered = added.replace("x + 1", "x + 2");
-    let bad = verify_pure_move(
+    let bad = pm(
         "crates/demo/src/lib.rs",
         base,
         head,
@@ -267,10 +444,7 @@ fn b() {
 }
 ";
     let diags = audit_rust_tests("crates/demo/src/lib.rs", src);
-    let empty_bodies: Vec<_> = diags
-        .iter()
-        .filter(|d| d.kind == CheckKind::EmptyTestBody)
-        .collect();
+    let empty_bodies = diags_of_kind(&diags, CheckKind::EmptyTestBody);
     assert_eq!(
         empty_bodies.len(),
         1,
@@ -329,24 +503,9 @@ fn manifest_structural_dotted_inline_and_malformed() {
         lints.clippy.all = "allow"
     "#;
     let diags = audit_cargo_manifest("crates/rogue/Cargo.toml", dotted, true);
-    assert!(
-        diags
-            .iter()
-            .any(|d| d.kind == CheckKind::BuildTimeConfig && d.message.contains("package.build")),
-        "{diags:?}"
-    );
-    assert!(
-        diags
-            .iter()
-            .any(|d| d.kind == CheckKind::BuildTimeConfig && d.message.contains("proc-macro")),
-        "{diags:?}"
-    );
-    assert!(
-        diags
-            .iter()
-            .any(|d| d.kind == CheckKind::LintOverride && d.message.contains("clippy")),
-        "{diags:?}"
-    );
+    assert_diag(&diags, CheckKind::BuildTimeConfig, "package.build");
+    assert_diag(&diags, CheckKind::BuildTimeConfig, "proc-macro");
+    assert_diag(&diags, CheckKind::LintOverride, "clippy");
 
     // Inline tables parse to the same structure as section headers.
     let inline = r#"
@@ -356,17 +515,11 @@ fn manifest_structural_dotted_inline_and_malformed() {
     "#;
     let diags = audit_cargo_manifest("crates/rogue/Cargo.toml", inline, true);
     assert_eq!(
-        diags
-            .iter()
-            .filter(|d| d.kind == CheckKind::BuildTimeConfig)
-            .count(),
+        diags_of_kind(&diags, CheckKind::BuildTimeConfig).len(),
         2,
         "{diags:?}"
     );
-    assert!(
-        diags.iter().any(|d| d.kind == CheckKind::LintOverride),
-        "{diags:?}"
-    );
+    assert!(diag_has_kind(&diags, CheckKind::LintOverride), "{diags:?}");
 
     // Inline `lints = { workspace = true }` is the allowed inheritance form.
     let inherited = r#"
@@ -389,10 +542,7 @@ fn manifest_structural_dotted_inline_and_malformed() {
     // Malformed TOML yields a ParseError diagnostic rather than a panic.
     let bad_toml = "package = [\n";
     let diags = audit_cargo_manifest("crates/rogue/Cargo.toml", bad_toml, true);
-    assert!(
-        diags.iter().any(|d| d.kind == CheckKind::ParseError),
-        "{diags:?}"
-    );
+    assert!(diag_has_kind(&diags, CheckKind::ParseError), "{diags:?}");
 }
 
 #[test]
@@ -405,15 +555,11 @@ fn lint_attrs_cfg_attr_and_exact_unsafe_code() {
     "#;
     let diags = audit_crate_lint_attrs("crates/rogue/src/lib.rs", decoy, true);
     assert!(
-        diags
-            .iter()
-            .any(|d| d.kind == CheckKind::MissingForbidUnsafe),
+        diag_has_kind(&diags, CheckKind::MissingForbidUnsafe),
         "decoy reason string must not count as the exact unsafe_code forbid: {diags:?}"
     );
     assert!(
-        !diags
-            .iter()
-            .any(|d| d.kind == CheckKind::DisallowedCrateAllow),
+        !diag_has_kind(&diags, CheckKind::DisallowedCrateAllow),
         "forbid lists never emit allow diagnostics: {diags:?}"
     );
 
@@ -431,12 +577,10 @@ fn lint_attrs_cfg_attr_and_exact_unsafe_code() {
         }
     ";
     let diags = audit_crate_lint_attrs("crates/rogue/src/lib.rs", cfg_smuggle, true);
-    assert!(
-        diags
-            .iter()
-            .any(|d| d.kind == CheckKind::DisallowedCrateAllow
-                && d.message.contains("allow(clippy::all)")),
-        "cfg_attr payload must be audited: {diags:?}"
+    assert_diag(
+        &diags,
+        CheckKind::DisallowedCrateAllow,
+        "allow(clippy::all)",
     );
 
     // An inner `#![allow(dead_code)]` inside an inline mod is found recursively.
@@ -448,13 +592,7 @@ fn lint_attrs_cfg_attr_and_exact_unsafe_code() {
         }
     ";
     let diags = audit_crate_lint_attrs("crates/rogue/src/lib.rs", inline_mod, true);
-    assert!(
-        diags
-            .iter()
-            .any(|d| d.kind == CheckKind::DisallowedCrateAllow
-                && d.message.contains("allow(dead_code)")),
-        "nested inner allow must be reported: {diags:?}"
-    );
+    assert_diag(&diags, CheckKind::DisallowedCrateAllow, "allow(dead_code)");
 
     // The explicit exemption list still suppresses reviewed lint names.
     let exempt = r"
@@ -476,7 +614,7 @@ fn unchanged_existing_mod_decl_survives_split() {
     let base = "mod existing;\n\nfn moved() -> u32 {\n    1\n}\n";
     let head_ok = "mod existing;\nmod moved;\n";
     let added = "fn moved() -> u32 {\n    1\n}\n";
-    let report = verify_pure_move(
+    let report = pm(
         "crates/demo/src/lib.rs",
         base,
         head_ok,
@@ -487,36 +625,26 @@ fn unchanged_existing_mod_decl_survives_split() {
 
     // Dropping `mod existing;` is a hard violation.
     let head_dropped = "mod moved;\n";
-    let bad = verify_pure_move(
+    let bad = pm(
         "crates/demo/src/lib.rs",
         base,
         head_dropped,
         &[("crates/demo/src/moved.rs", added)],
     );
     assert!(!bad.ok);
-    assert!(
-        bad.violations.iter().any(|v| v
-            .message
-            .contains("existing `mod existing;` declaration disappeared")),
-        "{bad:?}"
-    );
+    assert_violation(&bad, "existing `mod existing;` declaration disappeared");
 
     // Changing the declaration tokens (adding an attribute) breaks the exact
     // raw-token match and is reported as a disappeared declaration.
     let head_changed = "#[cfg(feature = \"x\")]\nmod existing;\nmod moved;\n";
-    let changed = verify_pure_move(
+    let changed = pm(
         "crates/demo/src/lib.rs",
         base,
         head_changed,
         &[("crates/demo/src/moved.rs", added)],
     );
     assert!(!changed.ok);
-    assert!(
-        changed.violations.iter().any(|v| v
-            .message
-            .contains("existing `mod existing;` declaration disappeared")),
-        "{changed:?}"
-    );
+    assert_violation(&changed, "existing `mod existing;` declaration disappeared");
 }
 
 #[test]
@@ -560,20 +688,15 @@ fn exact_mod_candidate_resolution() {
     let body = "pub fn hello() -> u32 { 1 }\n";
 
     // Suffix attack: `notfoo.rs` / `xfoo.rs` must never satisfy `mod foo;`.
-    let attack = verify_pure_move(
+    let attack = pm(
         "crates/demo/src/big.rs",
         base,
         head,
         &[("crates/demo/src/big/notfoo.rs", body)],
     );
     assert!(!attack.ok);
-    assert!(
-        attack.violations.iter().any(
-            |v| v.message.contains("missing added module file") && v.message.contains("foo.rs")
-        ),
-        "{attack:?}"
-    );
-    let decoy = verify_pure_move(
+    assert_violation_all(&attack, &["missing added module file", "foo.rs"]);
+    let decoy = pm(
         "crates/demo/src/big.rs",
         base,
         head,
@@ -585,7 +708,7 @@ fn exact_mod_candidate_resolution() {
     );
 
     // Exact default candidate `<dir>/foo.rs` accepts.
-    let ok_flat = verify_pure_move(
+    let ok_flat = pm(
         "crates/demo/src/big.rs",
         base,
         head,
@@ -595,7 +718,7 @@ fn exact_mod_candidate_resolution() {
     assert_eq!(ok_flat.moved_items, 1);
 
     // Exact default candidate `<dir>/foo/mod.rs` accepts.
-    let ok_mod = verify_pure_move(
+    let ok_mod = pm(
         "crates/demo/src/big.rs",
         base,
         head,
@@ -606,7 +729,7 @@ fn exact_mod_candidate_resolution() {
     // Explicit `#[path = "custom/foo.rs"]` resolves relative to the declaring
     // file's parent (`crates/demo/src`), so the added file must sit there.
     let head_path = "#[path = \"custom/foo.rs\"]\nmod foo;\n";
-    let ok_path = verify_pure_move(
+    let ok_path = pm(
         "crates/demo/src/big.rs",
         base,
         head_path,
@@ -623,7 +746,7 @@ fn closure_brace_normalization_ast_driven() {
     let base = "pub fn moved() -> usize {\n    let f = || { \"hello\".len() };\n    f()\n}\n";
     let head = "mod moved;\n";
     let added = "pub fn moved() -> usize {\n    let f = || \"hello\".len();\n    f()\n}\n";
-    let report = verify_pure_move(
+    let report = pm(
         "crates/demo/src/big.rs",
         base,
         head,
@@ -641,19 +764,14 @@ fn closure_brace_normalization_ast_driven() {
     let attack_base = "fn attack() {\n    let _ = m!(| { 1 });\n}\n";
     let attack_head = "mod attack;\n";
     let attack_added = "pub(super) fn attack() {\n    let _ = m!(| 1);\n}\n";
-    let bad = verify_pure_move(
+    let bad = pm(
         "crates/demo/src/big.rs",
         attack_base,
         attack_head,
         &[("crates/demo/src/big/attack.rs", attack_added)],
     );
     assert!(!bad.ok);
-    assert!(
-        bad.violations
-            .iter()
-            .any(|v| v.message.contains("not found verbatim")),
-        "macro-opaque braces must not be normalized away: {bad:?}"
-    );
+    assert_violation(&bad, "not found verbatim");
 }
 
 #[test]
@@ -661,38 +779,27 @@ fn file_inner_attr_policy() {
     // P1-5: changing the declared file's non-doc inner attributes fails.
     let base = "//! demo module\n\npub fn hello() -> u32 { 1 }\n";
     let head_with_attr = "#![cfg(any())]\n//! demo module\n\npub fn hello() -> u32 { 1 }\n";
-    let changed = verify_pure_move("crates/demo/src/lib.rs", base, head_with_attr, &[]);
+    let changed = pm("crates/demo/src/lib.rs", base, head_with_attr, &[]);
     assert!(!changed.ok);
-    assert!(
-        changed
-            .violations
-            .iter()
-            .any(|v| v.message.contains("file-level inner attributes changed")),
-        "{changed:?}"
-    );
+    assert_violation(&changed, "file-level inner attributes changed");
 
     // A newly added file carrying a non-doc inner attribute is rejected.
     let base_split = "pub fn moved() -> u32 { 1 }\n";
     let head_split = "mod moved;\n";
     let added_with_allow = "#![allow(dead_code)]\npub fn moved() -> u32 { 1 }\n";
-    let smuggled = verify_pure_move(
+    let smuggled = pm(
         "crates/demo/src/lib.rs",
         base_split,
         head_split,
         &[("crates/demo/src/moved.rs", added_with_allow)],
     );
     assert!(!smuggled.ok);
-    assert!(
-        smuggled.violations.iter().any(|v| v
-            .message
-            .contains("added file carries file-level inner attribute")),
-        "{smuggled:?}"
-    );
+    assert_violation(&smuggled, "added file carries file-level inner attribute");
 
     // Doc-only inner comments on the added file are ignored and the split is
     // accepted.
     let added_docs = "//! moved module documentation\n\npub fn moved() -> u32 { 1 }\n";
-    let clean = verify_pure_move(
+    let clean = pm(
         "crates/demo/src/lib.rs",
         base_split,
         head_split,
@@ -733,24 +840,10 @@ fn core_purity_alias_map_catches_aliased_std_modules() {
         8,
         "four import + four call diagnostics expected: {diags:?}"
     );
-    assert!(
-        diags.iter().any(|d| d.message.contains("import `std::fs`")),
-        "{diags:?}"
-    );
-    assert!(
-        diags.iter().any(|d| d.message.contains("path `std::fs`")),
-        "both `fs::` and `sfs::` calls canonicalize to std::fs: {diags:?}"
-    );
-    assert!(
-        diags.iter().any(|d| d.message.contains("path `std::net`")),
-        "{diags:?}"
-    );
-    assert!(
-        diags
-            .iter()
-            .any(|d| d.message.contains("path `std::process`")),
-        "{diags:?}"
-    );
+    assert_diag(&diags, CheckKind::ImpureCoreIo, "import `std::fs`");
+    assert_diag(&diags, CheckKind::ImpureCoreIo, "path `std::fs`");
+    assert_diag(&diags, CheckKind::ImpureCoreIo, "path `std::net`");
+    assert_diag(&diags, CheckKind::ImpureCoreIo, "path `std::process`");
     assert!(diags.iter().all(|d| d.kind == CheckKind::ImpureCoreIo));
 }
 
@@ -766,11 +859,11 @@ fn typed_wild_swallowed_and_side_effecting_assert_ne() {
     ";
     let diags = audit_rust_tests("crates/spawn-check/tests/regression.rs", swallowed);
     assert!(
-        diags.iter().any(|d| d.kind == CheckKind::SwallowedResult),
+        diag_has_kind(&diags, CheckKind::SwallowedResult),
         "typed wild binding must be unwrapped to Pat::Wild: {diags:?}"
     );
     assert!(
-        !diags.iter().any(|d| d.kind == CheckKind::NoAssertions),
+        !diag_has_kind(&diags, CheckKind::NoAssertions),
         "the swallowed call is reported as SwallowedResult: {diags:?}"
     );
 
@@ -785,9 +878,7 @@ fn typed_wild_swallowed_and_side_effecting_assert_ne() {
     ";
     let diags = audit_rust_tests("crates/spawn-check/tests/regression.rs", side_effects);
     assert!(
-        !diags
-            .iter()
-            .any(|d| d.kind == CheckKind::TautologicalAssertion),
+        !diag_has_kind(&diags, CheckKind::TautologicalAssertion),
         "side-effecting operands must pass the purity gate: {diags:?}"
     );
     assert!(
@@ -809,9 +900,7 @@ fn typed_wild_swallowed_and_side_effecting_assert_ne() {
     ";
     let diags = audit_rust_tests("crates/spawn-check/tests/regression.rs", taut_ne);
     assert!(
-        !diags
-            .iter()
-            .any(|d| d.kind == CheckKind::TautologicalAssertion),
+        !diag_has_kind(&diags, CheckKind::TautologicalAssertion),
         "variable operands must not be tautological: {diags:?}"
     );
     assert!(
@@ -828,9 +917,7 @@ fn typed_wild_swallowed_and_side_effecting_assert_ne() {
     ";
     let diags = audit_rust_tests("crates/spawn-check/tests/regression.rs", taut_eq);
     assert!(
-        !diags
-            .iter()
-            .any(|d| d.kind == CheckKind::TautologicalAssertion),
+        !diag_has_kind(&diags, CheckKind::TautologicalAssertion),
         "variable operands must not be tautological: {diags:?}"
     );
     assert!(
@@ -865,9 +952,7 @@ fn r2_root_forbid_only_unconditional_and_submodule_mode() {
     let cfg_wrapped = "#![cfg_attr(unix, forbid(unsafe_code))]\npub fn f() {}\n";
     let diags = audit_rust_lints("crates/demo/src/lib.rs", cfg_wrapped, LintAuditMode::Root);
     assert!(
-        diags
-            .iter()
-            .any(|d| d.kind == CheckKind::MissingForbidUnsafe),
+        diag_has_kind(&diags, CheckKind::MissingForbidUnsafe),
         "conditional root forbid must not count: {diags:?}"
     );
 
@@ -875,9 +960,7 @@ fn r2_root_forbid_only_unconditional_and_submodule_mode() {
     let nested = "pub mod inner {\n    #![forbid(unsafe_code)]\n    pub fn g() {}\n}\n";
     let diags = audit_rust_lints("crates/demo/src/lib.rs", nested, LintAuditMode::Root);
     assert!(
-        diags
-            .iter()
-            .any(|d| d.kind == CheckKind::MissingForbidUnsafe),
+        diag_has_kind(&diags, CheckKind::MissingForbidUnsafe),
         "nested forbid must not satisfy the root marker: {diags:?}"
     );
 
@@ -915,10 +998,10 @@ fn r2_underscore_proc_macro_manifest_flagged() {
     // same build-time target switch as the canonical hyphenated key.
     let underscore = "[package]\nname = \"pm\"\n\n[lib]\nproc_macro = true\n";
     let diags = audit_cargo_manifest("crates/pm/Cargo.toml", underscore, true);
-    assert!(
-        diags.iter().any(|d| d.kind == CheckKind::BuildTimeConfig
-            && d.message.contains("`[lib] proc_macro = true`")),
-        "underscore proc_macro key must be flagged: {diags:?}"
+    assert_diag(
+        &diags,
+        CheckKind::BuildTimeConfig,
+        "`[lib] proc_macro = true`",
     );
 
     // Both spellings set simultaneously produce two distinct findings.
@@ -947,9 +1030,7 @@ fn r2_underscore_proc_macro_manifest_flagged() {
         "[package]\nname = \"pm\"\n\n[lib]\nproc_macro = false\n\n[lints]\nworkspace = true\n";
     let diags = audit_cargo_manifest("crates/pm/Cargo.toml", disabled, true);
     assert!(
-        !diags
-            .iter()
-            .any(|d| d.kind == CheckKind::BuildTimeConfig && d.message.contains("proc_macro")),
+        !diag_matches(&diags, CheckKind::BuildTimeConfig, "proc_macro"),
         "proc_macro = false must not be flagged: {diags:?}"
     );
 }
@@ -1059,19 +1140,14 @@ fn r2_path_attr_rejects_unsafe_values_and_cfg_attr_redirect() {
     let base = "mod foo {\n    pub fn hello() -> u32 { 1 }\n}\n";
     let head_cfg = "#[cfg_attr(unix, path = \"custom/foo.rs\")]\nmod foo;\n";
     let body = "pub fn hello() -> u32 { 1 }\n";
-    let report = verify_pure_move(
+    let report = pm(
         "crates/demo/src/big.rs",
         base,
         head_cfg,
         &[("crates/demo/src/custom/foo.rs", body)],
     );
     assert!(!report.ok, "{report:?}");
-    assert!(
-        report.violations.iter().any(|v| v
-            .message
-            .contains("conditional module-path hijacks are rejected")),
-        "cfg_attr path redirect must be a violation: {report:?}"
-    );
+    assert_violation(&report, "conditional module-path hijacks are rejected");
 }
 
 #[test]
@@ -1089,7 +1165,7 @@ fn r2_macro_token_trailing_comma_and_spacing_preserved() {
     let _ = m!(x);
 }
 ";
-    let bad_comma = verify_pure_move(
+    let bad_comma = pm(
         "crates/demo/src/big.rs",
         base_comma,
         head,
@@ -1099,13 +1175,7 @@ fn r2_macro_token_trailing_comma_and_spacing_preserved() {
         !bad_comma.ok,
         "macro trailing comma must be preserved: {bad_comma:?}"
     );
-    assert!(
-        bad_comma
-            .violations
-            .iter()
-            .any(|v| v.message.contains("not found verbatim")),
-        "{bad_comma:?}"
-    );
+    assert_violation(&bad_comma, "not found verbatim");
 
     // Identical macro text (trailing comma included) is a valid visibility
     // promotion move.
@@ -1113,7 +1183,7 @@ fn r2_macro_token_trailing_comma_and_spacing_preserved() {
     let _ = m!(x,);
 }
 ";
-    let ok_comma = verify_pure_move(
+    let ok_comma = pm(
         "crates/demo/src/big.rs",
         base_comma,
         head,
@@ -1134,7 +1204,7 @@ fn r2_macro_token_trailing_comma_and_spacing_preserved() {
     let _ = m!(++);
 }
 ";
-    let bad_spacing = verify_pure_move(
+    let bad_spacing = pm(
         "crates/demo/src/big.rs",
         base_spaced,
         head,
@@ -1144,20 +1214,14 @@ fn r2_macro_token_trailing_comma_and_spacing_preserved() {
         !bad_spacing.ok,
         "punct spacing must be preserved: {bad_spacing:?}"
     );
-    assert!(
-        bad_spacing
-            .violations
-            .iter()
-            .any(|v| v.message.contains("not found verbatim")),
-        "{bad_spacing:?}"
-    );
+    assert_violation(&bad_spacing, "not found verbatim");
 
     // The same spaced spelling on both sides is accepted.
     let added_spaced = r"pub(super) fn moved() {
     let _ = m!(+ +);
 }
 ";
-    let ok_spacing = verify_pure_move(
+    let ok_spacing = pm(
         "crates/demo/src/big.rs",
         base_spaced,
         head,
@@ -1213,7 +1277,7 @@ fn r2_externalized_inline_mod_matches_header_inner_and_children() {
     // P1-6 positive: an inline module carrying an outer `#[cfg(test)]`, a
     // non-doc inner attribute, and an out-of-line child declaration is
     // externalized to the exact rustc-resolved file with all three preserved.
-    let report = verify_pure_move(
+    let report = pm(
         "crates/demo/src/big.rs",
         R2_INLINE_BASE,
         R2_INLINE_HEAD,
@@ -1235,20 +1299,14 @@ fn r2_externalized_inline_mod_rejects_header_inner_child_drift() {
     // P1-6 negatives: each preserved layer is independently enforced.
     // (a) Outer header drift: an extra outer attribute on the head decl.
     let head_header_drift = "#[cfg(feature = \"x\")]\n#[cfg(test)]\nmod tests;\n";
-    let report = verify_pure_move(
+    let report = pm(
         "crates/demo/src/big.rs",
         R2_INLINE_BASE,
         head_header_drift,
         &[("crates/demo/src/big/tests.rs", R2_INLINE_TARGET)],
     );
     assert!(!report.ok);
-    assert!(
-        report
-            .violations
-            .iter()
-            .any(|v| v.message.contains("outer header changed")),
-        "outer header drift must be reported: {report:?}"
-    );
+    assert_violation(&report, "outer header changed");
 
     // (b) Inner attribute drift: the target file relaxes a different lint.
     let target_inner_drift = r"
@@ -1260,20 +1318,14 @@ pub fn answer() -> u32 {
     child::value()
 }
 ";
-    let report = verify_pure_move(
+    let report = pm(
         "crates/demo/src/big.rs",
         R2_INLINE_BASE,
         R2_INLINE_HEAD,
         &[("crates/demo/src/big/tests.rs", target_inner_drift)],
     );
     assert!(!report.ok);
-    assert!(
-        report
-            .violations
-            .iter()
-            .any(|v| v.message.contains("inner attributes of externalized")),
-        "inner attr drift must be reported: {report:?}"
-    );
+    assert_violation(&report, "inner attributes of externalized");
 
     // (c) Child declaration drift: the out-of-line `mod child;` is dropped.
     let target_child_drift = r"
@@ -1283,20 +1335,14 @@ pub fn answer() -> u32 {
     child::value()
 }
 ";
-    let report = verify_pure_move(
+    let report = pm(
         "crates/demo/src/big.rs",
         R2_INLINE_BASE,
         R2_INLINE_HEAD,
         &[("crates/demo/src/big/tests.rs", target_child_drift)],
     );
     assert!(!report.ok);
-    assert!(
-        report
-            .violations
-            .iter()
-            .any(|v| v.message.contains("out-of-line child module declaration")),
-        "child mod drift must be reported: {report:?}"
-    );
+    assert_violation(&report, "out-of-line child module declaration");
 }
 
 #[test]
@@ -1321,7 +1367,7 @@ mod platform;
 mod moved;
 ";
     let added = "fn moved() -> u32 {\n    1\n}\n";
-    let report = verify_pure_move(
+    let report = pm(
         "crates/demo/src/lib.rs",
         base,
         head_ok,
@@ -1339,19 +1385,14 @@ mod moved;
 mod platform;
 mod moved;
 ";
-    let bad = verify_pure_move(
+    let bad = pm(
         "crates/demo/src/lib.rs",
         base,
         head_dropped,
         &[("crates/demo/src/moved.rs", added)],
     );
     assert!(!bad.ok);
-    assert!(
-        bad.violations.iter().any(|v| v
-            .message
-            .contains("existing `mod platform;` declaration disappeared")),
-        "{bad:?}"
-    );
+    assert_violation(&bad, "existing `mod platform;` declaration disappeared");
 }
 
 #[test]
@@ -1384,23 +1425,13 @@ fn kept() -> u32 {
     first!()
 }
 ";
-    let bad = verify_pure_move("crates/demo/src/lib.rs", base, head_reordered, &[]);
+    let bad = pm("crates/demo/src/lib.rs", base, head_reordered, &[]);
     assert!(!bad.ok);
-    assert!(
-        bad.violations
-            .iter()
-            .any(|v| v.message.contains("crossed a `macro_rules!` boundary")),
-        "rank crossing must be flagged: {bad:?}"
-    );
+    assert_violation(&bad, "crossed a `macro_rules!` boundary");
 
     // Preserving the original order keeps every rank equal and is clean.
-    let ok = verify_pure_move("crates/demo/src/lib.rs", base, base, &[]);
-    assert!(
-        !ok.violations
-            .iter()
-            .any(|v| v.message.contains("macro_rules! boundary")),
-        "unchanged order must not trip the boundary rule: {ok:?}"
-    );
+    let ok = pm("crates/demo/src/lib.rs", base, base, &[]);
+    assert_no_violation(&ok, "macro_rules! boundary");
 }
 
 #[test]
@@ -1418,9 +1449,7 @@ use std::env::*;
     assert!(diags.iter().all(|d| d.kind == CheckKind::ImpureCoreIo));
     for canonical in ["std::fs", "std::net", "std::process", "std::env"] {
         assert!(
-            diags
-                .iter()
-                .any(|d| d.message.contains("glob import") && d.message.contains(canonical)),
+            diag_contains_all(&diags, &["glob import", canonical]),
             "glob import {canonical} must be flagged: {diags:?}"
         );
     }
@@ -1443,14 +1472,8 @@ mod b {
 "#;
     let diags = audit_core_purity("crates/spawn-core/src/scope_demo.rs", scoped);
     assert_eq!(diags.len(), 2, "per-module alias scoping: {diags:?}");
-    assert!(
-        diags.iter().any(|d| d.message.contains("import `std::fs`")),
-        "{diags:?}"
-    );
-    let path_diags: Vec<_> = diags
-        .iter()
-        .filter(|d| d.message.contains("path `std::fs`"))
-        .collect();
+    assert!(diag_contains(&diags, "import `std::fs`"), "{diags:?}");
+    let path_diags = diags_containing(&diags, "path `std::fs`");
     assert_eq!(path_diags.len(), 1, "only mod a's call resolves: {diags:?}");
     // The flagged call is on the `write_a` line (line 5 of the raw string).
     assert_eq!(path_diags[0].line, 5, "{path_diags:?}");
@@ -1497,13 +1520,11 @@ fn r2_assertion_macro_in_typed_wild_visited_and_index_not_pure() {
     ";
     let diags = audit_rust_tests("crates/spawn-check/tests/regression.rs", taut_index);
     assert!(
-        !diags
-            .iter()
-            .any(|d| d.kind == CheckKind::TautologicalAssertion),
+        !diag_has_kind(&diags, CheckKind::TautologicalAssertion),
         "indexing must not be treated as a pure tautology: {diags:?}"
     );
     assert!(
-        diags.iter().all(|d| d.kind != CheckKind::NoAssertions),
+        !diag_has_kind(&diags, CheckKind::NoAssertions),
         "the assert_ne still counts as a check: {diags:?}"
     );
 }
@@ -1617,13 +1638,7 @@ fn r3_module_table_whitespace_path_and_ambiguous_layout() {
         "crates/demo/src/demo/foo/mod.rs".to_string(),
     ];
     let mod_src = "mod foo;\n";
-    let report = verify_pure_move_with_head_tree(
-        "crates/demo/src/demo.rs",
-        mod_src,
-        mod_src,
-        &[],
-        Some(&tree),
-    );
+    let report = pm_tree("crates/demo/src/demo.rs", mod_src, mod_src, &[], &tree);
     assert!(!report.ok, "scoped ambiguous layout must fail: {report:?}");
     let amb = report
         .violations
@@ -1644,18 +1659,9 @@ fn r3_module_table_whitespace_path_and_ambiguous_layout() {
         "crates/demo/src/demo/foo/mod.rs".to_string(),
     ];
     let kept = "pub fn kept() -> u32 { 1 }\n";
-    let unrelated = verify_pure_move_with_head_tree(
-        "crates/demo/src/lib.rs",
-        kept,
-        kept,
-        &[],
-        Some(&unrelated_tree),
-    );
+    let unrelated = pm_tree("crates/demo/src/lib.rs", kept, kept, &[], &unrelated_tree);
     assert!(
-        unrelated
-            .violations
-            .iter()
-            .all(|v| !v.message.contains("ambiguous module layout")),
+        !viol_contains(&unrelated, "ambiguous module layout"),
         "unrelated sibling pair must not be ambiguous for lib.rs: {unrelated:?}"
     );
 }
@@ -1675,7 +1681,7 @@ fn r3_single_element_tuple_trailing_comma_is_significant() {
     return (x);
 }
 ";
-    let bad_return = verify_pure_move(
+    let bad_return = pm(
         "crates/demo/src/big.rs",
         base_return,
         head,
@@ -1685,13 +1691,7 @@ fn r3_single_element_tuple_trailing_comma_is_significant() {
         !bad_return.ok,
         "tuple comma must be significant: {bad_return:?}"
     );
-    assert!(
-        bad_return
-            .violations
-            .iter()
-            .any(|v| v.message.contains("not found verbatim")),
-        "{bad_return:?}"
-    );
+    assert_violation(&bad_return, "not found verbatim");
 
     // The same distinction holds for `break` inside a loop.
     let base_break = r"fn moved() {
@@ -1708,7 +1708,7 @@ fn r3_single_element_tuple_trailing_comma_is_significant() {
     };
 }
 ";
-    let bad_break = verify_pure_move(
+    let bad_break = pm(
         "crates/demo/src/big.rs",
         base_break,
         head,
@@ -1718,13 +1718,7 @@ fn r3_single_element_tuple_trailing_comma_is_significant() {
         !bad_break.ok,
         "break tuple comma must be significant: {bad_break:?}"
     );
-    assert!(
-        bad_break
-            .violations
-            .iter()
-            .any(|v| v.message.contains("not found verbatim")),
-        "{bad_break:?}"
-    );
+    assert_violation(&bad_break, "not found verbatim");
 
     // Identical 1-element tuple spelling (comma preserved) plus the allowed
     // `pub(super)` promotion is a clean move.
@@ -1733,7 +1727,7 @@ fn r3_single_element_tuple_trailing_comma_is_significant() {
     return (x,);
 }
 ";
-    let ok_one = verify_pure_move(
+    let ok_one = pm(
         "crates/demo/src/big.rs",
         base_return,
         head,
@@ -1756,7 +1750,7 @@ fn r3_single_element_tuple_trailing_comma_is_significant() {
     return (x, y,);
 }
 ";
-    let ok_multi = verify_pure_move(
+    let ok_multi = pm(
         "crates/demo/src/big.rs",
         base_multi,
         head,
@@ -1776,22 +1770,17 @@ fn r3_macro_rules_matcher_trailing_comma_is_injective() {
     let head = "mod m;\n";
     let base_rules = "macro_rules! m { ($x:expr,) => { $x }; }\n";
     let target_no_comma = "macro_rules! m { ($x:expr) => { $x }; }\n";
-    let bad = verify_pure_move(
+    let bad = pm(
         "crates/demo/src/big.rs",
         base_rules,
         head,
         &[("crates/demo/src/big/m.rs", target_no_comma)],
     );
     assert!(!bad.ok, "macro matcher comma must be preserved: {bad:?}");
-    assert!(
-        bad.violations
-            .iter()
-            .any(|v| v.message.contains("not found verbatim")),
-        "{bad:?}"
-    );
+    assert_violation(&bad, "not found verbatim");
 
     let target_same = "macro_rules! m { ($x:expr,) => { $x }; }\n";
-    let ok = verify_pure_move(
+    let ok = pm(
         "crates/demo/src/big.rs",
         base_rules,
         head,
@@ -1822,7 +1811,7 @@ fn answer_works() {
     assert_eq!(answer(), 42);
 }
 ";
-    let ok = verify_pure_move(
+    let ok = pm(
         "crates/demo/src/big.rs",
         base,
         head,
@@ -1839,19 +1828,14 @@ fn answer_works() {
     assert_eq!(answer(), 42);
 }
 ";
-    let bad = verify_pure_move(
+    let bad = pm(
         "crates/demo/src/big.rs",
         base,
         head,
         &[("crates/demo/src/big/tests.rs", mutated_target)],
     );
     assert!(!bad.ok, "mutated inline use must fail: {bad:?}");
-    assert!(
-        bad.violations.iter().any(|v| v
-            .message
-            .contains("tokens of moved `mod tests` do not match")),
-        "{bad:?}"
-    );
+    assert_violation(&bad, "tokens of moved `mod tests` do not match");
 }
 
 #[test]
@@ -1879,18 +1863,16 @@ fn answer_works() {
     assert_eq!(answer(), 42);
 }
 ";
-    let extra = verify_pure_move(
+    let extra = pm(
         "crates/demo/src/big.rs",
         base_tests,
         head_tests,
         &[("crates/demo/src/big/tests.rs", target_extra_child)],
     );
     assert!(!extra.ok, "an extra child mod must be rejected: {extra:?}");
-    assert!(
-        extra.violations.iter().any(|v| v
-            .message
-            .contains("extra out-of-line child module declaration `mod extra;`")),
-        "{extra:?}"
+    assert_violation(
+        &extra,
+        "extra out-of-line child module declaration `mod extra;`",
     );
 
     // Redirecting the extracted `mod foo` to `src/other/qux.rs` via an exact
@@ -1914,7 +1896,7 @@ pub fn inside() -> u32 {
     bar::value()
 }
 ";
-    let drifted = verify_pure_move(
+    let drifted = pm(
         "crates/demo/src/big.rs",
         base_foo,
         head_foo_redirect,
@@ -1962,7 +1944,7 @@ mod sub {
 ";
     let head = "mod sub;\n";
     let target = "fn dup() -> u32 {\n    1\n}\n";
-    let report = verify_pure_move(
+    let report = pm(
         "crates/demo/src/big.rs",
         base,
         head,
@@ -1973,9 +1955,7 @@ mod sub {
         "double consumption must be impossible: {report:?}"
     );
     assert!(
-        report.violations.iter().any(|v| v
-            .message
-            .contains("removed item `fn dup` not found verbatim")),
+        viol_contains(&report, "removed item `fn dup` not found verbatim"),
         "the unclaimed top-level dup must be reported: {report:?}"
     );
     assert_eq!(
@@ -1998,12 +1978,12 @@ fn r3_added_file_must_be_reachable_from_head_module_tree() {
         "src/connected.rs".to_string(),
         "src/orphan.rs".to_string(),
     ];
-    let orphan = verify_pure_move_with_head_tree(
+    let orphan = pm_tree(
         "src/lib.rs",
         base,
         "mod connected;\n",
         &[("src/orphan.rs", orphan_src)],
-        Some(&orphan_tree),
+        &orphan_tree,
     );
     assert!(
         !orphan.ok,
@@ -2021,12 +2001,12 @@ fn r3_added_file_must_be_reachable_from_head_module_tree() {
 
     // Connected variant: `mod orphan;` resolves exactly to `src/orphan.rs`.
     let connected_tree: Vec<String> = vec!["src/lib.rs".to_string(), "src/orphan.rs".to_string()];
-    let connected = verify_pure_move_with_head_tree(
+    let connected = pm_tree(
         "src/lib.rs",
         base,
         "mod orphan;\n",
         &[("src/orphan.rs", orphan_src)],
-        Some(&connected_tree),
+        &connected_tree,
     );
     assert!(
         connected.ok,
@@ -2058,7 +2038,7 @@ macro_rules! bar {
     () => { 1 };
 }
 ";
-    let crossed = verify_pure_move(
+    let crossed = pm(
         "crates/demo/src/big.rs",
         base,
         head_crossed,
@@ -2069,9 +2049,10 @@ macro_rules! bar {
         "crossing a macro boundary must fail: {crossed:?}"
     );
     assert!(
-        crossed.violations.iter().any(|v| v
-            .message
-            .contains("inline module `foo` crossed a `macro_rules!` boundary")),
+        viol_contains(
+            &crossed,
+            "inline module `foo` crossed a `macro_rules!` boundary"
+        ),
         "inline-module boundary crossing must name foo: {crossed:?}"
     );
 
@@ -2082,7 +2063,7 @@ macro_rules! bar {
 
 mod foo;
 ";
-    let ordered = verify_pure_move(
+    let ordered = pm(
         "crates/demo/src/big.rs",
         base,
         head_ordered,
@@ -2129,24 +2110,20 @@ macro_rules! second {
     () => { 2 };
 }
 ";
-    let bad = verify_pure_move("crates/demo/src/lib.rs", base, head_reordered, &[]);
+    let bad = pm("crates/demo/src/lib.rs", base, head_reordered, &[]);
     assert!(
         !bad.ok,
         "duplicate reorder across a boundary must fail: {bad:?}"
     );
     assert!(
-        bad.violations.iter().any(|v| v
-            .message
-            .contains("item `fn dup` crossed a `macro_rules!` boundary")),
+        viol_contains(&bad, "item `fn dup` crossed a `macro_rules!` boundary"),
         "the duplicate item crossing must be labeled: {bad:?}"
     );
 
     // Unchanged order pairs every slot at the same rank and is clean.
-    let ok = verify_pure_move("crates/demo/src/lib.rs", base, base, &[]);
+    let ok = pm("crates/demo/src/lib.rs", base, base, &[]);
     assert!(
-        !ok.violations
-            .iter()
-            .any(|v| v.message.contains("macro_rules! boundary")),
+        !viol_contains(&ok, "macro_rules! boundary"),
         "unchanged duplicate order must not trip the rule: {ok:?}"
     );
 }
@@ -2292,7 +2269,7 @@ fn moved() -> u32 {
     let added = "fn moved() -> u32 {\n    1\n}\n";
 
     let head_one = "#[cfg(test)]\nmod m;\nmod moved;\n";
-    let bad = verify_pure_move(
+    let bad = pm(
         "crates/demo/src/lib.rs",
         base_two,
         head_one,
@@ -2302,18 +2279,13 @@ fn moved() -> u32 {
         !bad.ok,
         "duplicate mod decl against one slot must fail: {bad:?}"
     );
-    assert!(
-        bad.violations.iter().any(|v| v
-            .message
-            .contains("existing `mod m;` declaration disappeared")),
-        "{bad:?}"
-    );
+    assert_violation(&bad, "existing `mod m;` declaration disappeared");
     assert_eq!(bad.moved_items, 1, "the fn move still matches: {bad:?}");
 
     // Two head slots for the two identical declarations plus the moved stub
     // is a clean split.
     let head_two = "#[cfg(test)]\nmod m;\n\n#[cfg(test)]\nmod m;\n\nmod moved;\n";
-    let ok = verify_pure_move(
+    let ok = pm(
         "crates/demo/src/lib.rs",
         base_two,
         head_two,
@@ -2336,19 +2308,14 @@ fn r3_forbid_unsafe_code_requires_exact_unqualified_paths() {
     ];
     for decoy in decoys {
         let diags = audit_rust_lints("crates/demo/src/lib.rs", decoy, LintAuditMode::Root);
-        let missing: Vec<_> = diags
-            .iter()
-            .filter(|d| d.kind == CheckKind::MissingForbidUnsafe)
-            .collect();
+        let missing = diags_of_kind(&diags, CheckKind::MissingForbidUnsafe);
         assert_eq!(
             missing.len(),
             1,
             "decoy must not satisfy the marker: {decoy:?} -> {diags:?}"
         );
         assert!(
-            diags
-                .iter()
-                .all(|d| d.kind != CheckKind::DisallowedCrateAllow),
+            !diag_has_kind(&diags, CheckKind::DisallowedCrateAllow),
             "a `forbid` decoy is not an allow relaxation: {diags:?}"
         );
     }
@@ -2430,14 +2397,8 @@ pub fn write_it() {
         direct_rename,
     );
     assert_eq!(diags.len(), 2, "renamed fs import + call: {diags:?}");
-    assert!(
-        diags.iter().any(|d| d.message.contains("import `std::fs`")),
-        "{diags:?}"
-    );
-    assert!(
-        diags.iter().any(|d| d.message.contains("path `std::fs`")),
-        "{diags:?}"
-    );
+    assert!(diag_contains(&diags, "import `std::fs`"), "{diags:?}");
+    assert!(diag_contains(&diags, "path `std::fs`"), "{diags:?}");
 }
 
 #[test]
@@ -2451,10 +2412,7 @@ fn r3_cfg_unix_empty() {}
 fn r3_cfg_qualified_empty() {}
 ";
     let diags = audit_rust_tests("crates/spawn-check/tests/r3_cfg_attr.rs", cfg_attrs);
-    let empty_bodies: Vec<_> = diags
-        .iter()
-        .filter(|d| d.kind == CheckKind::EmptyTestBody)
-        .collect();
+    let empty_bodies = diags_of_kind(&diags, CheckKind::EmptyTestBody);
     assert_eq!(
         empty_bodies.len(),
         2,
@@ -2473,7 +2431,7 @@ fn r3_cfg_qualified_empty() {}
         "{diags:?}"
     );
     assert!(
-        diags.iter().all(|d| d.kind != CheckKind::ParseError),
+        !diag_has_kind(&diags, CheckKind::ParseError),
         "cfg_attr payloads must parse: {diags:?}"
     );
 
@@ -2492,29 +2450,20 @@ fn r3_uncalled_block_closure() {
 ";
     let diags = audit_rust_tests("crates/spawn-check/tests/r3_closure.rs", uncalled);
     assert_eq!(
-        diags
-            .iter()
-            .filter(|d| d.kind == CheckKind::NoAssertions)
-            .count(),
+        diags_of_kind(&diags, CheckKind::NoAssertions).len(),
         2,
         "uncalled closures contribute zero checks: {diags:?}"
     );
     assert!(
-        diags
-            .iter()
-            .all(|d| d.kind != CheckKind::TautologicalAssertion),
+        !diag_has_kind(&diags, CheckKind::TautologicalAssertion),
         "asserts inside uncalled closures are not live checks: {diags:?}"
     );
     assert!(
-        diags
-            .iter()
-            .any(|d| d.message.contains("r3_uncalled_expr_closure")),
+        diag_contains(&diags, "r3_uncalled_expr_closure"),
         "NoAssertions must name the expression-closure test: {diags:?}"
     );
     assert!(
-        diags
-            .iter()
-            .any(|d| d.message.contains("r3_uncalled_block_closure")),
+        diag_contains(&diags, "r3_uncalled_block_closure"),
         "NoAssertions must name the block-closure test: {diags:?}"
     );
 
@@ -2743,7 +2692,7 @@ pub fn inside() -> u32 {
     bar::value()
 }
 "#;
-    let report = verify_pure_move(
+    let report = pm(
         "crates/demo/src/big.rs",
         base,
         "mod foo;\n",
@@ -2795,7 +2744,7 @@ fn r4_p1_4_nested_inline_tree_recursion_drift_and_positive() {
 
     // Positive: plain `mod foo;` extraction to the conventional `big/foo.rs`
     // keeps every nested virtual path identical.
-    let ok = verify_pure_move(
+    let ok = pm(
         "crates/demo/src/big.rs",
         nested_base,
         "mod foo;\n",
@@ -2807,7 +2756,7 @@ fn r4_p1_4_nested_inline_tree_recursion_drift_and_positive() {
     // Negative: redirecting the extracted foo to `big/foo_extracted.rs`
     // shifts the nested `leaf` child resolution.
     let head_redirect = "#[path = \"big/foo_extracted.rs\"]\nmod foo;\n";
-    let drifted = verify_pure_move(
+    let drifted = pm(
         "crates/demo/src/big.rs",
         nested_base,
         head_redirect,
@@ -2854,14 +2803,7 @@ fn r4_p1_5_cfg_false_predicates_break_live_reachability() {
         "#[cfg(false)]\nmod moved;\n",
         "#[cfg(all(not(true)))]\nmod moved;\n",
     ] {
-        let report = verify_pure_move_with_context(
-            "src/lib.rs",
-            base,
-            gated_head,
-            &added,
-            Some(&tree),
-            None,
-        );
+        let report = pm_tree("src/lib.rs", base, gated_head, &added, &tree);
         assert!(!report.ok, "provably-false cfg mod must fail: {report:?}");
         assert!(
             r4_has_message(&report, "not reachable from the head module tree"),
@@ -2877,14 +2819,7 @@ fn r4_p1_5_cfg_false_predicates_break_live_reachability() {
     }
 
     // A plain cfg-free declaration reaches the added file and passes.
-    let connected = verify_pure_move_with_context(
-        "src/lib.rs",
-        base,
-        "mod moved;\n",
-        &added,
-        Some(&tree),
-        None,
-    );
+    let connected = pm_tree("src/lib.rs", base, "mod moved;\n", &added, &tree);
     assert!(connected.ok, "plain mod move must pass: {connected:?}");
     assert_eq!(connected.moved_items, 1);
 }
@@ -2900,13 +2835,12 @@ fn r4_p1_5_new_mod_activation_gate() {
         "src/moved.rs".to_string(),
         "src/surprise.rs".to_string(),
     ];
-    let report = verify_pure_move_with_context(
+    let report = pm_tree(
         "src/lib.rs",
         base,
         "mod moved;\n\nmod surprise;\n",
         &[("src/moved.rs", target)],
-        Some(&tree),
-        None,
+        &tree,
     );
     assert!(
         !report.ok,
@@ -2931,13 +2865,12 @@ fn r4_p1_5_cfg_test_gated_move_breaks_unconditional_reachability() {
     let base = "fn moved() -> u32 { 7 }\n";
     let target = "fn moved() -> u32 {\n    7\n}\n";
     let tree: Vec<String> = vec!["src/lib.rs".to_string(), "src/gated.rs".to_string()];
-    let report = verify_pure_move_with_context(
+    let report = pm_tree(
         "src/lib.rs",
         base,
         "#[cfg(test)]\nmod gated;\n",
         &[("src/gated.rs", target)],
-        Some(&tree),
-        None,
+        &tree,
     );
     assert!(!report.ok, "cfg(test)-gated move must fail: {report:?}");
     assert!(
@@ -2962,13 +2895,12 @@ fn r4_p1_6_root_rank_gate_for_ordinary_moved_body() {
     let added = [("crates/demo/src/moved.rs", target)];
 
     let crossed_head = format!("mod moved;\n\n{rule}");
-    let crossed = verify_pure_move_with_context(
+    let crossed = pm_tree(
         "crates/demo/src/lib.rs",
         &base,
         &crossed_head,
         &added,
-        Some(&tree),
-        None,
+        &tree,
     );
     assert!(!crossed.ok, "crossed root rank must fail: {crossed:?}");
     // Codex High R7 P1-5: the no-co-moved branch now compares the head root
@@ -2990,31 +2922,28 @@ fn r4_p1_6_root_rank_gate_for_ordinary_moved_body() {
         rank_violation.message.contains("fn moved"),
         "the moved item must be labeled: {rank_violation:?}"
     );
-    assert!(
-        crossed.violations.iter().any(|v| v
-            .message
-            .contains("macro-scope chain across intermediate modules")),
-        "the cumulative rank equation must also reject the crossed order: {crossed:?}"
-    );
+    assert_violation(&crossed, "macro-scope chain across intermediate modules");
 
     let ordered_head = format!("{rule}\nmod moved;\n");
-    let ordered = verify_pure_move_with_context(
+    let ordered = pm_tree(
         "crates/demo/src/lib.rs",
         &base,
         &ordered_head,
         &added,
-        Some(&tree),
-        None,
+        &tree,
     );
     assert!(ordered.ok, "same-order root rank must pass: {ordered:?}");
     assert_eq!(ordered.moved_items, 1);
 }
 
-#[test]
-fn r4_p1_6_co_moved_rules_constant_delta() {
-    // P1-6: when macro_rules definitions move together with ordinary bodies,
-    // the cand_rank - base_rank delta must be constant across the whole group.
-    let base = r"macro_rules! keep_rule {
+/// Shared verbatim base fixture for the co-moved-rank group exercised by both
+/// `r4_p1_6_co_moved_rules_constant_delta` (R4 P1-6 constant delta) and
+/// `r5_p1_8_co_moved_group_retained_rank_containment` (R5 P1-8 retained rank).
+/// The retained `keep_rule` stays in the head while `moved_rule`,
+/// `moved_rule2`, `first` and `second` move into
+/// `crates/demo/src/moved.rs`. Hoisting the duplicated raw literal to one
+/// const changes no fixture byte.
+const CO_MOVED_RANK_BASE: &str = r"macro_rules! keep_rule {
     () => { 0 };
 }
 
@@ -3034,20 +2963,11 @@ fn second() -> u32 {
     2
 }
 ";
-    let head = r"macro_rules! keep_rule {
-    () => { 0 };
-}
 
-mod moved;
-";
-    let tree: Vec<String> = vec![
-        "crates/demo/src/lib.rs".to_string(),
-        "crates/demo/src/moved.rs".to_string(),
-    ];
-
-    // Positive: target preserves the base group order; every pair shifts by -1
-    // because `keep_rule` stayed in the head.
-    let ordered_target = r"macro_rules! moved_rule {
+/// Shared verbatim ordered moved-target fixture for the same two tests: the
+/// rules precede the ordinary bodies in the base group order, so the co-moved
+/// group keeps a constant `cand_rank - base_rank` delta of -1.
+const CO_MOVED_RANK_ORDERED_TARGET: &str = r"macro_rules! moved_rule {
     () => { 1 };
 }
 
@@ -3063,13 +2983,37 @@ fn second() -> u32 {
     2
 }
 ";
-    let ok = verify_pure_move_with_context(
+
+/// Shared verbatim head for R4 P1-6 (`let head`) and R5 P1-8
+/// (`let ordered_head`): the retained `keep_rule` precedes the `mod moved;`
+/// edge, so root rank 1 contains every moved pair's retained rank 1.
+const CO_MOVED_RANK_ORDERED_HEAD: &str = r"macro_rules! keep_rule {
+    () => { 0 };
+}
+
+mod moved;
+";
+
+#[test]
+fn r4_p1_6_co_moved_rules_constant_delta() {
+    // P1-6: when macro_rules definitions move together with ordinary bodies,
+    // the cand_rank - base_rank delta must be constant across the whole group.
+    let base = CO_MOVED_RANK_BASE;
+    let head = CO_MOVED_RANK_ORDERED_HEAD;
+    let tree: Vec<String> = vec![
+        "crates/demo/src/lib.rs".to_string(),
+        "crates/demo/src/moved.rs".to_string(),
+    ];
+
+    // Positive: target preserves the base group order; every pair shifts by -1
+    // because `keep_rule` stayed in the head.
+    let ordered_target = CO_MOVED_RANK_ORDERED_TARGET;
+    let ok = pm_tree(
         "crates/demo/src/lib.rs",
         base,
         head,
         &[("crates/demo/src/moved.rs", ordered_target)],
-        Some(&tree),
-        None,
+        &tree,
     );
     assert!(ok.ok, "constant-delta co-moved group must pass: {ok:?}");
     assert_eq!(ok.moved_items, 4);
@@ -3092,35 +3036,27 @@ macro_rules! moved_rule2 {
     () => { 2 };
 }
 ";
-    let bad = verify_pure_move_with_context(
+    let bad = pm_tree(
         "crates/demo/src/lib.rs",
         base,
         head,
         &[("crates/demo/src/moved.rs", reordered_target)],
-        Some(&tree),
-        None,
+        &tree,
     );
     assert!(!bad.ok, "interleaved co-moved group must fail: {bad:?}");
-    let delta_violations: Vec<_> = bad
-        .violations
-        .iter()
-        .filter(|v| v.message.contains("co-moved group preserves delta -1"))
-        .collect();
+    let delta_violations = viols_containing(&bad, "co-moved group preserves delta -1");
     assert_eq!(
         delta_violations.len(),
         2,
         "fn first and fn second both break the constant delta: {bad:?}"
     );
+    let delta_labels = viol_messages_joined(&bad, "co-moved group preserves delta -1");
     assert!(
-        delta_violations
-            .iter()
-            .any(|v| v.message.contains("`fn first`")),
+        delta_labels.contains("`fn first`"),
         "first must be named: {bad:?}"
     );
     assert!(
-        delta_violations
-            .iter()
-            .any(|v| v.message.contains("`fn second`")),
+        delta_labels.contains("`fn second`"),
         "second must be named: {bad:?}"
     );
 }
@@ -3154,7 +3090,7 @@ pub fn inside() -> u32 {
     bar::value()
 }
 ";
-    let crossed = verify_pure_move(
+    let crossed = pm(
         "crates/demo/src/big.rs",
         base,
         head,
@@ -3181,7 +3117,7 @@ pub fn inside() -> u32 {
     bar::value()
 }
 ";
-    let ordered = verify_pure_move(
+    let ordered = pm(
         "crates/demo/src/big.rs",
         base,
         head,
@@ -3203,23 +3139,20 @@ fn r4_p1_7_joint_punct_spacing_in_macro_args() {
     let _ = m!(arm = > 1);
 }
 ";
-    let bad = verify_pure_move(
+    let bad = pm(
         "crates/demo/src/big.rs",
         base,
         head,
         &[("crates/demo/src/big/moved.rs", spaced_target)],
     );
     assert!(!bad.ok, "spaced `= >` must not match joint `=>`: {bad:?}");
-    assert!(
-        r4_has_message(&bad, "not found verbatim"),
-        "the moved body must be reported missing: {bad:?}"
-    );
+    assert_violation(&bad, "not found verbatim");
 
     let joint_target = r"pub(super) fn moved() {
     let _ = m!(arm => 1);
 }
 ";
-    let ok = verify_pure_move(
+    let ok = pm(
         "crates/demo/src/big.rs",
         base,
         head,
@@ -3239,7 +3172,7 @@ fn r4_p1_8_include_str_parent_shift() {
     let moved_body =
         "pub(super) fn load_data() -> &'static str {\n    include_str!(\"data.txt\")\n}\n";
 
-    let shifted = verify_pure_move(
+    let shifted = pm(
         "crates/demo/src/lib.rs",
         base,
         head,
@@ -3258,7 +3191,7 @@ fn r4_p1_8_include_str_parent_shift() {
         "parent transition must be shown: {include_violation:?}"
     );
 
-    let same_parent = verify_pure_move(
+    let same_parent = pm(
         "crates/demo/src/lib.rs",
         base,
         head,
@@ -3286,13 +3219,12 @@ fn r4_p2_1_added_file_mod_decl_ambiguity_scoped() {
         "src/moved/helper.rs".to_string(),
         "src/moved/helper/mod.rs".to_string(),
     ];
-    let bad = verify_pure_move_with_context(
+    let bad = pm_tree(
         "src/lib.rs",
         base,
         "mod moved;\n",
         &[("src/moved.rs", moved_with_helper)],
-        Some(&ambiguous_tree),
-        None,
+        &ambiguous_tree,
     );
     assert!(!bad.ok, "scoped ambiguity must fail: {bad:?}");
     let ambiguity = bad
@@ -3326,7 +3258,7 @@ fn r4_p2_1_added_file_mod_decl_ambiguity_scoped() {
         "src/other/helper.rs".to_string(),
         "src/other/helper/mod.rs".to_string(),
     ];
-    let ok = verify_pure_move_with_context(
+    let ok = pm_tree(
         "src/lib.rs",
         base_with_helper,
         "mod moved;\n",
@@ -3334,8 +3266,7 @@ fn r4_p2_1_added_file_mod_decl_ambiguity_scoped() {
             ("src/moved.rs", moved_with_helper),
             ("src/moved/helper.rs", helper_file),
         ],
-        Some(&scoped_tree),
-        None,
+        &scoped_tree,
     );
     assert!(
         ok.ok,
@@ -3361,7 +3292,7 @@ fn r4_p2_2_visibility_strict_matrix() {
     for (base_vis, cand_vis, expect_ok) in cases {
         let base = format!("{base_vis}fn moved() -> u32 {{ 1 }}\n");
         let target = format!("{cand_vis}fn moved() -> u32 {{ 1 }}\n");
-        let report = verify_pure_move(
+        let report = pm(
             "crates/demo/src/lib.rs",
             &base,
             "mod moved;\n",
@@ -3391,27 +3322,18 @@ fn r4_p2_3_package_build_bool_flag() {
     // string; `build = false` is the explicit opt-out and stays clean.
     let build_true = "[package]\nname = \"rogue\"\nversion = \"0.1.0\"\nbuild = true\n";
     let diags = audit_cargo_manifest("crates/rogue/Cargo.toml", build_true, false);
-    assert!(
-        diags
-            .iter()
-            .any(|d| d.kind == CheckKind::BuildTimeConfig
-                && d.message.contains("package.build = true")),
-        "build = true must be flagged: {diags:?}"
-    );
+    assert_diag(&diags, CheckKind::BuildTimeConfig, "package.build = true");
 
     let build_false = "[package]\nname = \"rogue\"\nversion = \"0.1.0\"\nbuild = false\n";
     let diags = audit_cargo_manifest("crates/rogue/Cargo.toml", build_false, false);
-    assert!(
-        !diags.iter().any(|d| d.kind == CheckKind::BuildTimeConfig),
-        "build = false must be permitted: {diags:?}"
-    );
+    assert_no_diag_kind(&diags, CheckKind::BuildTimeConfig);
 
     let build_script = "[package]\nname = \"rogue\"\nversion = \"0.1.0\"\nbuild = \"build.rs\"\n";
     let diags = audit_cargo_manifest("crates/rogue/Cargo.toml", build_script, false);
-    assert!(
-        diags.iter().any(|d| d.kind == CheckKind::BuildTimeConfig
-            && d.message.contains("package.build = \"build.rs\"")),
-        "build script string must be flagged: {diags:?}"
+    assert_diag(
+        &diags,
+        CheckKind::BuildTimeConfig,
+        "package.build = \"build.rs\"",
     );
 }
 
@@ -3421,29 +3343,17 @@ fn r4_p2_4_alias_fixed_point_reversed_chain_and_block_scoping() {
     // order, and block-local `use` bindings never leak to later statements.
     let reversed = "use s::fs as myfs;\nuse std as s;\npub fn do_it() {\n    let _ = myfs::read_to_string(\"x\");\n}\n";
     let diags = audit_core_purity("crates/spawn-core/src/r4_reversed_chain.rs", reversed);
-    let io: Vec<_> = diags
-        .iter()
-        .filter(|d| d.kind == CheckKind::ImpureCoreIo)
-        .collect();
+    let io = diags_of_kind(&diags, CheckKind::ImpureCoreIo);
     assert_eq!(io.len(), 2, "reversed chain import + call: {diags:?}");
     let mut lines: Vec<usize> = io.iter().map(|d| d.line).collect();
     lines.sort_unstable();
     assert_eq!(lines, vec![1, 4], "diagnostic lines: {diags:?}");
-    assert!(
-        io.iter().any(|d| d.message.contains("import `std::fs`")),
-        "reversed-chain import must canonicalize: {diags:?}"
-    );
-    assert!(
-        io.iter().any(|d| d.message.contains("path `std::fs`")),
-        "reversed-chain call must canonicalize: {diags:?}"
-    );
+    assert_diag(&diags, CheckKind::ImpureCoreIo, "import `std::fs`");
+    assert_diag(&diags, CheckKind::ImpureCoreIo, "path `std::fs`");
 
     let block_scoped = "pub fn outer() {\n    {\n        use std::fs as localfs;\n        let _ = localfs::read_to_string(\"a\");\n    }\n    let _ = localfs::read_to_string(\"b\");\n}\n";
     let diags = audit_core_purity("crates/spawn-core/src/r4_block_scope.rs", block_scoped);
-    let io: Vec<_> = diags
-        .iter()
-        .filter(|d| d.kind == CheckKind::ImpureCoreIo)
-        .collect();
+    let io = diags_of_kind(&diags, CheckKind::ImpureCoreIo);
     assert_eq!(io.len(), 2, "block import + inner call only: {diags:?}");
     let mut lines: Vec<usize> = io.iter().map(|d| d.line).collect();
     lines.sort_unstable();
@@ -3497,10 +3407,7 @@ fn r4_uncalled_named_closure() {
 }
 ";
     let diags = audit_rust_tests("crates/spawn-check/tests/r4_uncalled.rs", uncalled);
-    let no_assertions: Vec<_> = diags
-        .iter()
-        .filter(|d| d.kind == CheckKind::NoAssertions)
-        .collect();
+    let no_assertions = r5_no_assertions(&diags);
     assert_eq!(no_assertions.len(), 1, "one NoAssertions: {diags:?}");
     assert!(
         no_assertions[0]
@@ -3508,12 +3415,7 @@ fn r4_uncalled_named_closure() {
             .contains("r4_uncalled_named_closure"),
         "the test name must be reported: {diags:?}"
     );
-    assert!(
-        !diags
-            .iter()
-            .any(|d| d.kind == CheckKind::TautologicalAssertion),
-        "closure body is not walked while uninvoked: {diags:?}"
-    );
+    assert_no_diag_kind(&diags, CheckKind::TautologicalAssertion);
 }
 
 #[test]
@@ -3523,10 +3425,7 @@ fn r4_p2_6_list_cfg_attr_tokio_test_discovered() {
     let source = "#[cfg_attr(feature = \"runtime\", tokio::test(flavor = \"current_thread\"))]\n\
                   fn r4_cfg_attr_tokio_empty() {}\n";
     let diags = audit_rust_tests("crates/spawn-check/tests/r4_cfg_list.rs", source);
-    let empty: Vec<_> = diags
-        .iter()
-        .filter(|d| d.kind == CheckKind::EmptyTestBody)
-        .collect();
+    let empty = diags_of_kind(&diags, CheckKind::EmptyTestBody);
     assert_eq!(
         empty.len(),
         1,
@@ -3536,10 +3435,7 @@ fn r4_p2_6_list_cfg_attr_tokio_test_discovered() {
         empty[0].message.contains("r4_cfg_attr_tokio_empty"),
         "empty-body diagnostic must name the fn: {diags:?}"
     );
-    assert!(
-        !diags.iter().any(|d| d.kind == CheckKind::ParseError),
-        "the cfg_attr payload must parse: {diags:?}"
-    );
+    assert_no_diag_kind(&diags, CheckKind::ParseError);
 }
 
 #[test]
@@ -3804,6 +3700,22 @@ fn r5_no_assertions(diags: &[spawn_check::Diagnostic]) -> Vec<&spawn_check::Diag
         .iter()
         .filter(|d| d.kind == CheckKind::NoAssertions)
         .collect()
+}
+
+/// Write `content` to `rel` inside the RAII temp tree `ws`, read the bytes
+/// back from disk (the ratchet keys on the on-disk forward-slash path), and
+/// run the ratcheted core-purity audit. Shared write/read/audit scaffold for
+/// the R5 P2-1 cap/unverified arms and the R6 P2-3 attestation arms; the
+/// read panic names the fixture path.
+fn r5_ratchet_file(
+    ws: &R5TempDir,
+    rel: &str,
+    content: &str,
+) -> (Vec<spawn_check::Diagnostic>, usize) {
+    let path = ws.write(rel, content);
+    let source = std::fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("read ratchet fixture {rel}: {err}"));
+    audit_core_purity_ratcheted(&path.to_string_lossy().replace('\\', "/"), &source)
 }
 
 #[test]
@@ -4102,17 +4014,8 @@ fn r5_p1_5_nested_inline_cfg_stack_accumulates() {
         !bad.ok,
         "over-constrained cumulative route must fail: {bad:?}"
     );
-    assert!(
-        r4_has_message(&bad, "no live module route"),
-        "expected cumulative cfg subset violation: {bad:?}"
-    );
-    assert!(
-        bad.violations
-            .iter()
-            .any(|v| v.message.contains("observed route cfg sets")
-                && v.message.contains("feature = ")),
-        "the observed cumulative route set must name the extra feature atom: {bad:?}"
-    );
+    assert_violation(&bad, "no live module route");
+    assert_violation_all(&bad, &["observed route cfg sets", "feature = "]);
 }
 
 #[test]
@@ -4157,42 +4060,8 @@ fn r5_p1_7_dual_distinct_routes_same_added_file_fails() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn r5_p1_8_co_moved_group_retained_rank_containment() {
-    let base = r"macro_rules! keep_rule {
-    () => { 0 };
-}
-
-macro_rules! moved_rule {
-    () => { 1 };
-}
-
-fn first() -> u32 {
-    1
-}
-
-macro_rules! moved_rule2 {
-    () => { 2 };
-}
-
-fn second() -> u32 {
-    2
-}
-";
-    let ordered_target = r"macro_rules! moved_rule {
-    () => { 1 };
-}
-
-fn first() -> u32 {
-    1
-}
-
-macro_rules! moved_rule2 {
-    () => { 2 };
-}
-
-fn second() -> u32 {
-    2
-}
-";
+    let base = CO_MOVED_RANK_BASE;
+    let ordered_target = CO_MOVED_RANK_ORDERED_TARGET;
     let tree: Vec<String> = vec![
         "crates/demo/src/lib.rs".to_string(),
         "crates/demo/src/moved.rs".to_string(),
@@ -4203,33 +4072,18 @@ fn second() -> u32 {
     // head root rank is 0 while every moved pair counts one retained macro
     // before it (retained rank 1).
     let crossed_head = "mod moved;\n\nmacro_rules! keep_rule {\n    () => { 0 };\n}\n";
-    let crossed = verify_pure_move_with_context(
-        "crates/demo/src/lib.rs",
-        base,
-        crossed_head,
-        &added,
-        Some(&tree),
-        None,
-    );
+    let crossed = pm_tree("crates/demo/src/lib.rs", base, crossed_head, &added, &tree);
     assert!(
         !crossed.ok,
         "crossed retained-rank placement must fail: {crossed:?}"
     );
-    let rank_violations: Vec<_> = crossed
-        .violations
-        .iter()
-        .filter(|v| v.message.contains("co-moved group containing"))
-        .collect();
+    let rank_violations = viols_containing(&crossed, "co-moved group containing");
     assert_eq!(
         rank_violations.len(),
         4,
         "one retained-rank containment violation per moved pair: {crossed:?}"
     );
-    let joined = rank_violations
-        .iter()
-        .map(|v| v.message.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let joined = viol_messages_joined(&crossed, "co-moved group containing");
     assert!(joined.contains("root rank(s) [0]"), "{joined}");
     assert!(joined.contains("retained rank 1"), "{joined}");
     for label in [
@@ -4243,42 +4097,19 @@ fn second() -> u32 {
             "missing moved label {label}: {joined}"
         );
     }
-    assert!(
-        !crossed
-            .violations
-            .iter()
-            .any(|v| v.message.contains("co-moved group preserves delta")),
-        "the ordered target keeps a constant delta -1, so the delta gate stays quiet: {crossed:?}"
-    );
+    // The ordered target keeps a constant delta -1, so the delta gate stays quiet.
+    assert_no_violation(&crossed, "co-moved group preserves delta");
 
     // Ordered head: the retained keep_rule precedes `mod moved;` -> root rank 1
     // contains every pair's retained rank 1 and the R5 containment gate passes.
-    let ordered_head = r"macro_rules! keep_rule {
-    () => { 0 };
-}
-
-mod moved;
-";
-    let ordered = verify_pure_move_with_context(
-        "crates/demo/src/lib.rs",
-        base,
-        ordered_head,
-        &added,
-        Some(&tree),
-        None,
-    );
+    let ordered_head = CO_MOVED_RANK_ORDERED_HEAD;
+    let ordered = pm_tree("crates/demo/src/lib.rs", base, ordered_head, &added, &tree);
     assert!(
         ordered.ok,
         "ordered retained-rank placement must pass: {ordered:?}"
     );
     assert_eq!(ordered.moved_items, 4);
-    assert!(
-        !ordered
-            .violations
-            .iter()
-            .any(|v| v.message.contains("co-moved group containing")),
-        "no containment violations when head rank contains retained rank: {ordered:?}"
-    );
+    assert_no_violation(&ordered, "co-moved group containing");
 }
 
 #[test]
@@ -4338,13 +4169,7 @@ fn r5_p1_9_nested_include_scanner_catches_opaque_macro_args() {
         &same_tree,
     );
     assert!(same.ok, "same-parent include move must pass: {same:?}");
-    assert!(
-        !same
-            .violations
-            .iter()
-            .any(|v| v.message.contains("source-relative")),
-        "no include shift when parent directories match: {same:?}"
-    );
+    assert_no_violation(&same, "source-relative");
 
     // False-positive control: a `macro_rules! include { ... }` DEFINITION has
     // the family name as a rule identifier followed by a body group with no
@@ -4386,14 +4211,12 @@ fn r5_p2_1_baseline_caps_and_verified_workspace_on_disk() {
     let net = spawn_check::CoreBoundaryToken::StdNet.as_str();
 
     // time.rs pins one SystemTime site (cap 1); the second site stays live.
-    let time_path = ws.write(
+    let (live, suppressed) = r5_ratchet_file(
+        &ws,
         "crates/spawn-core/src/time.rs",
         "fn t_a() { let _ = std::time::SystemTime::now(); }\n\
          fn t_b() { let _ = std::time::SystemTime::now(); }\n",
     );
-    let time_src = std::fs::read_to_string(&time_path).expect("read time fixture");
-    let (live, suppressed) =
-        audit_core_purity_ratcheted(&time_path.to_string_lossy().replace('\\', "/"), &time_src);
     assert_eq!(suppressed, 1, "one SystemTime site suppressed: {live:?}");
     assert_eq!(
         live.len(),
@@ -4412,25 +4235,19 @@ fn r5_p2_1_baseline_caps_and_verified_workspace_on_disk() {
          fn c1() {{ let _ = {net}::TcpListener::bind(\"127.0.0.1:0\"); }}\n\
          fn c2() {{ let _ = {net}::TcpListener::bind(\"127.0.0.1:0\"); }}\n"
     );
-    let config_path = ws.write("crates/spawn-core/src/bridge/config.rs", &config_src);
-    let config_on_disk = std::fs::read_to_string(&config_path).expect("read config fixture");
-    let (live, suppressed) = audit_core_purity_ratcheted(
-        &config_path.to_string_lossy().replace('\\', "/"),
-        &config_on_disk,
-    );
+    let (live, suppressed) =
+        r5_ratchet_file(&ws, "crates/spawn-core/src/bridge/config.rs", &config_src);
     assert_eq!(suppressed, 2, "two net sites suppressed: {live:?}");
     assert_eq!(live.len(), 1, "the excess net site stays live: {live:?}");
     let needle = format!("`{net}`");
     assert!(live[0].message.contains(&needle), "{:?}", live[0].message);
 
     // observe/observer.rs pins one Instant site exactly -> all suppressed.
-    let obs_path = ws.write(
+    let (live, suppressed) = r5_ratchet_file(
+        &ws,
         "crates/spawn-core/src/observe/observer.rs",
         "fn o() { let _ = std::time::Instant::now(); }\n",
     );
-    let obs_src = std::fs::read_to_string(&obs_path).expect("read observer fixture");
-    let (live, suppressed) =
-        audit_core_purity_ratcheted(&obs_path.to_string_lossy().replace('\\', "/"), &obs_src);
     assert_eq!(suppressed, 1);
     assert!(
         live.is_empty(),
@@ -4451,25 +4268,21 @@ fn r5_p2_1_unverified_and_suffix_collision_trees_never_ratchet() {
         "crates/spawn-core/Cargo.toml",
         "[package]\nname = \"spawn-core\"\n",
     );
-    let time = fake.write(
+    let (live, suppressed) = r5_ratchet_file(
+        &fake,
         "crates/spawn-core/src/time.rs",
         "fn t() { let _ = std::time::SystemTime::now(); }\n",
     );
-    let src = std::fs::read_to_string(&time).expect("read fake time");
-    let (live, suppressed) =
-        audit_core_purity_ratcheted(&time.to_string_lossy().replace('\\', "/"), &src);
     assert_eq!(suppressed, 0);
     assert_eq!(live.len(), 1);
 
     // A bare source tree with no manifests fails closed.
     let bare = R5TempDir::new("bare");
-    let bare_time = bare.write(
+    let (live, suppressed) = r5_ratchet_file(
+        &bare,
         "crates/spawn-core/src/time.rs",
         "fn t() { let _ = std::time::SystemTime::now(); }\n",
     );
-    let bare_src = std::fs::read_to_string(&bare_time).expect("read bare time");
-    let (live, suppressed) =
-        audit_core_purity_ratcheted(&bare_time.to_string_lossy().replace('\\', "/"), &bare_src);
     assert_eq!(suppressed, 0);
     assert_eq!(live.len(), 1);
 
@@ -4489,13 +4302,11 @@ fn r5_p2_1_unverified_and_suffix_collision_trees_never_ratchet() {
         "crates/spawn-check/Cargo.toml",
         "[package]\nname = \"spawn-check\"\n",
     );
-    let wrong = collide.write(
+    let (live, suppressed) = r5_ratchet_file(
+        &collide,
         "crates/spawn-check/src/time.rs",
         "fn t() { let _ = std::time::SystemTime::now(); }\n",
     );
-    let wrong_src = std::fs::read_to_string(&wrong).expect("read collision time");
-    let (live, suppressed) =
-        audit_core_purity_ratcheted(&wrong.to_string_lossy().replace('\\', "/"), &wrong_src);
     assert_eq!(suppressed, 0);
     assert_eq!(live.len(), 1);
 }
@@ -4503,7 +4314,6 @@ fn r5_p2_1_unverified_and_suffix_collision_trees_never_ratchet() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn r5_p2_1_audit_core_cli_exit_codes() {
-    let bin = env!("CARGO_BIN_EXE_spawn-check");
     let ws = R5TempDir::new("cli-cap");
     ws.write(
         "Cargo.toml",
@@ -4549,11 +4359,7 @@ fn r5_p2_1_audit_core_cli_exit_codes() {
     );
     let src_dir = ws.path.join("crates/spawn-core/src");
 
-    let ok = std::process::Command::new(bin)
-        .arg("audit-core")
-        .arg(&src_dir)
-        .output()
-        .expect("run spawn-check audit-core cap-exact");
+    let ok = run_spawn_check("audit-core cap-exact", &[&"audit-core", &src_dir]);
     assert!(
         ok.status.success(),
         "cap-exact baseline tree must exit 0: stdout={} stderr={}",
@@ -4573,11 +4379,7 @@ fn r5_p2_1_audit_core_cli_exit_codes() {
          fn t1() { let _ = std::time::SystemTime::now(); }\n",
     )
     .expect("rewrite time fixture over cap");
-    let over = std::process::Command::new(bin)
-        .arg("audit-core")
-        .arg(&src_dir)
-        .output()
-        .expect("run spawn-check audit-core over cap");
+    let over = run_spawn_check("audit-core over cap", &[&"audit-core", &src_dir]);
     assert_eq!(
         over.status.code(),
         Some(1),
@@ -4592,11 +4394,7 @@ fn r5_p2_1_audit_core_cli_exit_codes() {
         "fn t() { let _ = std::time::SystemTime::now(); }\n",
     );
     let u_dir = u_time.parent().expect("time parent").to_path_buf();
-    let raw = std::process::Command::new(bin)
-        .arg("audit-core")
-        .arg(&u_dir)
-        .output()
-        .expect("run audit-core on unrelated tree");
+    let raw = run_spawn_check("audit-core on unrelated tree", &[&"audit-core", &u_dir]);
     assert_eq!(
         raw.status.code(),
         Some(1),
@@ -4615,11 +4413,10 @@ fn r5_p2_1_audit_core_cli_exit_codes() {
         let link = link_root.path.join("link");
         symlink(&real, &link).expect("create symlink ancestor");
         let linked_src = link.join("src");
-        let sym = std::process::Command::new(bin)
-            .arg("audit-core")
-            .arg(&linked_src)
-            .output()
-            .expect("run audit-core through symlink ancestor");
+        let sym = run_spawn_check(
+            "audit-core through symlink ancestor",
+            &[&"audit-core", &linked_src],
+        );
         assert_eq!(
             sym.status.code(),
             Some(2),
@@ -4656,13 +4453,7 @@ fn r5_p2_5_ambiguity_scoped_to_reachable_files() {
         report.ok,
         "unreachable ambiguous orphan must be out of ambiguity scope: {report:?}"
     );
-    assert!(
-        !report
-            .violations
-            .iter()
-            .any(|v| v.message.contains("ambiguous module layout")),
-        "no ambiguity diagnostic for an unreachable subtree: {report:?}"
-    );
+    assert_no_violation(&report, "ambiguous module layout");
 }
 
 #[test]
@@ -4771,33 +4562,20 @@ fn r5_p2_6_block_local_alias_shadow_removes_stale_std_binding() {
     //     the host `std::fs` path.
     let shadow_mod = "use std::fs;\n\nfn r5_shadow_mod() {\n    mod fs {\n        pub fn read_to_string(_path: &str) -> std::io::Result<String> {\n            Ok(String::new())\n        }\n    }\n    let _ = fs::read_to_string(\"x\");\n}\n";
     let diags_a = audit_core_purity("crates/spawn-core/src/r5_shadow.rs", shadow_mod);
-    let import_a: Vec<_> = diags_a
-        .iter()
-        .filter(|d| d.message.contains("disallowed host IO/clock import"))
-        .collect();
-    let path_a: Vec<_> = diags_a
-        .iter()
-        .filter(|d| d.message.contains("disallowed host IO/clock path"))
-        .collect();
+    let import_a = diags_containing(&diags_a, "disallowed host IO/clock import");
     assert_eq!(
         import_a.len(),
         1,
         "the file-level use is still reported: {diags_a:?}"
     );
-    assert!(
-        path_a.is_empty(),
-        "block-local `mod fs` must shadow the stale std alias: {path_a:?}"
-    );
+    assert_no_diag_fragment(&diags_a, "disallowed host IO/clock path");
 
     // (B) A nested block's `use crate::storage::fs;` removes the inherited
     //     std alias for that block only; after the block closes the outer
     //     `fs` resolves to `std::fs` again and is flagged at the outer line.
     let shadow_use = "use std::fs;\n\nfn r5_shadow_use() {\n    {\n        use crate::storage::fs;\n        let _ = fs::read_to_string(\"inner\");\n    }\n    let _ = fs::read_to_string(\"outer\");\n}\n";
     let diags_b = audit_core_purity("crates/spawn-core/src/r5_shadow_use.rs", shadow_use);
-    let path_b: Vec<_> = diags_b
-        .iter()
-        .filter(|d| d.message.contains("disallowed host IO/clock path"))
-        .collect();
+    let path_b = diags_containing(&diags_b, "disallowed host IO/clock path");
     assert_eq!(
         path_b.len(),
         1,
@@ -4822,14 +4600,8 @@ fn r5_p2_6_block_local_alias_shadow_removes_stale_std_binding() {
     //     path are both diagnosed and the call renders the canonical std path.
     let plain = "use std::fs;\n\nfn r5_plain_fs() {\n    let _ = fs::read_to_string(\"x\");\n}\n";
     let diags_c = audit_core_purity("crates/spawn-core/src/r5_plain.rs", plain);
-    let path_c: Vec<_> = diags_c
-        .iter()
-        .filter(|d| d.message.contains("disallowed host IO/clock path"))
-        .collect();
-    let import_c: Vec<_> = diags_c
-        .iter()
-        .filter(|d| d.message.contains("disallowed host IO/clock import"))
-        .collect();
+    let path_c = diags_containing(&diags_c, "disallowed host IO/clock path");
+    let import_c = diags_containing(&diags_c, "disallowed host IO/clock import");
     assert_eq!(import_c.len(), 1);
     assert_eq!(
         path_c.len(),
@@ -4884,12 +4656,7 @@ fn r5_p2_7_async_closure_dataflow_credits_live_bodies() {
             "diagnostic must name the wrapped test: {:?}",
             no_assert[0].message
         );
-        assert!(
-            !diags
-                .iter()
-                .any(|d| d.kind == CheckKind::TautologicalAssertion),
-            "call-operand asserts are never tautological: {diags:?}"
-        );
+        assert_no_diag_kind(&diags, CheckKind::TautologicalAssertion);
     }
 }
 
@@ -5166,13 +4933,7 @@ fn r6_p1_4_cfg_attr_nested_cfg_atom_blocks_contradictory_route() {
         &ordinary_added,
         &ordinary_tree,
     );
-    assert!(
-        !ordinary_report
-            .violations
-            .iter()
-            .any(|v| v.message.contains("carries cfg atom set")),
-        "ordinary cfg_attr payload must not produce a cfg-subset violation: {ordinary_report:?}"
-    );
+    assert_no_violation(&ordinary_report, "carries cfg atom set");
 
     // Control 2: the plain direct-cfg matrix shape still behaves (matching
     // cfg sets accept; mismatched direct cfgs reject).
@@ -5286,15 +5047,7 @@ fn r6_p2_7_async_closure_2024_chain_counts_inner_assertions() {
         r5_no_assertions(&diags).is_empty(),
         "assertions inside an awaited 2024 async closure must count as live checks: {diags:?}"
     );
-    let taut: Vec<&spawn_check::Diagnostic> = diags
-        .iter()
-        .filter(|d| d.kind == CheckKind::TautologicalAssertion)
-        .collect();
-    assert!(
-        taut.iter().any(|d| d.message.contains("assert!(true)")),
-        "the tautological `assert!(true)` inside the async closure body must be \
-         detected through `g.await`: {diags:?}"
-    );
+    assert_diag(&diags, CheckKind::TautologicalAssertion, "assert!(true)");
 }
 
 #[test]
@@ -5307,12 +5060,7 @@ fn r6_p2_7_async_closure_direct_awaited_call_and_deferred_control() {
     })().await;
 ";
     let diags = r5_test_diags(direct);
-    assert!(
-        diags
-            .iter()
-            .any(|d| d.kind == CheckKind::TautologicalAssertion),
-        "direct awaited async-closure block must be audited: {diags:?}"
-    );
+    assert_diag_kind(&diags, CheckKind::TautologicalAssertion);
 
     // A non-invoked / non-awaited async closure is merely a bound deferred
     // body: its assertions must NOT be credited to the enclosing test. This
@@ -5347,12 +5095,7 @@ fn r6_p2_7_async_closure_direct_awaited_call_and_deferred_control() {
     g.await;
 ";
     let diags = r5_test_diags(legacy);
-    assert!(
-        diags
-            .iter()
-            .any(|d| d.kind == CheckKind::TautologicalAssertion),
-        "legacy `|| async {{ ... }}` chain must still be audited: {diags:?}"
-    );
+    assert_diag_kind(&diags, CheckKind::TautologicalAssertion);
 }
 
 #[test]
@@ -5424,13 +5167,11 @@ fn r6_p2_3_strict_workspace_attestation_requires_spawn_check_manifest() {
         "crates/spawn-core/Cargo.toml",
         "[package]\nname = \"spawn-core\"\n",
     );
-    let time = missing.write(
+    let (live, suppressed) = r5_ratchet_file(
+        &missing,
         "crates/spawn-core/src/time.rs",
         "fn t() { let _ = std::time::SystemTime::now(); }\n",
     );
-    let src = std::fs::read_to_string(&time).expect("read time fixture");
-    let (live, suppressed) =
-        audit_core_purity_ratcheted(&time.to_string_lossy().replace('\\', "/"), &src);
     assert_eq!(
         suppressed, 0,
         "a missing spawn-check manifest must disable the baseline ratchet: {live:?}"
@@ -5460,13 +5201,11 @@ fn r6_p2_3_strict_workspace_attestation_requires_spawn_check_manifest() {
         "crates/spawn-check/Cargo.toml",
         "[package]\nname = \"not-spawn-check\"\n",
     );
-    let time = wrong_name.write(
+    let (live, suppressed) = r5_ratchet_file(
+        &wrong_name,
         "crates/spawn-core/src/time.rs",
         "fn t() { let _ = std::time::SystemTime::now(); }\n",
     );
-    let src = std::fs::read_to_string(&time).expect("read time fixture");
-    let (live, suppressed) =
-        audit_core_purity_ratcheted(&time.to_string_lossy().replace('\\', "/"), &src);
     assert_eq!(
         suppressed, 0,
         "wrong spawn-check package name fails attestation"
@@ -5489,13 +5228,11 @@ fn r6_p2_3_strict_workspace_attestation_requires_spawn_check_manifest() {
         "crates/spawn-check/Cargo.toml",
         "[package]\nname = \"spawn-check\"\n",
     );
-    let time = broken_member.write(
+    let (live, suppressed) = r5_ratchet_file(
+        &broken_member,
         "crates/spawn-core/src/time.rs",
         "fn t() { let _ = std::time::SystemTime::now(); }\n",
     );
-    let src = std::fs::read_to_string(&time).expect("read time fixture");
-    let (live, suppressed) =
-        audit_core_purity_ratcheted(&time.to_string_lossy().replace('\\', "/"), &src);
     assert_eq!(
         suppressed, 0,
         "a concrete member missing its Cargo.toml fails attestation: {live:?}"
@@ -5519,13 +5256,11 @@ fn r6_p2_3_strict_workspace_attestation_requires_spawn_check_manifest() {
         "crates/spawn-check/Cargo.toml",
         "[package]\nname = \"spawn-check\"\n",
     );
-    let time = glob.write(
+    let (live, suppressed) = r5_ratchet_file(
+        &glob,
         "crates/spawn-core/src/time.rs",
         "fn t() { let _ = std::time::SystemTime::now(); }\n",
     );
-    let src = std::fs::read_to_string(&time).expect("read time fixture");
-    let (live, suppressed) =
-        audit_core_purity_ratcheted(&time.to_string_lossy().replace('\\', "/"), &src);
     assert_eq!(
         suppressed, 1,
         "glob members are skipped and the ratchet still applies: {live:?}"
@@ -5538,7 +5273,6 @@ fn r6_p2_3_strict_workspace_attestation_requires_spawn_check_manifest() {
 
 #[test]
 fn r6_p2_3_cli_missing_spawn_check_manifest_exits_1_with_live_diag() {
-    let bin = env!("CARGO_BIN_EXE_spawn-check");
     let ws = R5TempDir::new("r6-p23-cli");
     ws.write(
         "Cargo.toml",
@@ -5557,11 +5291,10 @@ fn r6_p2_3_cli_missing_spawn_check_manifest_exits_1_with_live_diag() {
         .parent()
         .expect("time.rs has a parent")
         .to_path_buf();
-    let out = std::process::Command::new(bin)
-        .arg("audit-core")
-        .arg(&src_dir)
-        .output()
-        .expect("run spawn-check audit-core on the unverified r6 workspace");
+    let out = run_spawn_check(
+        "run spawn-check audit-core on the unverified r6 workspace",
+        &[&"audit-core", &src_dir],
+    );
     assert_eq!(
         out.status.code(),
         Some(1),
@@ -5612,13 +5345,7 @@ fn r6_p2_5_provably_false_cfg_mods_skip_ambiguity_scan() {
         &added_dup,
         &tree_dup,
     );
-    assert!(
-        !report
-            .violations
-            .iter()
-            .any(|v| v.message.contains("ambiguous module layout")),
-        "dead `#[cfg(any())] mod dup;` must be skipped by the ambiguity scan: {report:?}"
-    );
+    assert_no_violation(&report, "ambiguous module layout");
 
     // (a-control) The same dual layouts behind a live unknown cfg (`test`)
     // still produce the ambiguity violation.
@@ -5630,12 +5357,7 @@ fn r6_p2_5_provably_false_cfg_mods_skip_ambiguity_scan() {
         &added_dup,
         &tree_dup,
     );
-    assert!(
-        report_ctrl.violations.iter().any(
-            |v| v.message.contains("ambiguous module layout") && v.message.contains("mod dup;")
-        ),
-        "a live cfg-gated dual-layout decl must still be ambiguous: {report_ctrl:?}"
-    );
+    assert_violation_all(&report_ctrl, &["ambiguous module layout", "mod dup;"]);
 
     // (b) A dead inline block whose direct child `mod dup;` has dual layouts
     //     under the inline block's virtual directory `inner/`.
@@ -5658,13 +5380,7 @@ fn r6_p2_5_provably_false_cfg_mods_skip_ambiguity_scan() {
         &added_inline,
         &tree_inline,
     );
-    assert!(
-        !report
-            .violations
-            .iter()
-            .any(|v| v.message.contains("ambiguous module layout")),
-        "descent into a dead inline block must be skipped: {report:?}"
-    );
+    assert_no_violation(&report, "ambiguous module layout");
 
     // (b-control) Removing the dead gate makes the inline child ambiguous.
     let head_inline_live = "mod inner {\n    mod dup;\n}\nmod r6p25live;\n";
@@ -5675,12 +5391,7 @@ fn r6_p2_5_provably_false_cfg_mods_skip_ambiguity_scan() {
         &added_inline,
         &tree_inline,
     );
-    assert!(
-        report_ctrl.violations.iter().any(
-            |v| v.message.contains("ambiguous module layout") && v.message.contains("mod dup;")
-        ),
-        "a live inline child dual layout must be flagged: {report_ctrl:?}"
-    );
+    assert_violation_all(&report_ctrl, &["ambiguous module layout", "mod dup;"]);
 
     // (c) A live outer inline contains a DEAD nested inline node whose child
     //     has dual layouts; the nested node is skipped without descending.
@@ -5703,13 +5414,7 @@ fn r6_p2_5_provably_false_cfg_mods_skip_ambiguity_scan() {
         &added_nested,
         &tree_nested,
     );
-    assert!(
-        !report
-            .violations
-            .iter()
-            .any(|v| v.message.contains("ambiguous module layout")),
-        "a dead nested inline node must not be descended: {report:?}"
-    );
+    assert_no_violation(&report, "ambiguous module layout");
 
     // (d) The R6 P1-4 cfg_attr dead composition is skipped as well.
     let head_cfg_attr_dead = "#[cfg_attr(all(), cfg(any()))]\nmod dup;\nmod r6p25live;\n";
@@ -5720,13 +5425,7 @@ fn r6_p2_5_provably_false_cfg_mods_skip_ambiguity_scan() {
         &added_dup,
         &tree_dup,
     );
-    assert!(
-        !report
-            .violations
-            .iter()
-            .any(|v| v.message.contains("ambiguous module layout")),
-        "`cfg_attr(all(), cfg(any()))` dead composition must skip ambiguity: {report:?}"
-    );
+    assert_no_violation(&report, "ambiguous module layout");
 }
 
 #[test]
@@ -5742,10 +5441,7 @@ fn r6_p2_6_cfg_gated_shadow_and_use_do_not_rebind_production_alias() {
     // (A) cfg-gated local module shadow.
     let gated_mod = "use std as host;\n\nfn r6_gated_mod_shadow() {\n    #[cfg(test)]\n    mod host {}\n    let _ = host::fs::metadata(\"x\");\n}\n";
     let diags_a = audit_core_purity("crates/spawn-core/src/r6_gated_shadow.rs", gated_mod);
-    let path_a: Vec<&spawn_check::Diagnostic> = diags_a
-        .iter()
-        .filter(|d| d.message.contains("disallowed host IO/clock path"))
-        .collect();
+    let path_a = diags_containing(&diags_a, "disallowed host IO/clock path");
     assert_eq!(
         path_a.len(),
         1,
@@ -5761,22 +5457,12 @@ fn r6_p2_6_cfg_gated_shadow_and_use_do_not_rebind_production_alias() {
     // alias (R5 P2-6) -> no host-path diagnostic.
     let ungated_mod = "use std as host;\n\nfn r6_ungated_mod_shadow() {\n    mod host {}\n    let _ = host::fs::metadata(\"x\");\n}\n";
     let diags_ctrl = audit_core_purity("crates/spawn-core/src/r6_ungated_shadow.rs", ungated_mod);
-    let path_ctrl: Vec<_> = diags_ctrl
-        .iter()
-        .filter(|d| d.message.contains("disallowed host IO/clock path"))
-        .collect();
-    assert!(
-        path_ctrl.is_empty(),
-        "an ungated local mod still shadows the outer alias: {diags_ctrl:?}"
-    );
+    assert_no_diag_fragment(&diags_ctrl, "disallowed host IO/clock path");
 
     // (B) A cfg-gated `use crate::x as host;` must not rebind the alias.
     let gated_use = "use std as host;\n\n#[cfg(test)]\nuse crate::x as host;\n\nfn r6_gated_use_rebind() {\n    let _ = host::fs::metadata(\"x\");\n}\n";
     let diags_gated_use = audit_core_purity("crates/spawn-core/src/r6_gated_use.rs", gated_use);
-    let paths_gated_use: Vec<&spawn_check::Diagnostic> = diags_gated_use
-        .iter()
-        .filter(|d| d.message.contains("disallowed host IO/clock path"))
-        .collect();
+    let paths_gated_use = diags_containing(&diags_gated_use, "disallowed host IO/clock path");
     assert_eq!(
         paths_gated_use.len(),
         1,
@@ -5793,24 +5479,14 @@ fn r6_p2_6_cfg_gated_shadow_and_use_do_not_rebind_production_alias() {
     let ungated_use = "use std as host;\n\nuse crate::x as host;\n\nfn r6_ungated_use_rebind() {\n    let _ = host::fs::metadata(\"x\");\n}\n";
     let diags_ungated_use =
         audit_core_purity("crates/spawn-core/src/r6_ungated_use.rs", ungated_use);
-    let paths_ungated_use: Vec<_> = diags_ungated_use
-        .iter()
-        .filter(|d| d.message.contains("disallowed host IO/clock path"))
-        .collect();
-    assert!(
-        paths_ungated_use.is_empty(),
-        "an ungated crate use still rebinds the alias: {diags_ungated_use:?}"
-    );
+    assert_no_diag_fragment(&diags_ungated_use, "disallowed host IO/clock path");
 
     // (C) A cfg-gated forbidden import is still audited in diagnostics-only
     //     mode even though it contributes no alias binding.
     let gated_import = "fn r6_gated_import() {\n    #[cfg(test)]\n    use std::fs;\n    let _ = fs::read_to_string(\"x\");\n}\n";
     let diags_gated_import =
         audit_core_purity("crates/spawn-core/src/r6_gated_import.rs", gated_import);
-    let imports_gated: Vec<_> = diags_gated_import
-        .iter()
-        .filter(|d| d.message.contains("disallowed host IO/clock import"))
-        .collect();
+    let imports_gated = diags_containing(&diags_gated_import, "disallowed host IO/clock import");
     assert_eq!(
         imports_gated.len(),
         1,
@@ -5856,13 +5532,7 @@ fn r6_p1_3_explicit_path_file_force_parent_activation_caught() {
         "the diagnostic must record the force-parent resolution mode: {}",
         act.message
     );
-    assert!(
-        !report
-            .violations
-            .iter()
-            .any(|v| v.message.contains("not found verbatim")),
-        "the planted helper is a tree-only file, not an unmatched added body: {report:?}"
-    );
+    assert_no_violation(&report, "not found verbatim");
 }
 
 #[test]
@@ -5971,13 +5641,7 @@ fn r6_p1_5_dual_cfg_decl_sites_create_two_distinct_routes() {
     // still speak because the moved item itself is unconditional).
     let single_head = "#[cfg(unix)]\nmod r6p15;\n";
     let control = r5_ctx("crates/demo/src/lib.rs", item, single_head, &added, &tree);
-    assert!(
-        !control
-            .violations
-            .iter()
-            .any(|v| v.message.contains("distinct mod declaration routes")),
-        "a single cfg route must not trip the duplicate-route gate: {control:?}"
-    );
+    assert_no_violation(&control, "distinct mod declaration routes");
 }
 
 #[test]
@@ -6064,24 +5728,13 @@ macro_rules! r6p16_m1 {
         !fail.ok,
         "the child edge before m1 breaks the cumulative rank chain: {fail:?}"
     );
-    let chain: Vec<_> = fail
-        .violations
-        .iter()
-        .filter(|v| {
-            v.message
-                .contains("macro-scope chain across intermediate modules")
-        })
-        .collect();
+    let chain = viols_containing(&fail, "macro-scope chain across intermediate modules");
     assert_eq!(
         chain.len(),
         2,
         "m2 and use_m1 each break the cumulative equation: {fail:?}"
     );
-    let joined = chain
-        .iter()
-        .map(|v| v.message.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let joined = viol_messages_joined(&fail, "macro-scope chain across intermediate modules");
     assert!(joined.contains("`macro r6p16_m2`"), "{joined}");
     assert!(joined.contains("`fn r6p16_use_m1`"), "{joined}");
     assert!(joined.contains("base rank 1"), "{joined}");
@@ -6175,14 +5828,7 @@ fn r7_p1_2_custom_lib_path_misc_tests_subtree_is_ordinary_module() {
         ("misc/tests.rs", "mod demo;\n"),
         ("misc/tests/demo.rs", "fn r7_p1_2_moved() -> u32 { 42 }\n"),
     ];
-    let report = verify_pure_move_with_context(
-        "misc/lib.rs",
-        base,
-        head,
-        &added,
-        Some(&paths),
-        Some(&roots),
-    );
+    let report = pm_roots("misc/lib.rs", base, head, &added, &paths, &roots);
     assert!(
         report.ok,
         "pure move through the ordinary custom-lib test subtree must pass: {report:?}"
@@ -6213,10 +5859,7 @@ fn r7_p1_3_ordinary_nested_cfg_attr_chain_does_not_poison_route() {
          must not block the #[cfg(unix)] move: {report:?}"
     );
     assert_eq!(report.moved_items, 1);
-    assert!(
-        !r4_has_message(&report, "no live module route"),
-        "no cfg route incompatibility expected: {report:?}"
-    );
+    assert_no_violation(&report, "no live module route");
 }
 
 #[test]
@@ -6380,13 +6023,8 @@ macro_rules! r7p15_m {
         pass.moved_items, 2,
         "m and f are the two moved items: {pass:?}"
     );
-    assert!(
-        !pass
-            .violations
-            .iter()
-            .any(|v| v.message.contains("crossed a `macro_rules!` boundary")),
-        "retained-rank containment must accept retained rank 0: {pass:?}"
-    );
+    // Retained-rank containment accepts retained rank 0 on the PASS order.
+    assert_no_violation(&pass, "crossed a `macro_rules!` boundary");
 
     let fail_added = [
         ("crates/demo/src/r7p15_outer.rs", fail_outer),
@@ -6397,14 +6035,7 @@ macro_rules! r7p15_m {
         !fail.ok,
         "the child edge before the co-moved m breaks the cumulative equation: {fail:?}"
     );
-    let chain: Vec<_> = fail
-        .violations
-        .iter()
-        .filter(|v| {
-            v.message
-                .contains("macro-scope chain across intermediate modules")
-        })
-        .collect();
+    let chain = viols_containing(&fail, "macro-scope chain across intermediate modules");
     assert_eq!(
         chain.len(),
         1,
@@ -6414,14 +6045,9 @@ macro_rules! r7p15_m {
     assert!(msg.contains("`fn r7_p1_5_f`"), "{msg}");
     assert!(msg.contains("base rank 1"), "{msg}");
     assert!(msg.contains("observed chain offsets [0]"), "{msg}");
-    assert!(
-        !fail
-            .violations
-            .iter()
-            .any(|v| v.message.contains("crossed a `macro_rules!` boundary")),
-        "the retained-rank containment (retained rank 0 in root ranks [0]) \
-         must stay quiet even in FAIL order: {fail:?}"
-    );
+    // Retained-rank containment (retained rank 0 in root ranks [0]) stays quiet
+    // even in the FAIL order.
+    assert_no_violation(&fail, "crossed a `macro_rules!` boundary");
 }
 
 #[test]
@@ -6445,10 +6071,7 @@ fn r7_p2_1_provably_false_dead_mod_decl_skipped_in_activation() {
         dead.ok,
         "a provably-false dead mod must not activate the unreviewed file: {dead:?}"
     );
-    assert!(
-        !r4_has_message(&dead, "r7p21_dead.rs"),
-        "the dead edge must produce no activation diagnostic: {dead:?}"
-    );
+    assert_no_violation(&dead, "r7p21_dead.rs");
 
     let compound_head = "mod r7p21_live;\n\n#[cfg(all(unix, any()))]\nmod r7p21_dead;\n";
     let compound = r5_ctx(
@@ -6462,10 +6085,7 @@ fn r7_p2_1_provably_false_dead_mod_decl_skipped_in_activation() {
         compound.ok,
         "`all(unix, any())` is provably false after the all/any evaluator fix: {compound:?}"
     );
-    assert!(
-        !r4_has_message(&compound, "r7p21_dead.rs"),
-        "the compound dead edge must be skipped: {compound:?}"
-    );
+    assert_no_violation(&compound, "r7p21_dead.rs");
 
     let live_head = "mod r7p21_live;\n\n#[cfg(unix)]\nmod r7p21_dead;\n";
     let live = r5_ctx("crates/demo/src/lib.rs", moved, live_head, &added, &tree);
@@ -6575,10 +6195,7 @@ fn r7_p2_4_async_expr_body() {
 }
 ";
     let diags = audit_rust_tests("crates/spawn-check/tests/r7_async_expr.rs", src);
-    let taut: Vec<&spawn_check::Diagnostic> = diags
-        .iter()
-        .filter(|d| d.kind == CheckKind::TautologicalAssertion)
-        .collect();
+    let taut = diags_of_kind(&diags, CheckKind::TautologicalAssertion);
     assert_eq!(
         taut.len(),
         1,
@@ -6601,10 +6218,7 @@ fn r7_p2_4_async_block_body() {
 ";
     let block_diags = audit_rust_tests("crates/spawn-check/tests/r7_async_block.rs", block_src);
     assert_eq!(
-        block_diags
-            .iter()
-            .filter(|d| d.kind == CheckKind::TautologicalAssertion)
-            .count(),
+        diags_of_kind(&block_diags, CheckKind::TautologicalAssertion).len(),
         1,
         "block-bodied async closure chain still detected: {block_diags:?}"
     );
@@ -6619,10 +6233,7 @@ fn r7_p2_4_sync_closure_returning_async_block() {
 ";
     let nested_diags = audit_rust_tests("crates/spawn-check/tests/r7_async_nested.rs", nested_src);
     assert_eq!(
-        nested_diags
-            .iter()
-            .filter(|d| d.kind == CheckKind::TautologicalAssertion)
-            .count(),
+        diags_of_kind(&nested_diags, CheckKind::TautologicalAssertion).len(),
         1,
         "synchronous closure returning an async block still detected: {nested_diags:?}"
     );
@@ -6660,14 +6271,7 @@ fn r9_p1_4_duplicate_routes_scoped_to_added_files_accepts_preexisting_shared() {
         report.moved_items, 1,
         "only r9_p1_4_moved is moved into the new helper: {report:?}"
     );
-    assert!(
-        !report
-            .violations
-            .iter()
-            .any(|v| v.message.contains("distinct mod declaration routes")),
-        "the pre-existing shared.rs is not an added file and must be skipped by \
-         the duplicate-route gate: {report:?}"
-    );
+    assert_no_violation(&report, "distinct mod declaration routes");
 
     // Reject half: a NEW third declaration `#[path = "shared.rs"] mod extra;`
     // in the head source activates the pre-existing unreviewed shared.rs via
@@ -6763,11 +6367,5 @@ mod r9p15_child;
         "the second macro and f are the two moved items (the first m stays \
          in lib.rs): {report:?}"
     );
-    assert!(
-        !report
-            .violations
-            .iter()
-            .any(|v| v.message.contains("crossed a `macro_rules!` boundary")),
-        "no macro-boundary rank violation may fire for the multiset chain: {report:?}"
-    );
+    assert_no_violation(&report, "crossed a `macro_rules!` boundary");
 }
