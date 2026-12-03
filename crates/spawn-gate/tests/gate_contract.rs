@@ -2,10 +2,10 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use spawn_gate::{StaticCheckInput, StaticCheckStage, run_static_checks};
+use spawn_gate::{StaticCheckInput, StaticCheckStage, StaticRejection, run_static_checks};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -76,81 +76,419 @@ fn setup_base_pair(tmp: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     (changed_nul, protected, base_dir, cand_dir)
 }
 
+/// Exact rejection reason for a new candidate crate that does not inherit the
+/// workspace lints table (Codex R2 finding 5 duty).
+const NEW_CRATE_INHERIT_REASON: &str = "crate crates/x is new and lacks `[lints] workspace = true` in its Cargo.toml; add it (a crate new in the candidate must inherit the workspace's lints)";
+
+/// Build a [`StaticCheckInput`], leaving every field not named in the call at
+/// its `Default` (`None`). Each call site still names exactly the fields its
+/// scenario cares about; the macro only removes the repeated
+/// `..Default::default()` tail and the `&StaticCheckInput { ... }` framing.
+macro_rules! sci {
+    ($($field:ident: $value:expr),* $(,)?) => {
+        &StaticCheckInput {
+            $($field: $value,)*
+            ..Default::default()
+        }
+    };
+}
+
+/// Run a static-check stage, turning a harness-level `Err` into a panic (the
+/// original call sites used `.expect(...)` for the same purpose).
+fn run_check(stage: StaticCheckStage, input: &StaticCheckInput<'_>) -> Option<StaticRejection> {
+    run_static_checks(stage, input).expect("static check must not fail at harness level")
+}
+
+/// Assert the stage accepts the input (returns no rejection).
+fn expect_check_ok(stage: StaticCheckStage, input: &StaticCheckInput<'_>) {
+    assert_eq!(
+        run_check(stage, input),
+        None,
+        "static check unexpectedly rejected"
+    );
+}
+
+/// Run a stage and return its first rejection, panicking if the check passed.
+fn expect_rejection(stage: StaticCheckStage, input: &StaticCheckInput<'_>) -> StaticRejection {
+    run_check(stage, input).expect("static check must reject")
+}
+
+fn assert_reason_eq(rej: &StaticRejection, want: &str) {
+    assert_eq!(rej.reason, want);
+}
+
+fn assert_reason_contains(rej: &StaticRejection, fragment: &str) {
+    assert!(
+        rej.reason.contains(fragment),
+        "reason `{}` must contain `{fragment}`",
+        rej.reason
+    );
+}
+
+/// Assert the first prefixed stdout diagnostic line contains `fragment`.
+fn assert_first_stdout_contains(rej: &StaticRejection, fragment: &str) {
+    assert!(
+        rej.stdout_lines[0].contains(fragment),
+        "first stdout line {:?} must contain {fragment:?}; all lines: {:?}",
+        rej.stdout_lines[0],
+        rej.stdout_lines
+    );
+}
+
+/// Assert the first prefixed stdout diagnostic line starts with `prefix`.
+fn assert_first_stdout_starts_with(rej: &StaticRejection, prefix: &str) {
+    assert!(
+        rej.stdout_lines[0].starts_with(prefix),
+        "first stdout line {:?} must start with {prefix:?}",
+        rej.stdout_lines[0]
+    );
+}
+
+/// Path to the real `spawn-gate` binary built for this integration target.
+fn gate_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_spawn-gate")
+}
+
+fn gate_cmd() -> Command {
+    Command::new(gate_bin())
+}
+
+/// Run the spawn-gate CLI with plain UTF-8 arguments.
+fn run_gate(args: &[&str]) -> Output {
+    gate_cmd().args(args).output().expect("run spawn-gate CLI")
+}
+
+/// Run the spawn-gate CLI with the child working directory set to `cwd`.
+fn run_gate_in(cwd: &Path, args: &[&str]) -> Output {
+    let mut cmd = gate_cmd();
+    cmd.current_dir(cwd);
+    cmd.args(args).output().expect("run spawn-gate CLI")
+}
+
+/// Assert the CLI exited with `code`, including stdout/stderr in the panic.
+fn assert_exit_code(out: &Output, code: i32, scenario: &str) {
+    assert_eq!(
+        out.status.code(),
+        Some(code),
+        "{scenario}: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn assert_stderr_contains(out: &Output, fragment: &str) {
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(fragment),
+        "stderr must contain {fragment:?}: {err}"
+    );
+}
+
+fn assert_stderr_lacks(out: &Output, fragment: &str) {
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !err.contains(fragment),
+        "stderr must not contain {fragment:?}: {err}"
+    );
+}
+
+fn assert_stdout_contains(out: &Output, fragment: &str) {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(fragment),
+        "stdout must contain {fragment:?}: {stdout}"
+    );
+}
+
+/// Run `spawn-gate audit-rust --crate-root <root_arg>`, optionally with the
+/// child process working directory set to `cwd` (the gate invokes the CLI as
+/// `audit-rust --crate-root .` from inside the crate).
+fn run_audit_crate_root(cwd: Option<&Path>, root_arg: &str) -> Output {
+    let mut cmd = gate_cmd();
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    cmd.args(["audit-rust", "--crate-root", root_arg])
+        .output()
+        .expect("run spawn-gate audit-rust")
+}
+
+/// Assert an `audit-rust` invocation failed at target resolution with CLI
+/// exit 2 and that stderr contains every expected fragment.
+fn assert_audit_resolver_exit2(out: &std::process::Output, fragments: &[&str], scenario: &str) {
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{scenario} must exit 2: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    for fragment in fragments.iter().copied() {
+        assert!(
+            err.contains(fragment),
+            "{scenario} stderr must contain {fragment:?}: {err}"
+        );
+    }
+}
+
+/// The Cargo-style MF ambiguity fragment for a package-named path-less bin
+/// with both `src/main.rs` and `src/bin/demo.rs` present.
+const R5_MF_AMBIGUITY: &str = "`src/main.rs` and `src/bin/demo.rs`";
+
+/// P1 #7 CLI matrix manifest: `autobins = false` plus a path-less
+/// `[[bin]] name = "<pkg>"` resolves `src/main.rs` in both directory and
+/// explicit-file modes.
+const P7_MANIFEST: &[u8] =
+    b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nautobins = false\n\n[[bin]]\nname = \"demo\"\n";
+const P7_VIOLATING_MAIN: &[u8] = b"#![allow(clippy::all)]\n\nfn main() {}\n";
+const P7_CLEAN_LIB: &[u8] = b"#![forbid(unsafe_code)]\n//! demo lib\n\npub fn x() {}\n";
+
+/// P1#7: a violating path-less package-named bin must be audited as a crate
+/// root in both `--crate-root` directory mode and positional file mode.
+fn assert_p7_violating(out: &Output, with_lib: bool, mode: &str) {
+    assert_exit_code(
+        out,
+        1,
+        &format!("P7 with_lib={with_lib} {mode} mode must audit the violating src/main.rs"),
+    );
+    assert_stderr_contains(out, "src/main.rs");
+    assert_stderr_contains(out, "forbid(unsafe_code)");
+}
+
+/// Member manifest shared by every R7 workspace-precedence matrix case:
+/// edition inherited from the selected workspace, implicit targets disabled,
+/// and one path-less package-named bin whose resolution exposes the edition
+/// (modern -> M/F ambiguity; 2015 -> top-level `src/demo.rs`).
+const R7_MATRIX_MEMBER_TOML: &[u8] =
+    b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition.workspace = true\n\
+      autobins = false\n\n[[bin]]\nname = \"demo\"\n";
+const R7_CLEAN_FORBID_RS: &[u8] = b"#![forbid(unsafe_code)]\n\nfn main() {}\n";
+const R7_BARE_RS: &[u8] = b"fn main() {}\n";
+
+const R7_OUTER_2024_DEMO: &[u8] =
+    b"[workspace]\nmembers = [\"inner/demo\"]\n\n[workspace.package]\nedition = \"2024\"\n";
+const R7_OUTER_2015_DEMO: &[u8] =
+    b"[workspace]\nmembers = [\"inner/demo\"]\n\n[workspace.package]\nedition = \"2015\"\n";
+const R7_OUTER_2024_SUB: &[u8] =
+    b"[workspace]\nmembers = [\"inner/sub/demo\"]\n\n[workspace.package]\nedition = \"2024\"\n";
+const R7_OUTER_2024_CRATES: &[u8] =
+    b"[workspace]\nmembers = [\"inner/crates/demo\"]\n\n[workspace.package]\nedition = \"2024\"\n";
+
+/// Build one R7 nested workspace `exclude`/`members` case and run the real
+/// `spawn-gate audit-rust --crate-root <member>` binary. When
+/// `clean_legacy_root` is set the legacy-resolved `src/demo.rs` carries the
+/// required unconditional forbid so a successfully selected inner 2015
+/// workspace audits to exit 0.
+fn run_r7_exclude_matrix_case(
+    tmp: &TempDir,
+    outer_toml: &[u8],
+    inner_rel: &str,
+    inner_toml: Option<&[u8]>,
+    member_rel: &str,
+    clean_legacy_root: bool,
+) -> Output {
+    let root = tmp.path();
+    write_file(root, "Cargo.toml", outer_toml);
+    if let Some(inner) = inner_toml {
+        write_file(root, &format!("{inner_rel}/Cargo.toml"), inner);
+    }
+    let member = root.join(member_rel);
+    write_file(&member, "Cargo.toml", R7_MATRIX_MEMBER_TOML);
+    write_file(&member, "src/main.rs", R7_BARE_RS);
+    write_file(&member, "src/bin/demo.rs", R7_BARE_RS);
+    write_file(
+        &member,
+        "src/demo.rs",
+        if clean_legacy_root {
+            R7_CLEAN_FORBID_RS
+        } else {
+            R7_BARE_RS
+        },
+    );
+    let bin = env!("CARGO_BIN_EXE_spawn-gate");
+    Command::new(bin)
+        .args([
+            "audit-rust",
+            "--crate-root",
+            member.to_str().expect("member path is utf8"),
+        ])
+        .output()
+        .expect("run spawn-gate audit-rust for R7 matrix case")
+}
+
+/// One row of the R7/R8 exclude/members precedence matrix. Each row keeps the
+/// exact fixture bytes, expected exit code and stderr fragments of the
+/// original prescribed case; the rationale comment above each row is the
+/// case's rule-ID history.
+struct R7MatrixCase {
+    label: &'static str,
+    prefix: &'static str,
+    outer_toml: &'static [u8],
+    inner_rel: &'static str,
+    inner_toml: Option<&'static [u8]>,
+    member_rel: &'static str,
+    clean_legacy_root: bool,
+    exit_code: i32,
+    fragments: &'static [&'static str],
+}
+
+const R7_MATRIX_CASES: &[R7MatrixCase] = &[
+    // (a) Outer `members = ["inner/demo"]` @2024; inner excludes plain
+    // `demo` with no edition. The excluding inner workspace is skipped and
+    // the outer 2024 edition produces the modern M/F ambiguity -> exit 2.
+    R7MatrixCase {
+        label: "R7 (a) plain exclude skipped, outer 2024 wins",
+        prefix: "r7-cli-a-plain-exclude",
+        outer_toml: R7_OUTER_2024_DEMO,
+        inner_rel: "inner",
+        inner_toml: Some(b"[workspace]\nexclude = [\"demo\"]\n"),
+        member_rel: "inner/demo",
+        clean_legacy_root: false,
+        exit_code: 2,
+        fragments: &["cannot infer path for `demo` bin", R5_MF_AMBIGUITY],
+    },
+    // (b) Inner lists `members = ["demo"]` together with
+    // `exclude = ["demo"]` and declares no edition; `members` wins, the
+    // inner workspace is selected, and its missing edition is exit 2 naming
+    // the inner manifest (the outer 2015 must not be consulted).
+    R7MatrixCase {
+        label: "R7 (b) members precedence selects edition-less inner",
+        prefix: "r7-cli-b-members-beats-exclude",
+        outer_toml: R7_OUTER_2015_DEMO,
+        inner_rel: "inner",
+        inner_toml: Some(b"[workspace]\nmembers = [\"demo\"]\nexclude = [\"demo\"]\n"),
+        member_rel: "inner/demo",
+        clean_legacy_root: false,
+        exit_code: 2,
+        fragments: &[
+            "nearest workspace manifest",
+            "inner/Cargo.toml",
+            "[workspace.package].edition",
+        ],
+    },
+    // (c) Inner `exclude = ["sub"]` covers the descendant package at
+    // `inner/sub/demo` by directory prefix; skip to the outer @2024.
+    R7MatrixCase {
+        label: "R7 (c) directory-prefix exclude skips inner",
+        prefix: "r7-cli-c-dir-prefix-exclude",
+        outer_toml: R7_OUTER_2024_SUB,
+        inner_rel: "inner",
+        inner_toml: Some(b"[workspace]\nexclude = [\"sub\"]\n"),
+        member_rel: "inner/sub/demo",
+        clean_legacy_root: false,
+        exit_code: 2,
+        fragments: &[R5_MF_AMBIGUITY],
+    },
+    // (d1) A GLOB in `exclude = ["crates/*"]` is NOT expanded during
+    // Cargo 1.95's nearest-root `is_excluded` literal prefix walk: the
+    // literal component `*` does not prefix-match `crates/demo`, so the
+    // edition-less inner workspace is selected and the CLI exits 2 naming
+    // inner/Cargo.toml + the missing edition (real `cargo metadata` 1.95
+    // rc101 "`workspace.package.edition` was not defined"). The outer 2024
+    // M/F ambiguity is never reached (Codex R8 P1 #1; reverses the R8
+    // glob-expansion expectation).
+    R7MatrixCase {
+        label: "R8 (d1) literal glob exclude selects the edition-less inner ws",
+        prefix: "r8-cli-d1-glob-exclude-literal",
+        outer_toml: R7_OUTER_2024_CRATES,
+        inner_rel: "inner",
+        inner_toml: Some(b"[workspace]\nexclude = [\"crates/*\"]\n"),
+        member_rel: "inner/crates/demo",
+        clean_legacy_root: false,
+        exit_code: 2,
+        fragments: &["inner/Cargo.toml", "[workspace.package].edition"],
+    },
+    // (d2) `members = ["crates/demo"]` overrides `exclude = ["crates/*"]`;
+    // the inner workspace declares edition 2015, so the legacy chain
+    // resolves the clean `src/demo.rs` root and audit-rust exits 0. This
+    // proves the inner workspace (not the outer 2024) was selected.
+    R7MatrixCase {
+        label: "R7 (d2) members override + inner 2015 must audit cleanly",
+        prefix: "r7-cli-d2-members-overrides-glob",
+        outer_toml: R7_OUTER_2024_CRATES,
+        inner_rel: "inner",
+        inner_toml: Some(
+            b"[workspace]\nmembers = [\"crates/demo\"]\nexclude = [\"crates/*\"]\n\n\
+              [workspace.package]\nedition = \"2015\"\n",
+        ),
+        member_rel: "inner/crates/demo",
+        clean_legacy_root: true,
+        exit_code: 0,
+        fragments: &[],
+    },
+    // (d3) Same members-over-glob precedence but the inner workspace has no
+    // edition: fail closed against the inner manifest with exit 2.
+    R7MatrixCase {
+        label: "R7 (d3) members precedence selects edition-less inner",
+        prefix: "r7-cli-d3-members-overrides-glob-no-ed",
+        outer_toml: R7_OUTER_2024_CRATES,
+        inner_rel: "inner",
+        inner_toml: Some(b"[workspace]\nmembers = [\"crates/demo\"]\nexclude = [\"crates/*\"]\n"),
+        member_rel: "inner/crates/demo",
+        clean_legacy_root: false,
+        exit_code: 2,
+        fragments: &["inner/Cargo.toml", "[workspace.package].edition"],
+    },
+];
+
+/// Write the standard path-less package-named bin M/F layout
+/// (`src/main.rs` + `src/bin/demo.rs`) with bare policy-less roots for the
+/// R5/R6 resolver scenarios that reach the edition/MF decision.
+fn write_mf_member(member: &Path, manifest: &[u8]) {
+    write_file(member, "Cargo.toml", manifest);
+    write_file(member, "src/main.rs", R7_BARE_RS);
+    write_file(member, "src/bin/demo.rs", R7_BARE_RS);
+}
+
 #[test]
 fn paths_stage_enforces_newline_missing_protected_and_exceptions() {
     let tmp = TempDir::new("paths-a");
     let (changed_nul, protected, base_dir, cand_dir) = setup_base_pair(tmp.path());
 
-    let ok = run_static_checks(
+    expect_check_ok(
         StaticCheckStage::All,
-        &StaticCheckInput {
+        sci!(
             changed_nul_path: Some(&changed_nul),
             protected_path: Some(&protected),
             base_dir: Some(&base_dir),
             candidate_dir: Some(&cand_dir),
-            touched_rust_path: None,
-            touched_diff_path: None,
-        },
-    )
-    .expect("run ok");
-    assert_eq!(ok, None);
+        ),
+    );
 
     fs::write(&changed_nul, b"new\nline\0value\0").expect("write newline path");
-    let rej = run_static_checks(
+    let rej = expect_rejection(
         StaticCheckStage::Paths,
-        &StaticCheckInput {
-            changed_nul_path: Some(&changed_nul),
-            protected_path: Some(&protected),
-            ..Default::default()
-        },
-    )
-    .expect("newline check")
-    .expect("must reject");
-    assert_eq!(rej.reason, "a changed path holds a newline");
-    assert!(rej.stdout_lines[0].starts_with("| a changed path holds a newline: "));
+        sci!(changed_nul_path: Some(&changed_nul), protected_path: Some(&protected)),
+    );
+    assert_reason_eq(&rej, "a changed path holds a newline");
+    assert_first_stdout_starts_with(&rej, "| a changed path holds a newline: ");
 
     fs::write(&changed_nul, b"value\0").expect("write clean changed");
     let missing_protected = tmp.path().join("no-such-protected");
-    let rej = run_static_checks(
+    let rej = expect_rejection(
         StaticCheckStage::Paths,
-        &StaticCheckInput {
+        sci!(
             changed_nul_path: Some(&changed_nul),
-            protected_path: Some(&missing_protected),
-            ..Default::default()
-        },
-    )
-    .expect("missing protected")
-    .expect("must reject");
-    assert_eq!(rej.reason, "the scenarios directory has no protected list");
+            protected_path: Some(&missing_protected)
+        ),
+    );
+    assert_reason_eq(&rej, "the scenarios directory has no protected list");
     assert!(rej.stdout_lines.is_empty());
 
     fs::write(&changed_nul, b"web/src/app.ts\0web/index.html\0").expect("allowed web paths");
-    assert_eq!(
-        run_static_checks(
-            StaticCheckStage::Paths,
-            &StaticCheckInput {
-                changed_nul_path: Some(&changed_nul),
-                protected_path: Some(&protected),
-                ..Default::default()
-            },
-        )
-        .expect("allowed web check"),
-        None
+    expect_check_ok(
+        StaticCheckStage::Paths,
+        sci!(changed_nul_path: Some(&changed_nul), protected_path: Some(&protected)),
     );
 
     fs::write(&changed_nul, b"web/vite.config.js\0").expect("blocked web path");
-    let rej = run_static_checks(
+    let rej = expect_rejection(
         StaticCheckStage::Paths,
-        &StaticCheckInput {
-            changed_nul_path: Some(&changed_nul),
-            protected_path: Some(&protected),
-            ..Default::default()
-        },
-    )
-    .expect("blocked web check")
-    .expect("must reject");
-    assert_eq!(rej.reason, "candidate touches protected paths");
-    assert!(rej.stdout_lines[0].contains("| candidate touches protected paths:"));
+        sci!(changed_nul_path: Some(&changed_nul), protected_path: Some(&protected)),
+    );
+    assert_reason_eq(&rej, "candidate touches protected paths");
+    assert_first_stdout_contains(&rej, "| candidate touches protected paths:");
 }
 
 #[test]
@@ -159,39 +497,24 @@ fn paths_stage_enforces_build_scripts_and_planted_dirs() {
     let (changed_nul, protected, _base_dir, _cand_dir) = setup_base_pair(tmp.path());
 
     fs::write(&changed_nul, b"crates/x/build.rs\0.cargo/config.toml\0").expect("build-time paths");
-    let rej = run_static_checks(
+    let rej = expect_rejection(
         StaticCheckStage::Paths,
-        &StaticCheckInput {
-            changed_nul_path: Some(&changed_nul),
-            protected_path: Some(&protected),
-            ..Default::default()
-        },
-    )
-    .expect("build-time path check")
-    .expect("must reject");
-    assert_eq!(
-        rej.reason,
-        "candidate adds build-time code (build.rs or .cargo/)"
+        sci!(changed_nul_path: Some(&changed_nul), protected_path: Some(&protected)),
     );
+    assert_reason_eq(&rej, "candidate adds build-time code (build.rs or .cargo/)");
 
     fs::write(
         &changed_nul,
         b"crates/lib/node_modules/.bin/tsc\0target/debug/spawn\0",
     )
     .expect("planted paths");
-    let rej = run_static_checks(
+    let rej = expect_rejection(
         StaticCheckStage::Paths,
-        &StaticCheckInput {
-            changed_nul_path: Some(&changed_nul),
-            protected_path: Some(&protected),
-            ..Default::default()
-        },
-    )
-    .expect("planted dir check")
-    .expect("must reject");
-    assert_eq!(
-        rej.reason,
-        "candidate changes a path under node_modules/ or target/"
+        sci!(changed_nul_path: Some(&changed_nul), protected_path: Some(&protected)),
+    );
+    assert_reason_eq(
+        &rej,
+        "candidate changes a path under node_modules/ or target/",
     );
 }
 
@@ -205,16 +528,9 @@ fn build_keys_and_workspace_lint_inheritance_contracts() {
         "crates/x/Cargo.toml",
         b"[package]\nname = \"x\"\n[build-dependencies]\ncc = \"1\"\n[profile.dev.build-override]\nopt-level = 1\n[lints]\nworkspace = true\n",
     );
-    assert_eq!(
-        run_static_checks(
-            StaticCheckStage::BuildKeys,
-            &StaticCheckInput {
-                candidate_dir: Some(&cand_dir),
-                ..Default::default()
-            },
-        )
-        .expect("build-deps allowed"),
-        None
+    expect_check_ok(
+        StaticCheckStage::BuildKeys,
+        sci!(candidate_dir: Some(&cand_dir)),
     );
 
     write_file(
@@ -222,20 +538,15 @@ fn build_keys_and_workspace_lint_inheritance_contracts() {
         "crates/x/Cargo.toml",
         b"package = { name = \"x\", \"build\" = \"gen.rs\" }\n[lints]\nworkspace = true\n",
     );
-    let rej = run_static_checks(
+    let rej = expect_rejection(
         StaticCheckStage::BuildKeys,
-        &StaticCheckInput {
-            candidate_dir: Some(&cand_dir),
-            ..Default::default()
-        },
-    )
-    .expect("quoted build key")
-    .expect("must reject");
-    assert_eq!(
-        rej.reason,
-        "candidate adds build-time code (a build key in Cargo.toml)"
+        sci!(candidate_dir: Some(&cand_dir)),
     );
-    assert!(rej.stdout_lines[0].contains("crates/x/Cargo.toml"));
+    assert_reason_eq(
+        &rej,
+        "candidate adds build-time code (a build key in Cargo.toml)",
+    );
+    assert_first_stdout_contains(&rej, "crates/x/Cargo.toml");
 
     // Codex R2 finding 5: positive inheritance spellings must project to the
     // ROOT `lints` table. A `[lints]` table header is root-absolute anywhere;
@@ -249,20 +560,14 @@ fn build_keys_and_workspace_lint_inheritance_contracts() {
     ];
     for valid in valid_root_spellings {
         write_file(&cand_dir, "crates/x/Cargo.toml", valid);
-        assert_eq!(
-            run_static_checks(
-                StaticCheckStage::All,
-                &StaticCheckInput {
-                    changed_nul_path: Some(&changed_nul),
-                    protected_path: Some(&protected),
-                    base_dir: Some(&base_dir),
-                    candidate_dir: Some(&cand_dir),
-                    touched_rust_path: None,
-                    touched_diff_path: None,
-                },
-            )
-            .expect("valid root inheritance spelling"),
-            None
+        expect_check_ok(
+            StaticCheckStage::All,
+            sci!(
+                changed_nul_path: Some(&changed_nul),
+                protected_path: Some(&protected),
+                base_dir: Some(&base_dir),
+                candidate_dir: Some(&cand_dir),
+            ),
         );
     }
 
@@ -274,25 +579,12 @@ fn build_keys_and_workspace_lint_inheritance_contracts() {
     ];
     for bad in package_scoped_spellings {
         write_file(&cand_dir, "crates/x/Cargo.toml", bad);
-        let rej = run_static_checks(
+        let rej = expect_rejection(
             StaticCheckStage::LintsAndTests,
-            &StaticCheckInput {
-                base_dir: Some(&base_dir),
-                candidate_dir: Some(&cand_dir),
-                ..Default::default()
-            },
-        )
-        .expect("package-scoped spelling is audited")
-        .expect("package-scoped lints must be rejected as missing inheritance");
-        assert_eq!(
-            rej.reason,
-            "crate crates/x is new and lacks `[lints] workspace = true` in its Cargo.toml; add it (a crate new in the candidate must inherit the workspace's lints)"
+            sci!(base_dir: Some(&base_dir), candidate_dir: Some(&cand_dir)),
         );
-        assert!(
-            rej.stdout_lines[0].contains("./crates/x/Cargo.toml"),
-            "stdout must name the manifest: {:?}",
-            rej.stdout_lines
-        );
+        assert_reason_eq(&rej, NEW_CRATE_INHERIT_REASON);
+        assert_first_stdout_contains(&rej, "./crates/x/Cargo.toml");
     }
 }
 
@@ -306,38 +598,23 @@ fn lint_overrides_missing_inheritance_and_crate_attrs() {
         "crates/x/Cargo.toml",
         b"[package]\nname = \"x\"\n\n[lints]\nworkspace = true\n\n[lints.clippy]\nall = \"allow\"\n",
     );
-    let rej = run_static_checks(
+    let rej = expect_rejection(
         StaticCheckStage::LintsAndTests,
-        &StaticCheckInput {
-            base_dir: Some(&base_dir),
-            candidate_dir: Some(&cand_dir),
-            ..Default::default()
-        },
-    )
-    .expect("extra lint table")
-    .expect("must reject");
-    assert_eq!(rej.reason, "candidate changes lint configuration");
+        sci!(base_dir: Some(&base_dir), candidate_dir: Some(&cand_dir)),
+    );
+    assert_reason_eq(&rej, "candidate changes lint configuration");
 
     write_file(
         &cand_dir,
         "crates/x/Cargo.toml",
         b"[package]\nname = \"x\"\n",
     );
-    let rej = run_static_checks(
+    let rej = expect_rejection(
         StaticCheckStage::LintsAndTests,
-        &StaticCheckInput {
-            base_dir: Some(&base_dir),
-            candidate_dir: Some(&cand_dir),
-            ..Default::default()
-        },
-    )
-    .expect("lint-free new crate")
-    .expect("must reject");
-    assert_eq!(
-        rej.reason,
-        "crate crates/x is new and lacks `[lints] workspace = true` in its Cargo.toml; add it (a crate new in the candidate must inherit the workspace's lints)"
+        sci!(base_dir: Some(&base_dir), candidate_dir: Some(&cand_dir)),
     );
-    assert!(rej.stdout_lines[0].contains("./crates/x/Cargo.toml"));
+    assert_reason_eq(&rej, NEW_CRATE_INHERIT_REASON);
+    assert_first_stdout_contains(&rej, "./crates/x/Cargo.toml");
 
     // Codex R2 finding 5: the dotted inheritance key must sit at the manifest
     // root, i.e. BEFORE the `[package]` header (after it TOML nests it under
@@ -354,17 +631,9 @@ fn lint_overrides_missing_inheritance_and_crate_attrs() {
         "crates/lib/src/lib.rs",
         b"#![forbid(unsafe_code)]\n#![deny(missing_docs)]\n//! A library.\n",
     );
-    assert_eq!(
-        run_static_checks(
-            StaticCheckStage::LintsAndTests,
-            &StaticCheckInput {
-                base_dir: Some(&base_dir),
-                candidate_dir: Some(&cand_dir),
-                ..Default::default()
-            },
-        )
-        .expect("root inheritance + stricter crate attrs allowed"),
-        None
+    expect_check_ok(
+        StaticCheckStage::LintsAndTests,
+        sci!(base_dir: Some(&base_dir), candidate_dir: Some(&cand_dir)),
     );
 
     // The same dotted key written AFTER `[package]` is package-scoped and must
@@ -374,20 +643,11 @@ fn lint_overrides_missing_inheritance_and_crate_attrs() {
         "crates/x/Cargo.toml",
         b"[package]\nname = \"x\"\nlints.workspace = true\n",
     );
-    let misplaced = run_static_checks(
+    let misplaced = expect_rejection(
         StaticCheckStage::LintsAndTests,
-        &StaticCheckInput {
-            base_dir: Some(&base_dir),
-            candidate_dir: Some(&cand_dir),
-            ..Default::default()
-        },
-    )
-    .expect("misplaced dotted spelling audited")
-    .expect("package-scoped dotted lints must be rejected");
-    assert_eq!(
-        misplaced.reason,
-        "crate crates/x is new and lacks `[lints] workspace = true` in its Cargo.toml; add it (a crate new in the candidate must inherit the workspace's lints)"
+        sci!(base_dir: Some(&base_dir), candidate_dir: Some(&cand_dir)),
     );
+    assert_reason_eq(&misplaced, NEW_CRATE_INHERIT_REASON);
 
     // Restore the valid root-inheritance manifest for the relaxed-attr block.
     write_file(
@@ -400,17 +660,11 @@ fn lint_overrides_missing_inheritance_and_crate_attrs() {
         "crates/lib/src/lib.rs",
         b"#![allow(\n    clippy::all,\n)]\n//! A library.\n",
     );
-    let rej = run_static_checks(
+    let rej = expect_rejection(
         StaticCheckStage::LintsAndTests,
-        &StaticCheckInput {
-            base_dir: Some(&base_dir),
-            candidate_dir: Some(&cand_dir),
-            ..Default::default()
-        },
-    )
-    .expect("relaxed crate lint")
-    .expect("must reject");
-    assert_eq!(rej.reason, "candidate relaxes crate-level lints");
+        sci!(base_dir: Some(&base_dir), candidate_dir: Some(&cand_dir)),
+    );
+    assert_reason_eq(&rej, "candidate relaxes crate-level lints");
 }
 
 #[test]
@@ -431,20 +685,17 @@ mod tests {
 ";
     write_file(&cand_dir, "tests/extra.rs", rs_empty.as_bytes());
     fs::write(&touched, "tests/extra.rs\t5-6\n").expect("write touched");
-    let rej = run_static_checks(
+    let rej = expect_rejection(
         StaticCheckStage::LintsAndTests,
-        &StaticCheckInput {
+        sci!(
             base_dir: Some(&base_dir),
             candidate_dir: Some(&cand_dir),
-            touched_rust_path: Some(&touched),
-            ..Default::default()
-        },
-    )
-    .expect("empty test check")
-    .expect("must reject");
-    assert_eq!(
-        rej.reason,
-        "candidate adds or edits a test with an empty body (tests/extra.rs:5 d)"
+            touched_rust_path: Some(&touched)
+        ),
+    );
+    assert_reason_eq(
+        &rej,
+        "candidate adds or edits a test with an empty body (tests/extra.rs:5 d)",
     );
 
     // 2. Tautological assertion (`assert!(true)`) and swallowed result rejected by AST audit.
@@ -456,18 +707,15 @@ fn b() {
 ";
     write_file(&cand_dir, "tests/extra.rs", rs_assert_true.as_bytes());
     fs::write(&touched, "tests/extra.rs\t1-4\n").expect("write touched");
-    let rej = run_static_checks(
+    let rej = expect_rejection(
         StaticCheckStage::LintsAndTests,
-        &StaticCheckInput {
+        sci!(
             base_dir: Some(&base_dir),
             candidate_dir: Some(&cand_dir),
-            touched_rust_path: Some(&touched),
-            ..Default::default()
-        },
-    )
-    .expect("assert!(true) check")
-    .expect("must reject");
-    assert!(rej.reason.contains("assert!(true)"), "{}", rej.reason);
+            touched_rust_path: Some(&touched)
+        ),
+    );
+    assert_reason_contains(&rej, "assert!(true)");
 
     // 3. Uncompilable body without assertions passes pre-build static check so cargo reports build failure.
     let rs_broken_type = "\
@@ -477,47 +725,37 @@ fn broken() {
 }
 ";
     write_file(&cand_dir, "tests/extra.rs", rs_broken_type.as_bytes());
-    assert_eq!(
-        run_static_checks(
-            StaticCheckStage::All,
-            &StaticCheckInput {
-                changed_nul_path: Some(&changed_nul),
-                protected_path: Some(&protected),
-                base_dir: Some(&base_dir),
-                candidate_dir: Some(&cand_dir),
-                touched_rust_path: Some(&touched),
-                touched_diff_path: None,
-            },
-        )
-        .expect("broken type test passes pre-build static check"),
-        None
+    expect_check_ok(
+        StaticCheckStage::All,
+        sci!(
+            changed_nul_path: Some(&changed_nul),
+            protected_path: Some(&protected),
+            base_dir: Some(&base_dir),
+            candidate_dir: Some(&cand_dir),
+            touched_rust_path: Some(&touched)
+        ),
     );
 
     // 4. End-to-end CLI invocation writes --reason-file and exits 1 on violation.
     write_file(&cand_dir, "tests/extra.rs", rs_assert_true.as_bytes());
     let reason_file = tmp.path().join("static.reason");
-    let bin = env!("CARGO_BIN_EXE_spawn-gate");
-    let output = Command::new(bin)
-        .args([
-            "static-check",
-            "--stage",
-            "lints-and-tests",
-            "--base-dir",
-            base_dir.to_str().expect("utf8"),
-            "--candidate-dir",
-            cand_dir.to_str().expect("utf8"),
-            "--touched-rust",
-            touched.to_str().expect("utf8"),
-            "--reason-file",
-            reason_file.to_str().expect("utf8"),
-        ])
-        .output()
-        .expect("run spawn-gate binary");
-    assert_eq!(output.status.code(), Some(1));
+    let output = run_gate(&[
+        "static-check",
+        "--stage",
+        "lints-and-tests",
+        "--base-dir",
+        base_dir.to_str().expect("utf8"),
+        "--candidate-dir",
+        cand_dir.to_str().expect("utf8"),
+        "--touched-rust",
+        touched.to_str().expect("utf8"),
+        "--reason-file",
+        reason_file.to_str().expect("utf8"),
+    ]);
+    assert_exit_code(&output, 1, "static-check --reason-file on assert!(true)");
     let reason = fs::read_to_string(&reason_file).expect("read reason file");
     assert!(reason.contains("assert!(true)"), "{reason}");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("spawn-check AST audit"), "{stdout}");
+    assert_stdout_contains(&output, "spawn-check AST audit");
 }
 
 #[test]
@@ -572,20 +810,17 @@ mod tests {
     write_file(&cand_dir, "src/lib.rs", rs_emptied_comment.as_bytes());
     fs::write(&touched, "src/lib.rs\t20-23\n").expect("write touched");
 
-    let rej = run_static_checks(
+    let rej = expect_rejection(
         StaticCheckStage::LintsAndTests,
-        &StaticCheckInput {
+        sci!(
             base_dir: Some(&base_dir),
             candidate_dir: Some(&cand_dir),
-            touched_rust_path: Some(&touched),
-            ..Default::default()
-        },
-    )
-    .expect("emptied-comment static check")
-    .expect("must reject");
-    assert_eq!(
-        rej.reason,
-        "candidate adds or edits a test with an empty body (src/lib.rs:19 b)"
+            touched_rust_path: Some(&touched)
+        ),
+    );
+    assert_reason_eq(
+        &rej,
+        "candidate adds or edits a test with an empty body (src/lib.rs:19 b)",
     );
 }
 
@@ -613,38 +848,27 @@ fn cli_touched_diff_decodes_c_quoted_tab_path_and_rejects_empty_body() {
     fs::write(&diff_path, diff_bytes).expect("write raw diff");
 
     let reason_file = tmp.path().join("diff-tab.reason");
-    let bin = env!("CARGO_BIN_EXE_spawn-gate");
-    let output = Command::new(bin)
-        .args([
-            "static-check",
-            "--stage",
-            "lints-and-tests",
-            "--base-dir",
-            base_dir.to_str().expect("utf8"),
-            "--candidate-dir",
-            cand_dir.to_str().expect("utf8"),
-            "--touched-diff",
-            diff_path.to_str().expect("utf8"),
-            "--reason-file",
-            reason_file.to_str().expect("utf8"),
-        ])
-        .output()
-        .expect("run spawn-gate static-check");
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "stdout={} stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let output = run_gate(&[
+        "static-check",
+        "--stage",
+        "lints-and-tests",
+        "--base-dir",
+        base_dir.to_str().expect("utf8"),
+        "--candidate-dir",
+        cand_dir.to_str().expect("utf8"),
+        "--touched-diff",
+        diff_path.to_str().expect("utf8"),
+        "--reason-file",
+        reason_file.to_str().expect("utf8"),
+    ]);
+    assert_exit_code(&output, 1, "C-quoted tab diff must reject with exit 1");
     let reason = fs::read_to_string(&reason_file).expect("read reason file");
     let expected_entry = "src/ta\tb.rs:1 d";
     assert!(
         reason.contains(expected_entry),
         "reason {reason:?} must anchor the decoded tab path at the attr line"
     );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("empty body"), "{stdout}");
+    assert_stdout_contains(&output, "empty body");
 }
 
 #[test]
@@ -662,21 +886,13 @@ fn cli_audit_touched_fails_closed_on_out_of_tree_diff_path() {
 +fn x() {}\n";
     fs::write(&diff_path, diff_bytes).expect("write escape diff");
 
-    let bin = env!("CARGO_BIN_EXE_spawn-gate");
-    let output = Command::new(bin)
-        .args([
-            "audit-touched",
-            diff_path.to_str().expect("utf8"),
-            cand_dir.to_str().expect("utf8"),
-        ])
-        .output()
-        .expect("run spawn-gate audit-touched");
-    assert_eq!(output.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("escapes the candidate root"),
-        "stderr must name the confinement failure: {stderr}"
-    );
+    let output = run_gate(&[
+        "audit-touched",
+        diff_path.to_str().expect("utf8"),
+        cand_dir.to_str().expect("utf8"),
+    ]);
+    assert_exit_code(&output, 2, "out-of-tree diff path must fail closed");
+    assert_stderr_contains(&output, "escapes the candidate root");
 }
 
 #[test]
@@ -687,9 +903,8 @@ fn cli_cache_key_v2_flags_change_with_dep_bytes_and_reject_unreadable_dep() {
     let dep = tmp.path().join("helper.sh");
     fs::write(&dep, b"echo helper v1\n").expect("dep v1");
 
-    let bin = env!("CARGO_BIN_EXE_spawn-gate");
     let run_key = || {
-        Command::new(bin)
+        gate_cmd()
             .args([
                 "cache-key",
                 "--base",
@@ -734,7 +949,7 @@ fn cli_cache_key_v2_flags_change_with_dep_bytes_and_reject_unreadable_dep() {
     // The four environment fingerprints are complete here so the run reaches
     // dependency reading (empty fingerprints are rejected separately).
     let missing_dep = "/no/such/spawn-gate-dep-helper-7f3a9c.sh";
-    let bad = Command::new(bin)
+    let bad = gate_cmd()
         .args([
             "cache-key",
             "--base",
@@ -756,19 +971,12 @@ fn cli_cache_key_v2_flags_change_with_dep_bytes_and_reject_unreadable_dep() {
         ])
         .output()
         .expect("run cache-key bad dep");
-    assert_eq!(bad.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&bad.stderr);
-    assert!(
-        stderr.contains("cannot read --depends-on"),
-        "stderr must explain the unreadable dependency: {stderr}"
-    );
+    assert_exit_code(&bad, 2, "cache-key with unreadable dependency");
+    assert_stderr_contains(&bad, "cannot read --depends-on");
 
     // Missing required flags are usage errors (exit 2), not a panic.
-    let missing = Command::new(bin)
-        .args(["cache-key", "--base", "aaa"])
-        .output()
-        .expect("run cache-key missing flags");
-    assert_eq!(missing.status.code(), Some(2));
+    let missing = run_gate(&["cache-key", "--base", "aaa"]);
+    assert_exit_code(&missing, 2, "cache-key with missing required flags");
 }
 
 #[test]
@@ -802,16 +1010,12 @@ fn cli_audit_rust_crate_root_discovers_lib_bin_and_custom_targets() {
         b"#![allow(clippy::all)]\n\nfn main() {}\n",
     );
 
-    let bin = env!("CARGO_BIN_EXE_spawn-gate");
-    let bad = Command::new(bin)
-        .args([
-            "audit-rust",
-            "--crate-root",
-            crate_dir.to_str().expect("utf8"),
-        ])
-        .output()
-        .expect("run audit-rust --crate-root");
-    assert_eq!(bad.status.code(), Some(1));
+    let bad = run_audit_crate_root(None, crate_dir.to_str().expect("utf8"));
+    assert_exit_code(
+        &bad,
+        1,
+        "audit-rust --crate-root with a violating discovered bin",
+    );
     let stderr = String::from_utf8_lossy(&bad.stderr);
     assert!(
         stderr.contains("src/bin/tool.rs"),
@@ -835,21 +1039,8 @@ fn cli_audit_rust_crate_root_discovers_lib_bin_and_custom_targets() {
         "src/main.rs",
         b"#![forbid(unsafe_code)]\n\nfn main() {}\n",
     );
-    let ok = Command::new(bin)
-        .args([
-            "audit-rust",
-            "--crate-root",
-            clean_crate.to_str().expect("utf8"),
-        ])
-        .output()
-        .expect("run clean audit-rust");
-    assert_eq!(
-        ok.status.code(),
-        Some(0),
-        "clean crate must pass: stdout={} stderr={}",
-        String::from_utf8_lossy(&ok.stdout),
-        String::from_utf8_lossy(&ok.stderr)
-    );
+    let ok = run_audit_crate_root(None, clean_crate.to_str().expect("utf8"));
+    assert_exit_code(&ok, 0, "clean discovered crate must pass");
 }
 
 #[test]
@@ -860,12 +1051,6 @@ fn cli_audit_rust_pathless_package_named_bin_autobins_false_modes() {
     // with and without `src/lib.rs`. The violating main root makes a
     // successful root audit observable on stderr (the MissingForbidUnsafe
     // diagnostic names the file and the `forbid(unsafe_code)` policy).
-    let bin = env!("CARGO_BIN_EXE_spawn-gate");
-    let manifest = b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\
-                     autobins = false\n\n[[bin]]\nname = \"demo\"\n";
-    let violating_main = b"#![allow(clippy::all)]\n\nfn main() {}\n";
-    let clean_lib = b"#![forbid(unsafe_code)]\n//! demo lib\n\npub fn x() {}\n";
-
     for with_lib in [true, false] {
         let tmp = TempDir::new(if with_lib {
             "p7-cli-with-lib"
@@ -873,141 +1058,43 @@ fn cli_audit_rust_pathless_package_named_bin_autobins_false_modes() {
             "p7-cli-no-lib"
         });
         let crate_dir = tmp.path().join("demo");
-        write_file(&crate_dir, "Cargo.toml", manifest);
-        write_file(&crate_dir, "src/main.rs", violating_main);
+        write_file(&crate_dir, "Cargo.toml", P7_MANIFEST);
+        write_file(&crate_dir, "src/main.rs", P7_VIOLATING_MAIN);
         if with_lib {
-            write_file(&crate_dir, "src/lib.rs", clean_lib);
+            write_file(&crate_dir, "src/lib.rs", P7_CLEAN_LIB);
         }
         let main_path = crate_dir.join("src/main.rs");
 
         // Directory mode: --crate-root discovery must include the pathless
         // package-named bin's src/main.rs.
-        let dir_run = Command::new(bin)
-            .args([
-                "audit-rust",
-                "--crate-root",
-                crate_dir.to_str().expect("utf8"),
-            ])
-            .output()
-            .expect("run audit-rust --crate-root");
-        assert_eq!(
-            dir_run.status.code(),
-            Some(1),
-            "with_lib={with_lib} directory mode must audit the violating src/main.rs: {}",
-            String::from_utf8_lossy(&dir_run.stderr)
-        );
-        let dir_err = String::from_utf8_lossy(&dir_run.stderr);
-        assert!(
-            dir_err.contains("src/main.rs"),
-            "directory stderr must name src/main.rs: {dir_err}"
-        );
-        assert!(
-            dir_err.contains("forbid(unsafe_code)"),
-            "directory mode must audit src/main.rs as a crate root: {dir_err}"
-        );
+        let dir_run = run_audit_crate_root(None, crate_dir.to_str().expect("utf8"));
+        assert_p7_violating(&dir_run, with_lib, "directory");
 
         // Explicit-file mode: the positional src/main.rs is classified as a
         // crate root through the same fallible resolver against the nearest
         // Cargo.toml (the P1#7 propagation path).
-        let file_run = Command::new(bin)
-            .args(["audit-rust", main_path.to_str().expect("utf8")])
-            .output()
-            .expect("run audit-rust positional file");
-        assert_eq!(
-            file_run.status.code(),
-            Some(1),
-            "with_lib={with_lib} file mode must audit src/main.rs as root: {}",
-            String::from_utf8_lossy(&file_run.stderr)
-        );
-        let file_err = String::from_utf8_lossy(&file_run.stderr);
-        assert!(
-            file_err.contains("src/main.rs"),
-            "file stderr must name src/main.rs: {file_err}"
-        );
-        assert!(
-            file_err.contains("forbid(unsafe_code)"),
-            "file mode must classify src/main.rs as a crate root: {file_err}"
-        );
+        let file_run = run_gate(&["audit-rust", main_path.to_str().expect("utf8")]);
+        assert_p7_violating(&file_run, with_lib, "file");
     }
 
     // A fully clean main root exits 0 in both modes, proving the resolved
     // root is audited (and passes) rather than silently skipped.
     let clean = TempDir::new("p7-cli-clean");
     let clean_dir = clean.path().join("demo");
-    write_file(&clean_dir, "Cargo.toml", manifest);
-    write_file(
-        &clean_dir,
-        "src/main.rs",
-        b"#![forbid(unsafe_code)]\n\nfn main() {}\n",
+    write_file(&clean_dir, "Cargo.toml", P7_MANIFEST);
+    write_file(&clean_dir, "src/main.rs", R7_CLEAN_FORBID_RS);
+    assert_exit_code(
+        &run_audit_crate_root(None, clean_dir.to_str().expect("utf8")),
+        0,
+        "P7 clean directory mode must pass",
     );
-    let ok_dir = Command::new(bin)
-        .args([
-            "audit-rust",
-            "--crate-root",
-            clean_dir.to_str().expect("utf8"),
-        ])
-        .output()
-        .expect("run clean directory audit");
-    assert_eq!(
-        ok_dir.status.code(),
-        Some(0),
-        "clean directory mode must pass: {}",
-        String::from_utf8_lossy(&ok_dir.stderr)
-    );
-    let ok_file = Command::new(bin)
-        .args([
-            "audit-rust",
-            clean_dir.join("src/main.rs").to_str().expect("utf8"),
-        ])
-        .output()
-        .expect("run clean file audit");
-    assert_eq!(
-        ok_file.status.code(),
-        Some(0),
-        "clean file mode must pass: {}",
-        String::from_utf8_lossy(&ok_file.stderr)
+    let clean_main = clean_dir.join("src/main.rs");
+    assert_exit_code(
+        &run_gate(&["audit-rust", clean_main.to_str().expect("utf8")]),
+        0,
+        "P7 clean file mode must pass",
     );
 }
-
-/// Run `spawn-gate audit-rust --crate-root <root_arg>`, optionally with the
-/// child process working directory set to `cwd` (the gate invokes the CLI as
-/// `audit-rust --crate-root .` from inside the crate).
-fn run_audit_rust_crate_root(
-    bin: &str,
-    cwd: Option<&Path>,
-    root_arg: &str,
-) -> std::process::Output {
-    let mut cmd = Command::new(bin);
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-    cmd.args(["audit-rust", "--crate-root", root_arg])
-        .output()
-        .expect("run spawn-gate audit-rust")
-}
-
-/// Assert an `audit-rust` invocation failed at target resolution with CLI
-/// exit 2 and that stderr contains every expected fragment.
-fn assert_audit_resolver_exit2(out: &std::process::Output, fragments: &[&str], scenario: &str) {
-    assert_eq!(
-        out.status.code(),
-        Some(2),
-        "{scenario} must exit 2: stdout={} stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let err = String::from_utf8_lossy(&out.stderr);
-    for fragment in fragments.iter().copied() {
-        assert!(
-            err.contains(fragment),
-            "{scenario} stderr must contain {fragment:?}: {err}"
-        );
-    }
-}
-
-/// The Cargo-style MF ambiguity fragment for a package-named path-less bin
-/// with both `src/main.rs` and `src/bin/demo.rs` present.
-const R5_MF_AMBIGUITY: &str = "`src/main.rs` and `src/bin/demo.rs`";
 
 #[test]
 fn cli_audit_rust_workspace_member_inherits_ancestor_edition_2024() {
@@ -1018,9 +1105,6 @@ fn cli_audit_rust_workspace_member_inherits_ancestor_edition_2024() {
     // to edition 2015). The inherited 2024 edition makes the MF path-less
     // bin layout the Cargo-exact ambiguity -> exit 2. An absolute root
     // must behave identically.
-    let bin = env!("CARGO_BIN_EXE_spawn-gate");
-    let bare_rs = b"fn main() {}\n";
-
     let ws = TempDir::new("r5-cli-ws-member-2024");
     let ws_root = ws.path().join("ws");
     write_file(
@@ -1029,22 +1113,19 @@ fn cli_audit_rust_workspace_member_inherits_ancestor_edition_2024() {
         b"[workspace]\nmembers = [\"crates/demo\"]\n\n[workspace.package]\nedition = \"2024\"\n",
     );
     let member = ws_root.join("crates/demo");
-    write_file(
+    write_mf_member(
         &member,
-        "Cargo.toml",
         b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition.workspace = true\nautobins = false\n\n[[bin]]\nname = \"demo\"\n",
     );
-    write_file(&member, "src/main.rs", bare_rs);
-    write_file(&member, "src/bin/demo.rs", bare_rs);
 
-    let dot_run = run_audit_rust_crate_root(bin, Some(&member), ".");
+    let dot_run = run_audit_crate_root(Some(&member), ".");
     assert_audit_resolver_exit2(
         &dot_run,
         &["cannot infer path for `demo` bin", R5_MF_AMBIGUITY],
         "scenario (a) --crate-root .",
     );
 
-    let abs_run = run_audit_rust_crate_root(bin, None, member.to_str().expect("utf8"));
+    let abs_run = run_audit_crate_root(None, member.to_str().expect("utf8"));
     assert_audit_resolver_exit2(
         &abs_run,
         &[R5_MF_AMBIGUITY],
@@ -1059,9 +1140,6 @@ fn cli_audit_rust_package_workspace_pointer_inherits_edition_2024() {
     // the crate's absolute directory and honored FIRST; the pointed
     // workspace's `[workspace.package].edition = "2024"` drives the MF
     // layout to the modern ambiguity -> exit 2.
-    let bin = env!("CARGO_BIN_EXE_spawn-gate");
-    let bare_rs = b"fn main() {}\n";
-
     let pointer = TempDir::new("r5-cli-package-workspace-pointer");
     let root = pointer.path();
     write_file(
@@ -1070,15 +1148,12 @@ fn cli_audit_rust_package_workspace_pointer_inherits_edition_2024() {
         b"[workspace]\nmembers = []\n\n[workspace.package]\nedition = \"2024\"\n",
     );
     let member = root.join("pkg");
-    write_file(
+    write_mf_member(
         &member,
-        "Cargo.toml",
         b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition.workspace = true\nworkspace = \"../custom-ws\"\nautobins = false\n\n[[bin]]\nname = \"demo\"\n",
     );
-    write_file(&member, "src/main.rs", bare_rs);
-    write_file(&member, "src/bin/demo.rs", bare_rs);
 
-    let run = run_audit_rust_crate_root(bin, Some(&member), ".");
+    let run = run_audit_crate_root(Some(&member), ".");
     assert_audit_resolver_exit2(
         &run,
         &["cannot infer path for `demo` bin", R5_MF_AMBIGUITY],
@@ -1093,20 +1168,14 @@ fn cli_audit_rust_orphan_edition_workspace_fails_closed() {
     // in its own manifest or any ancestor Cargo.toml must fail with CLI
     // exit 2 and an explicit error. It must NOT silently default to edition
     // 2015, which would resolve the MF layout to src/main.rs and audit it.
-    let bin = env!("CARGO_BIN_EXE_spawn-gate");
-    let bare_rs = b"fn main() {}\n";
-
     let orphan = TempDir::new("r5-cli-orphan-edition-workspace");
     let orphan_dir = orphan.path().join("orphan");
-    write_file(
+    write_mf_member(
         &orphan_dir,
-        "Cargo.toml",
         b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition.workspace = true\nautobins = false\n\n[[bin]]\nname = \"demo\"\n",
     );
-    write_file(&orphan_dir, "src/main.rs", bare_rs);
-    write_file(&orphan_dir, "src/bin/demo.rs", bare_rs);
 
-    let run = run_audit_rust_crate_root(bin, Some(&orphan_dir), ".");
+    let run = run_audit_crate_root(Some(&orphan_dir), ".");
     assert_audit_resolver_exit2(
         &run,
         &["edition.workspace = true but no readable [workspace.package].edition"],
@@ -1123,9 +1192,6 @@ fn cli_audit_rust_r6_nearest_workspace_missing_edition_exits_2() {
     // manifest only and audit-rust must exit 2. Real Cargo 1.95 metadata
     // exits 101 with "`workspace.package.edition` was not defined" and never
     // falls back to the outer workspace's 2015.
-    let bin = env!("CARGO_BIN_EXE_spawn-gate");
-    let bare_rs = b"fn main() {}\n";
-
     let nested = TempDir::new("r6-cli-nearest-workspace-no-edition");
     let outer = nested.path().join("outer");
     write_file(
@@ -1141,9 +1207,9 @@ fn cli_audit_rust_r6_nearest_workspace_missing_edition_exits_2() {
         "Cargo.toml",
         b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition.workspace = true\nautobins = false\n\n[[bin]]\nname = \"demo\"\n",
     );
-    write_file(&member, "src/main.rs", bare_rs);
+    write_file(&member, "src/main.rs", R7_BARE_RS);
 
-    let run = run_audit_rust_crate_root(bin, Some(&member), ".");
+    let run = run_audit_crate_root(Some(&member), ".");
     assert_audit_resolver_exit2(
         &run,
         &[
@@ -1163,11 +1229,6 @@ fn cli_audit_rust_r6_literal_edition_2015_beats_workspace_2024() {
     // src/demo.rs is the resolved clean root and audit-rust exits 0; the old
     // pointer-first ordering inherited 2024, found no modern candidate, and
     // exited 2 (or mis-resolved).
-    let bin = env!("CARGO_BIN_EXE_spawn-gate");
-    // A clean audited crate root: the gate's lint contract requires the
-    // unconditional `#![forbid(unsafe_code)]` inner attribute.
-    let clean_bin = b"#![forbid(unsafe_code)]\n\nfn main() {}\n";
-
     let lit = TempDir::new("r6-cli-literal-2015-beats-pointer");
     let ws_root = lit.path().join("ws");
     write_file(
@@ -1181,203 +1242,36 @@ fn cli_audit_rust_r6_literal_edition_2015_beats_workspace_2024() {
         "Cargo.toml",
         b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2015\"\nworkspace = \"..\"\nautobins = false\n\n[[bin]]\nname = \"demo\"\n",
     );
-    write_file(&member, "src/demo.rs", clean_bin);
+    // A clean audited crate root: the gate's lint contract requires the
+    // unconditional `#![forbid(unsafe_code)]` inner attribute.
+    write_file(&member, "src/demo.rs", R7_CLEAN_FORBID_RS);
 
-    let run = run_audit_rust_crate_root(bin, Some(&member), ".");
-    assert_eq!(
-        run.status.code(),
-        Some(0),
-        "literal 2015 must resolve src/demo.rs and audit cleanly: stdout={} stderr={}",
-        String::from_utf8_lossy(&run.stdout),
-        String::from_utf8_lossy(&run.stderr)
+    let run = run_audit_crate_root(Some(&member), ".");
+    assert_exit_code(
+        &run,
+        0,
+        "literal 2015 must resolve src/demo.rs and audit cleanly",
     );
-}
-
-/// Member manifest shared by every R7 workspace-precedence matrix case:
-/// edition inherited from the selected workspace, implicit targets disabled,
-/// and one path-less package-named bin whose resolution exposes the edition
-/// (modern -> M/F ambiguity; 2015 -> top-level `src/demo.rs`).
-const R7_MATRIX_MEMBER_TOML: &[u8] =
-    b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition.workspace = true\n\
-      autobins = false\n\n[[bin]]\nname = \"demo\"\n";
-const R7_CLEAN_FORBID_RS: &[u8] = b"#![forbid(unsafe_code)]\n\nfn main() {}\n";
-const R7_BARE_RS: &[u8] = b"fn main() {}\n";
-
-/// Build one R7 nested workspace `exclude`/`members` case and run the real
-/// `spawn-gate audit-rust --crate-root <member>` binary. When
-/// `clean_legacy_root` is set the legacy-resolved `src/demo.rs` carries the
-/// required unconditional forbid so a successfully selected inner 2015
-/// workspace audits to exit 0.
-fn run_r7_exclude_matrix_case(
-    tmp: &TempDir,
-    outer_toml: &[u8],
-    inner_rel: &str,
-    inner_toml: Option<&[u8]>,
-    member_rel: &str,
-    clean_legacy_root: bool,
-) -> std::process::Output {
-    let root = tmp.path();
-    write_file(root, "Cargo.toml", outer_toml);
-    if let Some(inner) = inner_toml {
-        write_file(root, &format!("{inner_rel}/Cargo.toml"), inner);
-    }
-    let member = root.join(member_rel);
-    write_file(&member, "Cargo.toml", R7_MATRIX_MEMBER_TOML);
-    write_file(&member, "src/main.rs", R7_BARE_RS);
-    write_file(&member, "src/bin/demo.rs", R7_BARE_RS);
-    write_file(
-        &member,
-        "src/demo.rs",
-        if clean_legacy_root {
-            R7_CLEAN_FORBID_RS
-        } else {
-            R7_BARE_RS
-        },
-    );
-    let bin = env!("CARGO_BIN_EXE_spawn-gate");
-    Command::new(bin)
-        .args([
-            "audit-rust",
-            "--crate-root",
-            member.to_str().expect("member path is utf8"),
-        ])
-        .output()
-        .expect("run spawn-gate audit-rust for R7 matrix case")
 }
 
 #[test]
 fn cli_audit_rust_r7_workspace_exclude_members_precedence() {
     // Codex R7 P1 #1 real-binary closure for prescribed cases (a)-(d).
-    let outer_2024_demo =
-        b"[workspace]\nmembers = [\"inner/demo\"]\n\n[workspace.package]\nedition = \"2024\"\n";
-    let outer_2015_demo =
-        b"[workspace]\nmembers = [\"inner/demo\"]\n\n[workspace.package]\nedition = \"2015\"\n";
-    let outer_2024_sub =
-        b"[workspace]\nmembers = [\"inner/sub/demo\"]\n\n[workspace.package]\nedition = \"2024\"\n";
-    let outer_2024_crates =
-        b"[workspace]\nmembers = [\"inner/crates/demo\"]\n\n[workspace.package]\nedition = \"2024\"\n";
-
-    // (a) Outer `members = ["inner/demo"]` @2024; inner excludes plain
-    // `demo` with no edition. The excluding inner workspace is skipped and
-    // the outer 2024 edition produces the modern M/F ambiguity -> exit 2.
-    let a = TempDir::new("r7-cli-a-plain-exclude");
-    let out_a = run_r7_exclude_matrix_case(
-        &a,
-        outer_2024_demo,
-        "inner",
-        Some(b"[workspace]\nexclude = [\"demo\"]\n"),
-        "inner/demo",
-        false,
-    );
-    assert_audit_resolver_exit2(
-        &out_a,
-        &["cannot infer path for `demo` bin", R5_MF_AMBIGUITY],
-        "R7 (a) plain exclude skipped, outer 2024 wins",
-    );
-
-    // (b) Inner lists `members = ["demo"]` together with
-    // `exclude = ["demo"]` and declares no edition; `members` wins, the
-    // inner workspace is selected, and its missing edition is exit 2 naming
-    // the inner manifest (the outer 2015 must not be consulted).
-    let b = TempDir::new("r7-cli-b-members-beats-exclude");
-    let out_b = run_r7_exclude_matrix_case(
-        &b,
-        outer_2015_demo,
-        "inner",
-        Some(b"[workspace]\nmembers = [\"demo\"]\nexclude = [\"demo\"]\n"),
-        "inner/demo",
-        false,
-    );
-    assert_audit_resolver_exit2(
-        &out_b,
-        &[
-            "nearest workspace manifest",
-            "inner/Cargo.toml",
-            "[workspace.package].edition",
-        ],
-        "R7 (b) members precedence selects edition-less inner",
-    );
-
-    // (c) Inner `exclude = ["sub"]` covers the descendant package at
-    // `inner/sub/demo` by directory prefix; skip to the outer @2024.
-    let c = TempDir::new("r7-cli-c-dir-prefix-exclude");
-    let out_c = run_r7_exclude_matrix_case(
-        &c,
-        outer_2024_sub,
-        "inner",
-        Some(b"[workspace]\nexclude = [\"sub\"]\n"),
-        "inner/sub/demo",
-        false,
-    );
-    assert_audit_resolver_exit2(
-        &out_c,
-        &[R5_MF_AMBIGUITY],
-        "R7 (c) directory-prefix exclude skips inner",
-    );
-
-    // (d1) A GLOB in `exclude = ["crates/*"]` is NOT expanded during
-    // Cargo 1.95's nearest-root `is_excluded` literal prefix walk: the
-    // literal component `*` does not prefix-match `crates/demo`, so the
-    // edition-less inner workspace is selected and the CLI exits 2 naming
-    // inner/Cargo.toml + the missing edition (real `cargo metadata` 1.95
-    // rc101 "`workspace.package.edition` was not defined"). The outer 2024
-    // M/F ambiguity is never reached (Codex R8 P1 #1; reverses the R8
-    // glob-expansion expectation).
-    let d1 = TempDir::new("r8-cli-d1-glob-exclude-literal");
-    let out_d1 = run_r7_exclude_matrix_case(
-        &d1,
-        outer_2024_crates,
-        "inner",
-        Some(b"[workspace]\nexclude = [\"crates/*\"]\n"),
-        "inner/crates/demo",
-        false,
-    );
-    assert_audit_resolver_exit2(
-        &out_d1,
-        &["inner/Cargo.toml", "[workspace.package].edition"],
-        "R8 (d1) literal glob exclude selects the edition-less inner ws",
-    );
-
-    // (d2) `members = ["crates/demo"]` overrides `exclude = ["crates/*"]`;
-    // the inner workspace declares edition 2015, so the legacy chain
-    // resolves the clean `src/demo.rs` root and audit-rust exits 0. This
-    // proves the inner workspace (not the outer 2024) was selected.
-    let d2 = TempDir::new("r7-cli-d2-members-overrides-glob");
-    let out_d2 = run_r7_exclude_matrix_case(
-        &d2,
-        outer_2024_crates,
-        "inner",
-        Some(
-            b"[workspace]\nmembers = [\"crates/demo\"]\nexclude = [\"crates/*\"]\n\n\
-              [workspace.package]\nedition = \"2015\"\n",
-        ),
-        "inner/crates/demo",
-        true,
-    );
-    assert_eq!(
-        out_d2.status.code(),
-        Some(0),
-        "R7 (d2) members override + inner 2015 must audit cleanly: stdout={} stderr={}",
-        String::from_utf8_lossy(&out_d2.stdout),
-        String::from_utf8_lossy(&out_d2.stderr)
-    );
-
-    // (d3) Same members-over-glob precedence but the inner workspace has no
-    // edition: fail closed against the inner manifest with exit 2.
-    let d3 = TempDir::new("r7-cli-d3-members-overrides-glob-no-ed");
-    let out_d3 = run_r7_exclude_matrix_case(
-        &d3,
-        outer_2024_crates,
-        "inner",
-        Some(b"[workspace]\nmembers = [\"crates/demo\"]\nexclude = [\"crates/*\"]\n"),
-        "inner/crates/demo",
-        false,
-    );
-    assert_audit_resolver_exit2(
-        &out_d3,
-        &["inner/Cargo.toml", "[workspace.package].edition"],
-        "R7 (d3) members precedence selects edition-less inner",
-    );
+    for case in R7_MATRIX_CASES {
+        let tmp = TempDir::new(case.prefix);
+        let out = run_r7_exclude_matrix_case(
+            &tmp,
+            case.outer_toml,
+            case.inner_rel,
+            case.inner_toml,
+            case.member_rel,
+            case.clean_legacy_root,
+        );
+        assert_exit_code(&out, case.exit_code, case.label);
+        for fragment in case.fragments.iter().copied() {
+            assert_stderr_contains(&out, fragment);
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1392,7 +1286,6 @@ fn cli_audit_rust_r7_symlinked_bin_outside_package_forbid_enforced() {
     // must then enforce the root `#![forbid(unsafe_code)]` policy identically.
     use std::os::unix::fs::symlink;
 
-    let bin = env!("CARGO_BIN_EXE_spawn-gate");
     let tmp = TempDir::new("r7-cli-symlink-outside");
     let root = tmp.path();
     let demo = root.join("demo");
@@ -1417,63 +1310,39 @@ fn cli_audit_rust_r7_symlinked_bin_outside_package_forbid_enforced() {
     let positional = "demo/src/bin/tool.rs";
 
     // Violating content: root-mode gate rejects via --crate-root ...
-    let root_violating = run_audit_rust_crate_root(bin, Some(root), "demo");
-    assert_eq!(
-        root_violating.status.code(),
-        Some(1),
-        "--crate-root mode must reject the symlinked root missing forbid: stdout={} stderr={}",
-        String::from_utf8_lossy(&root_violating.stdout),
-        String::from_utf8_lossy(&root_violating.stderr)
+    let root_violating = run_audit_crate_root(Some(root), "demo");
+    assert_exit_code(
+        &root_violating,
+        1,
+        "--crate-root mode must reject the symlinked root missing forbid",
     );
-    let root_err = String::from_utf8_lossy(&root_violating.stderr);
-    assert!(
-        root_err.contains("forbid(unsafe_code)"),
-        "--crate-root stderr must name the missing forbid: {root_err}"
-    );
+    assert_stderr_contains(&root_violating, "forbid(unsafe_code)");
 
     // ... and via the positional symlink path (the R7 P1 #2 regression).
-    let file_violating = Command::new(bin)
-        .current_dir(root)
-        .args(["audit-rust", positional])
-        .output()
-        .expect("run positional audit-rust on symlink");
-    assert_eq!(
-        file_violating.status.code(),
-        Some(1),
-        "positional symlink mode must reject the symlinked root missing forbid: stdout={} stderr={}",
-        String::from_utf8_lossy(&file_violating.stdout),
-        String::from_utf8_lossy(&file_violating.stderr)
+    let file_violating = run_gate_in(root, &["audit-rust", positional]);
+    assert_exit_code(
+        &file_violating,
+        1,
+        "positional symlink mode must reject the symlinked root missing forbid",
     );
-    let file_err = String::from_utf8_lossy(&file_violating.stderr);
-    assert!(
-        file_err.contains("forbid(unsafe_code)"),
-        "positional stderr must name the missing forbid: {file_err}"
-    );
+    assert_stderr_contains(&file_violating, "forbid(unsafe_code)");
 
     // Replace the out-of-tree target with a clean root (the symlink itself is
     // untouched); both entry modes must now pass with exit 0.
     write_file(root, "shared/tool_impl.rs", R7_CLEAN_FORBID_RS);
 
-    let root_clean = run_audit_rust_crate_root(bin, Some(root), "demo");
-    assert_eq!(
-        root_clean.status.code(),
-        Some(0),
-        "--crate-root mode must pass the forbid-bearing symlinked root: stdout={} stderr={}",
-        String::from_utf8_lossy(&root_clean.stdout),
-        String::from_utf8_lossy(&root_clean.stderr)
+    let root_clean = run_audit_crate_root(Some(root), "demo");
+    assert_exit_code(
+        &root_clean,
+        0,
+        "--crate-root mode must pass the forbid-bearing symlinked root",
     );
 
-    let file_clean = Command::new(bin)
-        .current_dir(root)
-        .args(["audit-rust", positional])
-        .output()
-        .expect("run positional audit-rust on clean symlink");
-    assert_eq!(
-        file_clean.status.code(),
-        Some(0),
-        "positional symlink mode must pass the forbid-bearing root: stdout={} stderr={}",
-        String::from_utf8_lossy(&file_clean.stdout),
-        String::from_utf8_lossy(&file_clean.stderr)
+    let file_clean = run_gate_in(root, &["audit-rust", positional]);
+    assert_exit_code(
+        &file_clean,
+        0,
+        "positional symlink mode must pass the forbid-bearing root",
     );
 }
 
@@ -1487,9 +1356,6 @@ fn cli_audit_rust_r8_headline_glob_members_literal_exclude() {
     // no edition. Cargo's literal `is_excluded` skips the inner workspace
     // (the glob member is a literal `*` component that does not match; the
     // literal exclude does), so the member inherits the outer 2024 edition.
-    let bin = env!("CARGO_BIN_EXE_spawn-gate");
-    let outer_2024_crates =
-        b"[workspace]\nmembers = [\"inner/crates/demo\"]\n\n[workspace.package]\nedition = \"2024\"\n";
     let inner_e = b"[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/demo\"]\n";
 
     // Ambiguity variant (M + F bare files via the shared matrix builder):
@@ -1497,7 +1363,7 @@ fn cli_audit_rust_r8_headline_glob_members_literal_exclude() {
     let amb = TempDir::new("r8-cli-e-headline-amb");
     let out_amb = run_r7_exclude_matrix_case(
         &amb,
-        outer_2024_crates,
+        R7_OUTER_2024_CRATES,
         "inner",
         Some(inner_e),
         "inner/crates/demo",
@@ -1514,25 +1380,16 @@ fn cli_audit_rust_r8_headline_glob_members_literal_exclude() {
     // cleanly with exit 0.
     let clean = TempDir::new("r8-cli-e-headline-clean");
     let root = clean.path();
-    write_file(root, "Cargo.toml", outer_2024_crates);
+    write_file(root, "Cargo.toml", R7_OUTER_2024_CRATES);
     write_file(root, "inner/Cargo.toml", inner_e);
     let member = root.join("inner/crates/demo");
     write_file(&member, "Cargo.toml", R7_MATRIX_MEMBER_TOML);
     write_file(&member, "src/main.rs", R7_CLEAN_FORBID_RS);
-    let out_clean = Command::new(bin)
-        .args([
-            "audit-rust",
-            "--crate-root",
-            member.to_str().expect("member path is utf8"),
-        ])
-        .output()
-        .expect("run spawn-gate audit-rust for R8 headline E clean");
-    assert_eq!(
-        out_clean.status.code(),
-        Some(0),
-        "R8 headline E clean inherited-2024 main must audit cleanly: stdout={} stderr={}",
-        String::from_utf8_lossy(&out_clean.stdout),
-        String::from_utf8_lossy(&out_clean.stderr)
+    let out_clean = run_audit_crate_root(None, member.to_str().expect("member path is utf8"));
+    assert_exit_code(
+        &out_clean,
+        0,
+        "R8 headline E clean inherited-2024 main must audit cleanly",
     );
 }
 
@@ -1549,7 +1406,6 @@ fn cli_audit_rust_r8_alias_directory_symlink_canonical_fallback() {
     // heuristic return false, so the violating root exited 0.
     use std::os::unix::fs::symlink;
 
-    let bin = env!("CARGO_BIN_EXE_spawn-gate");
     let tmp = TempDir::new("r8-cli-alias-dir-symlink");
     let root = tmp.path();
     let demo = root.join("demo");
@@ -1571,56 +1427,25 @@ fn cli_audit_rust_r8_alias_directory_symlink_canonical_fallback() {
 
     let run_alias = |content: &[u8]| {
         write_file(&demo, "src/bin/tool.rs", content);
-        Command::new(bin)
-            .current_dir(root)
-            .args(["audit-rust", "alias/tool.rs"])
-            .output()
-            .expect("run positional audit-rust on alias/tool.rs")
+        run_gate_in(root, &["audit-rust", "alias/tool.rs"])
     };
 
     // Violating root (no forbid): relative alias path -> exit 1 naming the
     // missing unconditional forbid.
     let violating = run_alias(R7_BARE_RS);
-    assert_eq!(
-        violating.status.code(),
-        Some(1),
-        "alias/tool.rs missing forbid must exit 1: stdout={} stderr={}",
-        String::from_utf8_lossy(&violating.stdout),
-        String::from_utf8_lossy(&violating.stderr)
-    );
-    let violating_err = String::from_utf8_lossy(&violating.stderr);
-    assert!(
-        violating_err.contains("forbid(unsafe_code)"),
-        "alias/tool.rs stderr must name the missing forbid: {violating_err}"
-    );
+    assert_exit_code(&violating, 1, "alias/tool.rs missing forbid must exit 1");
+    assert_stderr_contains(&violating, "forbid(unsafe_code)");
 
     // The absolute alias spelling must classify identically.
-    let abs = Command::new(bin)
-        .args(["audit-rust", &root.join("alias/tool.rs").to_string_lossy()])
-        .output()
-        .expect("run absolute alias audit-rust");
-    assert_eq!(
-        abs.status.code(),
-        Some(1),
-        "absolute alias/tool.rs missing forbid must exit 1: stdout={} stderr={}",
-        String::from_utf8_lossy(&abs.stdout),
-        String::from_utf8_lossy(&abs.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&abs.stderr).contains("forbid(unsafe_code)"),
-        "absolute alias stderr must name the missing forbid"
-    );
+    let abs_path = root.join("alias/tool.rs");
+    let abs = run_gate(&["audit-rust", abs_path.to_str().expect("utf8")]);
+    assert_exit_code(&abs, 1, "absolute alias/tool.rs missing forbid must exit 1");
+    assert_stderr_contains(&abs, "forbid(unsafe_code)");
 
     // Replacing the real root with a forbid-bearing file (the alias link is
     // untouched) must make both the relative invocation pass with exit 0.
     let clean = run_alias(R7_CLEAN_FORBID_RS);
-    assert_eq!(
-        clean.status.code(),
-        Some(0),
-        "alias/tool.rs carrying forbid must exit 0: stdout={} stderr={}",
-        String::from_utf8_lossy(&clean.stdout),
-        String::from_utf8_lossy(&clean.stderr)
-    );
+    assert_exit_code(&clean, 0, "alias/tool.rs carrying forbid must exit 0");
 }
 
 #[cfg(unix)]
@@ -1637,7 +1462,6 @@ fn cli_audit_rust_r9_p1_1_autobins_false_symlinked_main_not_heuristic_root() {
     // enforcing the root forbid (pre-fix it exited 1 with MissingForbid).
     use std::os::unix::fs::symlink;
 
-    let bin = env!("CARGO_BIN_EXE_spawn-gate");
     let tmp = TempDir::new("r9-cli-p1-1-heuristic-gate");
     let root = tmp.path();
     let demo = root.join("demo");
@@ -1655,38 +1479,18 @@ fn cli_audit_rust_r9_p1_1_autobins_false_symlinked_main_not_heuristic_root() {
     symlink("../../shared/main.rs", demo.join("src/main.rs"))
         .expect("demo/src/main.rs -> ../../shared/main.rs");
 
-    let run = Command::new(bin)
-        .current_dir(root)
-        .args(["audit-rust", "demo/src/main.rs"])
-        .output()
-        .expect("run positional audit-rust on the symlinked main");
-    assert_eq!(
-        run.status.code(),
-        Some(0),
+    let run = run_gate_in(root, &["audit-rust", "demo/src/main.rs"]);
+    assert_exit_code(
+        &run,
+        0,
         "the manifest-listed-target set must gate the heuristic; the unlisted \
-         symlinked main is a submodule, not a root: stdout={} stderr={}",
-        String::from_utf8_lossy(&run.stdout),
-        String::from_utf8_lossy(&run.stderr)
+         symlinked main is a submodule, not a root",
     );
-    let err = String::from_utf8_lossy(&run.stderr);
-    assert!(
-        !err.contains("forbid(unsafe_code)"),
-        "a non-root file must not receive the root forbid diagnostic: {err}"
-    );
+    assert_stderr_lacks(&run, "forbid(unsafe_code)");
 
     // Control: the genuine library root carries forbid and audits cleanly.
-    let lib_run = Command::new(bin)
-        .current_dir(root)
-        .args(["audit-rust", "demo/src/lib.rs"])
-        .output()
-        .expect("run positional audit-rust on lib.rs");
-    assert_eq!(
-        lib_run.status.code(),
-        Some(0),
-        "the real forbid-bearing lib root must pass: stdout={} stderr={}",
-        String::from_utf8_lossy(&lib_run.stdout),
-        String::from_utf8_lossy(&lib_run.stderr)
-    );
+    let lib_run = run_gate_in(root, &["audit-rust", "demo/src/lib.rs"]);
+    assert_exit_code(&lib_run, 0, "the real forbid-bearing lib root must pass");
 }
 
 #[test]
@@ -1703,14 +1507,9 @@ fn cli_audit_rust_r9_p1_2_dotdot_exclude_inherits_inner_2015() {
     // `src/demo.rs`, which carries the required forbid -> exit 0. Pre-fix
     // spawn-gate folded the `..`, skipped inner to outer 2024, and exited 2
     // with the modern M/F ambiguity.
-    let bin = env!("CARGO_BIN_EXE_spawn-gate");
     let tmp = TempDir::new("r9-cli-p1-2-dotdot-exclude");
     let root = tmp.path();
-    write_file(
-        root,
-        "Cargo.toml",
-        b"[workspace]\nmembers = [\"inner/crates/demo\"]\n\n[workspace.package]\nedition = \"2024\"\n",
-    );
+    write_file(root, "Cargo.toml", R7_OUTER_2024_CRATES);
     write_file(
         root,
         "inner/Cargo.toml",
@@ -1723,41 +1522,24 @@ fn cli_audit_rust_r9_p1_2_dotdot_exclude_inherits_inner_2015() {
     write_file(&member, "src/bin/demo.rs", R7_BARE_RS);
     write_file(&member, "src/demo.rs", R7_CLEAN_FORBID_RS);
 
-    let out = Command::new(bin)
-        .args([
-            "audit-rust",
-            "--crate-root",
-            member.to_str().expect("member path is utf8"),
-        ])
-        .output()
-        .expect("run spawn-gate audit-rust for R9 P1 #2 dotdot exclude");
-    assert_eq!(
-        out.status.code(),
-        Some(0),
+    let out = run_audit_crate_root(None, member.to_str().expect("member path is utf8"));
+    assert_exit_code(
+        &out,
+        0,
         "the literal `..` exclude must leave inner 2015 selected and resolve \
-         forbid-bearing src/demo.rs cleanly: stdout={} stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+         forbid-bearing src/demo.rs cleanly",
     );
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !err.contains("cannot infer path") && !err.contains("multiple target files"),
-        "must not hit the outer-2024 M/F ambiguity: {err}"
-    );
+    assert_stderr_lacks(&out, "cannot infer path");
+    assert_stderr_lacks(&out, "multiple target files");
 
     // Positional mode on the resolved legacy root classifies it as a root and
     // enforces the same forbid policy (already satisfied by the fixture).
-    let file_out = Command::new(bin)
-        .args(["audit-rust", &member.join("src/demo.rs").to_string_lossy()])
-        .output()
-        .expect("run positional audit-rust on resolved src/demo.rs");
-    assert_eq!(
-        file_out.status.code(),
-        Some(0),
-        "positional src/demo.rs is the inner-2015 resolved root and is clean: \
-         stdout={} stderr={}",
-        String::from_utf8_lossy(&file_out.stdout),
-        String::from_utf8_lossy(&file_out.stderr)
+    let legacy_root = member.join("src/demo.rs");
+    let file_out = run_gate(&["audit-rust", legacy_root.to_str().expect("utf8")]);
+    assert_exit_code(
+        &file_out,
+        0,
+        "positional src/demo.rs is the inner-2015 resolved root and is clean",
     );
 }
 
@@ -1776,7 +1558,6 @@ fn cli_audit_rust_r9_p1_3_combined_alias_directory_and_file_symlink() {
     // violating root exited 0.
     use std::os::unix::fs::symlink;
 
-    let bin = env!("CARGO_BIN_EXE_spawn-gate");
     let tmp = TempDir::new("r9-cli-p1-3-combined-alias");
     let root = tmp.path();
     let demo = root.join("demo");
@@ -1799,39 +1580,25 @@ fn cli_audit_rust_r9_p1_3_combined_alias_directory_and_file_symlink() {
         "fixture alias must be a directory symlink"
     );
 
-    let run_alias = || {
-        Command::new(bin)
-            .current_dir(root)
-            .args(["audit-rust", "alias/tool.rs"])
-            .output()
-            .expect("run positional audit-rust on combined alias/tool.rs")
-    };
+    let run_alias = || run_gate_in(root, &["audit-rust", "alias/tool.rs"]);
 
     // Violating target (no forbid): combined walk classifies the file as a
     // demo crate root -> exit 1 naming the missing forbid.
     let violating = run_alias();
-    assert_eq!(
-        violating.status.code(),
-        Some(1),
-        "combined alias+file-symlink missing forbid must exit 1: stdout={} stderr={}",
-        String::from_utf8_lossy(&violating.stdout),
-        String::from_utf8_lossy(&violating.stderr)
+    assert_exit_code(
+        &violating,
+        1,
+        "combined alias+file-symlink missing forbid must exit 1",
     );
-    let violating_err = String::from_utf8_lossy(&violating.stderr);
-    assert!(
-        violating_err.contains("forbid(unsafe_code)"),
-        "combined alias stderr must name the missing forbid: {violating_err}"
-    );
+    assert_stderr_contains(&violating, "forbid(unsafe_code)");
 
     // Replace the out-of-tree implementation with a forbid-bearing root (both
     // symlinks untouched) -> the same invocation must now exit 0.
     write_file(root, "shared/tool_impl.rs", R7_CLEAN_FORBID_RS);
     let clean = run_alias();
-    assert_eq!(
-        clean.status.code(),
-        Some(0),
-        "combined alias+file-symlink carrying forbid must exit 0: stdout={} stderr={}",
-        String::from_utf8_lossy(&clean.stdout),
-        String::from_utf8_lossy(&clean.stderr)
+    assert_exit_code(
+        &clean,
+        0,
+        "combined alias+file-symlink carrying forbid must exit 0",
     );
 }
