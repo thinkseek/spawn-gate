@@ -1830,6 +1830,34 @@ fn join_drain_bounded(handle: JoinHandle<Result<(), String>>, deadline: Instant)
 mod tests {
     use super::*;
 
+    /// Serializes the tests that allocate the shared `spawn-w4-plugin-snap-*`
+    /// temp prefix. The partial-root leak test diffs `std::env::temp_dir()`
+    /// by that prefix; without this lock a parallel sibling test's live
+    /// registry snapshot could be observed as a leaked root (CI runner race).
+    static PLUGIN_SNAP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Lock the plugin-snapshot test section, recovering a poisoned lock if a
+    /// previous test panicked while holding it.
+    fn plugin_snap_lock() -> std::sync::MutexGuard<'static, ()> {
+        PLUGIN_SNAP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether a temp entry is a `spawn-w4-plugin-snap-<pid>-...` root owned
+    /// by THIS test process. The pid segment keeps the leak assertion blind
+    /// to snapshot roots allocated by other test binaries running concurrently.
+    fn is_own_plugin_snap_root(path: &Path) -> bool {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        let Some(rest) = name.strip_prefix("spawn-w4-plugin-snap-") else {
+            return false;
+        };
+        let pid = std::process::id().to_string();
+        rest.split('-').next() == Some(pid.as_str())
+    }
+
     #[test]
     fn http_endpoint_ssrf_rules() {
         assert!(validate_http_judge_endpoint("j", "https://judge.example.com/hook").is_ok());
@@ -2133,6 +2161,7 @@ mod tests {
     #[test]
     fn plugin_load_seals_immutable_snapshot_with_locked_modes() {
         use std::os::unix::fs::PermissionsExt;
+        let _snap_lock = plugin_snap_lock();
         let dir = std::env::temp_dir().join(format!(
             "w4-plugin-snap-unit-{}-{}",
             std::process::id(),
@@ -2233,6 +2262,7 @@ mod tests {
     #[test]
     fn sealed_ref_verification_detects_same_uid_tamper() {
         use std::os::unix::fs::PermissionsExt;
+        let _snap_lock = plugin_snap_lock();
         let dir = unique_temp_dir("verify-tamper");
         let src = dir.join("tool.sh");
         fs::write(&src, b"#!/bin/sh\necho sealed\n").unwrap();
@@ -2272,16 +2302,15 @@ mod tests {
 
     #[test]
     fn failed_registry_load_removes_partial_snapshot_root() {
+        // Hold the section lock so parallel sibling plugin tests cannot
+        // contribute live snapshot roots to the before/after diff.
+        let _snap_lock = plugin_snap_lock();
         let temp = std::env::temp_dir();
         let before: std::collections::BTreeSet<PathBuf> = fs::read_dir(&temp)
             .unwrap()
             .flatten()
             .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("spawn-w4-plugin-snap-"))
-            })
+            .filter(|p| is_own_plugin_snap_root(p))
             .collect();
 
         let dir = unique_temp_dir("failed-load");
@@ -2315,11 +2344,7 @@ mod tests {
             .unwrap()
             .flatten()
             .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("spawn-w4-plugin-snap-"))
-            })
+            .filter(|p| is_own_plugin_snap_root(p))
             .collect();
         let leftovers: Vec<_> = after.difference(&before).collect();
         assert!(
