@@ -3,10 +3,11 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use spawn_gate::{
-    BaseCacheKey, BaseCacheKeyInputs, BaseCacheResult, CacheFingerprints, EXIT_BASE_DISAGREES,
-    EXIT_HOST_FAULT, EXIT_OK, GateFact, GateOutcome, GateRequest, ProtectedRules, RunOutcome,
-    RunTree, ScenarioExecutor, ScenarioHeader, ScenarioKind, ScenarioSpec, VerdictKind,
-    check_protected_and_build, extract_metric_line, gate_base_cache_key, run_gate,
+    BaseCacheKey, BaseCacheKeyInputs, BaseCacheResult, CacheFingerprints, CannotJudgeFact,
+    EXIT_BASE_DISAGREES, EXIT_HOST_FAULT, EXIT_OK, GateFact, GateOutcome, GateRequest, GateVerdict,
+    HostFaultFact, ProtectedRules, RunOutcome, RunTree, ScenarioExecutor, ScenarioHeader,
+    ScenarioKind, ScenarioSpec, VerdictKind, check_protected_and_build, extract_metric_line,
+    gate_base_cache_key, run_gate,
 };
 
 /// Scripted executor: each `(tree, scenario)` key gets FIFO code/stdout/
@@ -109,6 +110,17 @@ impl ScenarioExecutor for ScriptedExec {
     }
 }
 
+/// Build the common default-header, non-quarantined scenario spec for a
+/// `name` + `kind` pair (the 029.sh task-only header stays an explicit literal).
+fn scenario_spec(name: &'static str, kind: ScenarioKind) -> ScenarioSpec {
+    ScenarioSpec {
+        name: name.to_string(),
+        kind,
+        header: ScenarioHeader::default(),
+        quarantined: false,
+    }
+}
+
 fn base_req() -> GateRequest {
     GateRequest {
         base_commit: "1111111111111111111111111111111111111111".into(),
@@ -122,25 +134,10 @@ fn base_req() -> GateRequest {
         ],
         cargo_manifests: Vec::new(),
         rust_sources: Vec::new(),
-        task_scenario: Some(ScenarioSpec {
-            name: "180.sh".into(),
-            kind: ScenarioKind::Task,
-            header: ScenarioHeader::default(),
-            quarantined: false,
-        }),
+        task_scenario: Some(scenario_spec("180.sh", ScenarioKind::Task)),
         regression_scenarios: vec![
-            ScenarioSpec {
-                name: "check-tests.sh".into(),
-                kind: ScenarioKind::Check,
-                header: ScenarioHeader::default(),
-                quarantined: false,
-            },
-            ScenarioSpec {
-                name: "001.sh".into(),
-                kind: ScenarioKind::Objective,
-                header: ScenarioHeader::default(),
-                quarantined: false,
-            },
+            scenario_spec("check-tests.sh", ScenarioKind::Check),
+            scenario_spec("001.sh", ScenarioKind::Objective),
             ScenarioSpec {
                 name: "029.sh".into(),
                 kind: ScenarioKind::Objective,
@@ -173,11 +170,10 @@ fn fixed_test_fingerprints() -> CacheFingerprints {
     }
 }
 
-/// Fixed full v2 cache key (hex string) for the canonical single `001.sh`
-/// request built by [`single_scenario_req`].
-fn fixed_test_cache_key() -> String {
-    let deps: &[(&str, &[u8])] = &[];
-    let inputs = BaseCacheKeyInputs {
+/// The canonical v2 cache-key inputs shared by [`fixed_test_cache_key`] and
+/// the derived-lookup parity test; `base_commit` matches [`base_req`].
+fn fixed_test_key_inputs() -> BaseCacheKeyInputs<'static> {
+    BaseCacheKeyInputs {
         base_commit: "1111111111111111111111111111111111111111",
         scenario_name: "001.sh",
         scenario_bytes: b"#!/bin/sh\nexit 0\n",
@@ -186,9 +182,16 @@ fn fixed_test_cache_key() -> String {
         scenarios_key: "test-scenarios",
         binds_key: "test-binds",
         runs_alone: false,
-        depends_on: deps,
-    };
-    BaseCacheKey::compute_v2(&inputs).as_str().to_string()
+        depends_on: &[],
+    }
+}
+
+/// Fixed full v2 cache key (hex string) for the canonical single `001.sh`
+/// request built by [`single_scenario_req`].
+fn fixed_test_cache_key() -> String {
+    BaseCacheKey::compute_v2(&fixed_test_key_inputs())
+        .as_str()
+        .to_string()
 }
 
 /// Request with only the task scenario (`180.sh`) and no regression suite.
@@ -212,12 +215,7 @@ fn single_scenario_req(
 ) -> GateRequest {
     let mut req = base_req();
     req.task_scenario = None;
-    req.regression_scenarios = vec![ScenarioSpec {
-        name: "001.sh".to_string(),
-        kind,
-        header: ScenarioHeader::default(),
-        quarantined: false,
-    }];
+    req.regression_scenarios = vec![scenario_spec("001.sh", kind)];
     req.cache_fingerprints = fixed_test_fingerprints();
     if let Some(result) = cached {
         let key = gate_base_cache_key(&req, "001.sh");
@@ -253,6 +251,145 @@ fn cannot_judge_of(out: GateOutcome) -> spawn_gate::CannotJudgeFact {
 /// labels are pinned in the human-readable `| ...` lines).
 fn log_has(out: &GateOutcome, needle: &str) -> bool {
     out.log_lines.iter().any(|line| line.contains(needle))
+}
+
+/// Borrowing counterpart of [`verdict_of`] for assertion helpers that keep
+/// the outcome alive for several field pins.
+fn verdict(out: &GateOutcome) -> &GateVerdict {
+    match &out.fact {
+        Some(GateFact::Verdict(v)) => v,
+        other => panic!("expected Verdict fact, got {other:?}"),
+    }
+}
+
+fn host_fault(out: &GateOutcome) -> &HostFaultFact {
+    match &out.fact {
+        Some(GateFact::HostFault(f)) => f,
+        other => panic!("expected HostFault fact, got {other:?}"),
+    }
+}
+
+fn cannot_judge(out: &GateOutcome) -> &CannotJudgeFact {
+    match &out.fact {
+        Some(GateFact::CannotJudge(f)) => f,
+        other => panic!("expected CannotJudge fact, got {other:?}"),
+    }
+}
+
+/// The outcome fact's v1 single-line JSON (the shape the spawn-cli parity
+/// reader parses).
+fn json_line(out: &GateOutcome) -> String {
+    out.fact.as_ref().expect("fact").to_json_line()
+}
+
+fn assert_exit(out: &GateOutcome, code: i32) {
+    assert_eq!(
+        out.exit_code, code,
+        "exit code mismatch; logs: {:?}",
+        out.log_lines
+    );
+}
+
+/// Pin the exact per-tree call counts for one scenario: `(candidate, base)`.
+fn assert_calls(exec: &ScriptedExec, scenario: &str, candidate: usize, base: usize) {
+    assert_eq!(
+        exec.call_count(RunTree::Candidate, scenario),
+        candidate,
+        "candidate calls for {scenario}"
+    );
+    assert_eq!(
+        exec.call_count(RunTree::Base, scenario),
+        base,
+        "base calls for {scenario}"
+    );
+}
+
+/// The exact regression rejection shared by every candidate-pair failure
+/// that falls through to a passing base confirmation.
+fn assert_regression_rejected(out: &GateOutcome, scenario: &str) {
+    assert_exit(out, EXIT_OK);
+    let v = verdict(out);
+    assert_eq!(v.verdict, VerdictKind::Rejected);
+    let expected = format!("regression: {scenario} fails on the candidate");
+    assert_eq!(v.reason.as_deref(), Some(expected.as_str()));
+}
+
+/// A disjoint-name candidate flake is Accepted with the scenario recorded in
+/// both `flakes` and `passed`.
+fn assert_flake_accepted(out: &GateOutcome, scenario: &str) {
+    assert_exit(out, EXIT_OK);
+    let v = verdict(out);
+    assert_eq!(v.verdict, VerdictKind::Accepted);
+    assert_eq!(v.flakes, vec![scenario.to_string()]);
+    assert_eq!(v.passed, vec![scenario.to_string()]);
+}
+
+/// Assert the HostFault exit plus the exact chronological `runs` label,
+/// returning the fact for further field pins.
+fn hf_runs<'a>(out: &'a GateOutcome, runs: &str) -> &'a HostFaultFact {
+    assert_exit(out, EXIT_HOST_FAULT);
+    let hf = host_fault(out);
+    assert_eq!(hf.runs, runs);
+    hf
+}
+
+/// Assert the CannotJudge exit plus the exact chronological `runs` label.
+fn cj_runs<'a>(out: &'a GateOutcome, runs: &str) -> &'a CannotJudgeFact {
+    assert_exit(out, EXIT_HOST_FAULT);
+    let cj = cannot_judge(out);
+    assert_eq!(cj.runs, runs);
+    cj
+}
+
+/// CannotJudge arm whose reason must carry a route needle (e.g. `exit 5`).
+fn assert_cj_reason(out: &GateOutcome, runs: &str, needle: &str) {
+    let cj = cj_runs(out, runs);
+    assert!(
+        cj.reason.as_deref().unwrap_or_default().contains(needle),
+        "CannotJudge reason {:?} does not contain {needle:?}",
+        cj.reason
+    );
+}
+
+/// HostFault arm pinning the `on` routing label (e.g. `candidate and base`).
+fn assert_hf_on(out: &GateOutcome, runs: &str, on: &str) {
+    assert_eq!(hf_runs(out, runs).on, on);
+}
+
+/// The validator-defect HostFault shape: the evidence sentinel plus the
+/// exact defective scenario list.
+fn assert_validator_defect(out: &GateOutcome, runs: &str) {
+    let hf = hf_runs(out, runs);
+    assert_eq!(hf.evidence.as_deref(), Some("validator_defect"));
+    assert_eq!(hf.validator_defects, vec!["001.sh".to_string()]);
+}
+
+/// Executor-launch fault mapped to the unconditional
+/// `sandbox_never_started` shape, pinning tree/scenario/evidence and a
+/// substring that must survive in the preserved error reason.
+fn assert_sandbox_fault(out: &GateOutcome, tree: &str, reason_needle: &str) {
+    assert_exit(out, EXIT_HOST_FAULT);
+    let hf = host_fault(out);
+    assert_eq!(hf.on, "sandbox");
+    assert_eq!(hf.evidence.as_deref(), Some("sandbox_never_started"));
+    assert_eq!(hf.tree.as_deref(), Some(tree));
+    assert_eq!(hf.scenario, "001.sh");
+    assert!(
+        hf.reason.contains(reason_needle),
+        "sandbox reason {:?} does not contain {reason_needle:?}",
+        hf.reason
+    );
+}
+
+/// Cached Solved objective hit: OK, `001.sh` passes and exactly one
+/// candidate call is made (shared by the two identical wrapper tests).
+fn assert_cached_solved_runs_candidate_once() {
+    let req = single_scenario_req(ScenarioKind::Objective, Some(BaseCacheResult::Solved), None);
+    let mut exec = ScriptedExec::new();
+    let out = run_gate(&req, &mut exec);
+    assert_exit(&out, EXIT_OK);
+    assert_eq!(verdict(&out).passed, vec!["001.sh".to_string()]);
+    assert_eq!(exec.calls, vec![(true, "001.sh".to_string())]);
 }
 
 #[test]
@@ -358,13 +495,7 @@ fn gate_classifies_base_disagrees_regression_and_check_main_red() {
     exec2.push(RunTree::Candidate, "check-tests.sh", 1, "");
     exec2.push(RunTree::Base, "check-tests.sh", 0, "");
     let regr = run_gate(&req, &mut exec2);
-    assert_eq!(regr.exit_code, EXIT_OK);
-    let v = verdict_of(regr);
-    assert_eq!(v.verdict, VerdictKind::Rejected);
-    assert_eq!(
-        v.reason.as_deref(),
-        Some("regression: check-tests.sh fails on the candidate")
-    );
+    assert_regression_rejected(&regr, "check-tests.sh");
 
     // 3. Check fails twice on the candidate with overlapping failing test
     //    names, then fails twice on the base with the SAME failing test
@@ -412,8 +543,7 @@ fn gate_classifies_base_disagrees_regression_and_check_main_red() {
     assert_eq!(hf.failures.len(), 1);
     assert_eq!(hf.failures[0].test, "main_red_test");
     assert_eq!(hf.failures[0].message, "base run three failure");
-    assert_eq!(exec3.call_count(RunTree::Candidate, "check-tests.sh"), 2);
-    assert_eq!(exec3.call_count(RunTree::Base, "check-tests.sh"), 2);
+    assert_calls(&exec3, "check-tests.sh", 2, 2);
 }
 
 #[test]
@@ -463,8 +593,7 @@ fn task_base_exit0_is_exact_solved_on_base_rejection() {
         v.reason.as_deref(),
         Some("scenario already passes on the base")
     );
-    assert_eq!(exec.call_count(RunTree::Base, "180.sh"), 1);
-    assert_eq!(exec.call_count(RunTree::Candidate, "180.sh"), 0);
+    assert_calls(&exec, "180.sh", 0, 1);
 }
 
 #[test]
@@ -473,10 +602,8 @@ fn task_base_exit6_is_cannot_judge_and_carries_base_check() {
     let mut exec = ScriptedExec::new();
     exec.push(RunTree::Base, "180.sh", 6, "");
     let out = run_gate(&req, &mut exec);
-    assert_eq!(out.exit_code, EXIT_HOST_FAULT);
-    let cj = cannot_judge_of(out);
+    let cj = cj_runs(&out, "6");
     assert_eq!(cj.scenario, "180.sh");
-    assert_eq!(cj.runs, "6");
     assert_eq!(cj.base_check.as_deref(), Some("check-tests.sh"));
 }
 
@@ -511,9 +638,7 @@ fn task_base_exit2_is_host_fault_with_code() {
     let mut exec = ScriptedExec::new();
     exec.push(RunTree::Base, "180.sh", 2, "");
     let out = run_gate(&req, &mut exec);
-    assert_eq!(out.exit_code, EXIT_HOST_FAULT);
-    let hf = host_fault_of(out);
-    assert_eq!(hf.runs, "2");
+    let hf = hf_runs(&out, "2");
     assert!(hf.reason.contains("exited 2"));
 }
 
@@ -524,11 +649,8 @@ fn task_base_one_then_five_routes_cannot_judge() {
     exec.push(RunTree::Base, "180.sh", 1, "");
     exec.push(RunTree::Base, "180.sh", 5, "");
     let out = run_gate(&req, &mut exec);
-    assert_eq!(out.exit_code, EXIT_HOST_FAULT);
     assert!(log_has(&out, "(runs 1,5)"));
-    let cj = cannot_judge_of(out);
-    assert_eq!(cj.runs, "1,5");
-    assert!(cj.reason.unwrap_or_default().contains("exit 5"));
+    assert_cj_reason(&out, "1,5", "exit 5");
 }
 
 #[test]
@@ -538,8 +660,7 @@ fn task_base_one_then_six_routes_cannot_judge() {
     exec.push(RunTree::Base, "180.sh", 1, "");
     exec.push(RunTree::Base, "180.sh", 6, "");
     let out = run_gate(&req, &mut exec);
-    assert_eq!(out.exit_code, EXIT_HOST_FAULT);
-    assert_eq!(cannot_judge_of(out).runs, "1,6");
+    cj_runs(&out, "1,6");
 }
 
 #[test]
@@ -549,8 +670,7 @@ fn task_base_one_then_two_routes_host_fault() {
     exec.push(RunTree::Base, "180.sh", 1, "");
     exec.push(RunTree::Base, "180.sh", 2, "");
     let out = run_gate(&req, &mut exec);
-    assert_eq!(out.exit_code, EXIT_HOST_FAULT);
-    assert_eq!(host_fault_of(out).runs, "1,2");
+    hf_runs(&out, "1,2");
 }
 
 #[test]
@@ -590,8 +710,7 @@ fn objective_uncached_base_1_1_reuses_with_zero_candidate_calls() {
     assert_eq!(v.verdict, VerdictKind::Accepted);
     assert_eq!(v.reused, vec!["001.sh"]);
     assert!(v.passed.is_empty());
-    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 2);
-    assert_eq!(exec.call_count(RunTree::Candidate, "001.sh"), 0);
+    assert_calls(&exec, "001.sh", 0, 2);
 }
 
 #[test]
@@ -620,8 +739,7 @@ fn objective_uncached_base_0_then_candidate_default_0_passes() {
     assert_eq!(out.exit_code, EXIT_OK);
     let v = verdict_of(out);
     assert_eq!(v.passed, vec!["001.sh"]);
-    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 1);
-    assert_eq!(exec.call_count(RunTree::Candidate, "001.sh"), 1);
+    assert_calls(&exec, "001.sh", 1, 1);
 }
 
 #[test]
@@ -639,11 +757,7 @@ fn objective_base_first_code_6_5_2_route_to_facts() {
         match kind {
             "cannot" => assert_eq!(cannot_judge_of(out).runs, code.to_string()),
             // P1-3: bare exit 5 -> CannotJudge with runs "5", never NoRoom.
-            "cannot5" => {
-                let cj = cannot_judge_of(out);
-                assert_eq!(cj.runs, "5");
-                assert!(cj.reason.unwrap_or_default().contains("exit 5"));
-            }
+            "cannot5" => assert_cj_reason(&out, "5", "exit 5"),
             _ => assert_eq!(host_fault_of(out).runs, code.to_string()),
         }
     }
@@ -664,11 +778,7 @@ fn objective_base_1_then_5_6_2_route_with_full_runs() {
         assert_eq!(out.exit_code, expected_exit, "second code {second}");
         let runs = format!("1,{second}");
         match kind {
-            "cannot5" => {
-                let cj = cannot_judge_of(out);
-                assert_eq!(cj.runs, runs);
-                assert!(cj.reason.unwrap_or_default().contains("exit 5"));
-            }
+            "cannot5" => assert_cj_reason(&out, &runs, "exit 5"),
             "cannot" => assert_eq!(cannot_judge_of(out).runs, runs),
             _ => assert_eq!(host_fault_of(out).runs, runs),
         }
@@ -695,67 +805,126 @@ fn cached_unsolved_short_circuits_without_any_call() {
 
 #[test]
 fn cached_solved_skips_base_first_and_runs_candidate() {
-    let req = single_scenario_req(ScenarioKind::Objective, Some(BaseCacheResult::Solved), None);
-    let mut exec = ScriptedExec::new();
-    let out = run_gate(&req, &mut exec);
-    assert_eq!(out.exit_code, EXIT_OK);
-    let v = verdict_of(out);
-    assert_eq!(v.passed, vec!["001.sh"]);
-    assert_eq!(exec.calls, vec![(true, "001.sh".to_string())]);
+    assert_cached_solved_runs_candidate_once();
 }
 
 // ---------------------------------------------------------------------------
 // Check scenario candidate-first matrix
 // ---------------------------------------------------------------------------
 
-#[test]
-fn check_candidate_1_0_is_flake_passed_without_base_confirm() {
-    let req = single_scenario_req(ScenarioKind::Check, None, None);
-    let mut exec = ScriptedExec::new();
-    exec.push(RunTree::Candidate, "001.sh", 1, "");
-    exec.push(RunTree::Candidate, "001.sh", 0, "");
-    let out = run_gate(&req, &mut exec);
-    assert_eq!(out.exit_code, EXIT_OK);
-    let v = verdict_of(out);
-    assert_eq!(v.flakes, vec!["001.sh"]);
-    assert_eq!(v.passed, vec!["001.sh"]);
-    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 0);
-    assert_eq!(exec.call_count(RunTree::Candidate, "001.sh"), 2);
+/// One scripted Check-pair run; every row in this cluster exercises `001.sh`.
+struct CheckStep {
+    tree: RunTree,
+    code: i32,
+    stdout: &'static str,
 }
 
-#[test]
-fn check_pair_1_1_base_0_rejects_exact_sentinel() {
-    let req = single_scenario_req(ScenarioKind::Check, None, None);
+fn check_step(tree: RunTree, code: i32, stdout: &'static str) -> CheckStep {
+    CheckStep { tree, code, stdout }
+}
+
+/// Materialize a row's scripted queues and run the gate, returning the
+/// outcome together with the call trace for count pins.
+fn run_check_steps(req: &GateRequest, steps: &[CheckStep]) -> (GateOutcome, ScriptedExec) {
     let mut exec = ScriptedExec::new();
+    for step in steps {
+        exec.push(step.tree, "001.sh", step.code, step.stdout);
+    }
+    let out = run_gate(req, &mut exec);
+    (out, exec)
+}
+
+/// Expected classification of one Check candidate-pair matrix row.
+#[derive(Clone, Copy)]
+enum CheckPairExpect {
+    /// Disjoint-name flake: Accepted with `flakes == passed == ["001.sh"]`,
+    /// the given log markers, and exactly two candidate / zero base calls.
+    Flake { logs: &'static [&'static str] },
+    /// Overlapping names / crashed marker -> exact regression rejection.
+    Reject,
+    /// Unstable or disjoint base pair -> schema-valid CannotJudge at the
+    /// pinned chronological runs label.
+    CannotJudge {
+        runs: &'static str,
+        logs: &'static [&'static str],
+        reason: Option<&'static str>,
+    },
+}
+
+fn assert_check_pair(out: &GateOutcome, exec: &ScriptedExec, expect: CheckPairExpect) {
+    match expect {
+        CheckPairExpect::Flake { logs } => {
+            for needle in logs {
+                assert!(
+                    log_has(out, needle),
+                    "expected log marker {needle:?}; logs: {:?}",
+                    out.log_lines
+                );
+            }
+            assert_flake_accepted(out, "001.sh");
+            assert_calls(exec, "001.sh", 2, 0);
+        }
+        CheckPairExpect::Reject => {
+            assert_regression_rejected(out, "001.sh");
+            assert_calls(exec, "001.sh", 2, 1);
+        }
+        CheckPairExpect::CannotJudge { runs, logs, reason } => {
+            assert_exit(out, EXIT_HOST_FAULT);
+            for needle in logs {
+                assert!(
+                    log_has(out, needle),
+                    "expected log marker {needle:?}; logs: {:?}",
+                    out.log_lines
+                );
+            }
+            let cj = cannot_judge(out);
+            assert_eq!(cj.scenario, "001.sh");
+            assert_eq!(cj.runs, runs);
+            if let Some(needle) = reason {
+                assert!(
+                    cj.reason.as_deref().unwrap_or_default().contains(needle),
+                    "CannotJudge reason {:?} does not contain {needle:?}",
+                    cj.reason
+                );
+            }
+            assert_calls(exec, "001.sh", 2, 2);
+        }
+    }
+}
+
+/// Emit one `#[test] fn <original_name>` per row with the shared Check-pair
+/// body; each row carries its verbatim scripted streams and expectation.
+macro_rules! check_pair_cases {
+    ( $( $name:ident => $expect:expr, $steps:expr ; )+ ) => {
+        $(
+            #[test]
+            fn $name() {
+                let req = single_scenario_req(ScenarioKind::Check, None, None);
+                let (out, exec) = run_check_steps(&req, $steps);
+                assert_check_pair(&out, &exec, $expect);
+            }
+        )+
+    };
+}
+
+check_pair_cases! {
+    check_candidate_1_0_is_flake_passed_without_base_confirm => CheckPairExpect::Flake {
+        logs: &[],
+    },
+    &[
+        check_step(RunTree::Candidate, 1, ""),
+        check_step(RunTree::Candidate, 0, ""),
+    ];
+
     // Overlapping failing test names keep the pair out of the disjoint flake
     // branch; the base passing is the exact regression rejection.
-    exec.push(
-        RunTree::Candidate,
-        "001.sh",
-        1,
-        "FAILED shared_test: candidate first run\n",
-    );
-    exec.push(
-        RunTree::Candidate,
-        "001.sh",
-        1,
-        "FAILED shared_test: candidate second run\n",
-    );
-    exec.push(RunTree::Base, "001.sh", 0, "");
-    let out = run_gate(&req, &mut exec);
-    assert_eq!(out.exit_code, EXIT_OK);
-    let v = verdict_of(out);
-    assert_eq!(v.verdict, VerdictKind::Rejected);
-    assert_eq!(
-        v.reason.as_deref(),
-        Some("regression: 001.sh fails on the candidate")
-    );
-    assert_eq!(exec.call_count(RunTree::Candidate, "001.sh"), 2);
-    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 1);
-}
+    check_pair_1_1_base_0_rejects_exact_sentinel => CheckPairExpect::Reject,
+    &[
+        check_step(RunTree::Candidate, 1, "FAILED shared_test: candidate first run\n"),
+        check_step(RunTree::Candidate, 1, "FAILED shared_test: candidate second run\n"),
+        check_step(RunTree::Base, 0, ""),
+    ];
 
-#[test]
-fn check_pair_1_1_disjoint_failed_names_is_flake_passed_without_base() {
     // Codex R3 P1 #9 pin 1: both candidate runs exit 1 and name FAILED
     // tests, but the two name sets are disjoint (each failing test passed in
     // the other run). gate.sh:4203-4206 classifies this as the test-by-test
@@ -763,30 +932,77 @@ fn check_pair_1_1_disjoint_failed_names_is_flake_passed_without_base() {
     // (Accepted verdict with `flakes`), and NO base confirmation runs. This
     // is the shell-faithful representation of the task's "flake, no
     // rejection" pin; a CannotJudge fact would diverge from gate.sh.
-    let req = single_scenario_req(ScenarioKind::Check, None, None);
-    let mut exec = ScriptedExec::new();
-    exec.push(
-        RunTree::Candidate,
-        "001.sh",
-        1,
-        "FAILED alpha_test: alpha assertion failed\nFAILED alpha_other: also alpha\n",
-    );
-    exec.push(
-        RunTree::Candidate,
-        "001.sh",
-        1,
-        "FAILED beta_test: beta assertion failed\n",
-    );
-    let out = run_gate(&req, &mut exec);
-    assert_eq!(out.exit_code, EXIT_OK);
-    assert!(log_has(&out, "no test failed in both runs"));
-    assert!(log_has(&out, "alpha_test alpha_other; then beta_test"));
-    let v = verdict_of(out);
-    assert_eq!(v.verdict, VerdictKind::Accepted);
-    assert_eq!(v.flakes, vec!["001.sh"]);
-    assert_eq!(v.passed, vec!["001.sh"]);
-    assert_eq!(exec.call_count(RunTree::Candidate, "001.sh"), 2);
-    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 0);
+    check_pair_1_1_disjoint_failed_names_is_flake_passed_without_base => CheckPairExpect::Flake {
+        logs: &[
+            "no test failed in both runs",
+            "alpha_test alpha_other; then beta_test",
+        ],
+    },
+    &[
+        check_step(
+            RunTree::Candidate,
+            1,
+            "FAILED alpha_test: alpha assertion failed\nFAILED alpha_other: also alpha\n",
+        ),
+        check_step(RunTree::Candidate, 1, "FAILED beta_test: beta assertion failed\n"),
+    ];
+
+    // Codex R4 P1 #7 positive parity pin: the SAME disjoint `FAILED test_a` /
+    // `FAILED test_b` markers on STDOUT (the `out.<n>` stream gate.sh scans)
+    // produce the test-by-test flake classification: Accepted,
+    // `flakes == ["001.sh"]`, and ZERO base invocations.
+    check_pair_1_1_disjoint_markers_on_stdout_is_flake_without_base => CheckPairExpect::Flake {
+        logs: &["no test failed in both runs"],
+    },
+    &[
+        check_step(RunTree::Candidate, 1, "FAILED test_a: stdout first-run failure\n"),
+        check_step(RunTree::Candidate, 1, "FAILED test_b: stdout second-run failure\n"),
+    ];
+
+    // A run that ends with a `CRASHED <target>:` marker names no failing
+    // test, so the disjoint-name comparison is refused (gate.sh:4199):
+    // the pair goes to the base matrix instead of the flake branch.
+    check_pair_1_1_crashed_marker_forces_base_confirmation => CheckPairExpect::Reject,
+    &[
+        check_step(
+            RunTree::Candidate,
+            1,
+            "FAILED alpha_test: real failure\nCRASHED test-binary: signal 11\n",
+        ),
+        check_step(RunTree::Candidate, 1, "FAILED beta_test: other failure\n"),
+        check_step(RunTree::Base, 0, ""),
+    ];
+
+    // Codex R3 P1 #9 pin 3b: base run 3 exits 1 but the second base
+    // confirmation exits 0 (the base disagrees with itself) -> unstable
+    // base -> CannotJudge with the pinned chronological row `1,1,1,0`,
+    // never a candidate rejection or a main_red fact.
+    check_pair_1_1_base_1_0_is_unstable_cannot_judge => CheckPairExpect::CannotJudge {
+        runs: "1,1,1,0",
+        logs: &["do not share the same failing tests"],
+        reason: None,
+    },
+    &[
+        check_step(RunTree::Candidate, 1, "FAILED cand_a: x\n"),
+        check_step(RunTree::Candidate, 1, "FAILED cand_a: x\n"),
+        check_step(RunTree::Base, 1, "FAILED base_only: red once\n"),
+        check_step(RunTree::Base, 0, ""),
+    ];
+
+    // Both base runs exit 1 but name disjoint failing tests: the two base
+    // runs do not agree on WHAT is red, so this is an unstable/host base,
+    // not main_red -> CannotJudge (codes row is still `1,1,1,1`).
+    check_pair_1_1_base_1_1_disjoint_base_names_is_unstable_cannot_judge => CheckPairExpect::CannotJudge {
+        runs: "1,1,1,1",
+        logs: &[],
+        reason: None,
+    },
+    &[
+        check_step(RunTree::Candidate, 1, "FAILED cand_a: x\n"),
+        check_step(RunTree::Candidate, 1, "FAILED cand_a: x\n"),
+        check_step(RunTree::Base, 1, "FAILED base_alpha: alpha\n"),
+        check_step(RunTree::Base, 1, "FAILED base_beta: beta\n"),
+    ];
 }
 
 #[test]
@@ -816,82 +1032,14 @@ fn check_pair_1_1_disjoint_markers_only_on_stderr_falls_to_base_and_rejects() {
     );
     exec.push(RunTree::Base, "001.sh", 0, "");
     let out = run_gate(&req, &mut exec);
-    assert_eq!(out.exit_code, EXIT_OK);
-    let v = verdict_of(out);
-    assert_eq!(v.verdict, VerdictKind::Rejected);
-    assert_eq!(
-        v.reason.as_deref(),
-        Some("regression: 001.sh fails on the candidate")
-    );
+    assert_regression_rejected(&out, "001.sh");
+    let v = verdict(&out);
     assert!(v.flakes.is_empty());
     assert_eq!(v.passed, Vec::<String>::new());
-    assert_eq!(exec.call_count(RunTree::Candidate, "001.sh"), 2);
-    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 1);
+    assert_calls(&exec, "001.sh", 2, 1);
     // If stderr were incorrectly joined into evidence, the disjoint markers
     // would classify this pair as a flake (Accepted, 0 base calls) and the
     // Rejected / one-base assertions above would fail.
-}
-
-#[test]
-fn check_pair_1_1_disjoint_markers_on_stdout_is_flake_without_base() {
-    // Codex R4 P1 #7 positive parity pin: the SAME disjoint `FAILED test_a` /
-    // `FAILED test_b` markers on STDOUT (the `out.<n>` stream gate.sh scans)
-    // produce the test-by-test flake classification: Accepted,
-    // `flakes == ["001.sh"]`, and ZERO base invocations.
-    let req = single_scenario_req(ScenarioKind::Check, None, None);
-    let mut exec = ScriptedExec::new();
-    exec.push(
-        RunTree::Candidate,
-        "001.sh",
-        1,
-        "FAILED test_a: stdout first-run failure\n",
-    );
-    exec.push(
-        RunTree::Candidate,
-        "001.sh",
-        1,
-        "FAILED test_b: stdout second-run failure\n",
-    );
-    let out = run_gate(&req, &mut exec);
-    assert_eq!(out.exit_code, EXIT_OK);
-    assert!(log_has(&out, "no test failed in both runs"));
-    let v = verdict_of(out);
-    assert_eq!(v.verdict, VerdictKind::Accepted);
-    assert_eq!(v.flakes, vec!["001.sh"]);
-    assert_eq!(v.passed, vec!["001.sh"]);
-    assert_eq!(exec.call_count(RunTree::Candidate, "001.sh"), 2);
-    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 0);
-}
-
-#[test]
-fn check_pair_1_1_crashed_marker_forces_base_confirmation() {
-    // A run that ends with a `CRASHED <target>:` marker names no failing
-    // test, so the disjoint-name comparison is refused (gate.sh:4199):
-    // the pair goes to the base matrix instead of the flake branch.
-    let req = single_scenario_req(ScenarioKind::Check, None, None);
-    let mut exec = ScriptedExec::new();
-    exec.push(
-        RunTree::Candidate,
-        "001.sh",
-        1,
-        "FAILED alpha_test: real failure\nCRASHED test-binary: signal 11\n",
-    );
-    exec.push(
-        RunTree::Candidate,
-        "001.sh",
-        1,
-        "FAILED beta_test: other failure\n",
-    );
-    exec.push(RunTree::Base, "001.sh", 0, "");
-    let out = run_gate(&req, &mut exec);
-    assert_eq!(out.exit_code, EXIT_OK);
-    let v = verdict_of(out);
-    assert_eq!(v.verdict, VerdictKind::Rejected);
-    assert_eq!(
-        v.reason.as_deref(),
-        Some("regression: 001.sh fails on the candidate")
-    );
-    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 1);
 }
 
 #[test]
@@ -943,52 +1091,12 @@ fn check_pair_1_1_base_1_1_shared_failures_is_main_red() {
     assert_eq!(hf.failures[0].test, "main_red_test");
     assert_eq!(hf.failures[0].message, "crates/x.rs:1: base run three");
     assert!(hf.reason.contains("main is red on it"));
-    assert_eq!(exec.call_count(RunTree::Candidate, "001.sh"), 2);
-    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 2);
+    assert_calls(&exec, "001.sh", 2, 2);
     // The fact JSON is the v1 single-line main_red shape the CLI parses.
     assert!(json_line.starts_with("{\"v\":1,\"host_fault\":true"));
     assert!(json_line.contains("\"on\":\"main\""));
     assert!(json_line.contains("\"failures\":[{\"test\":\"main_red_test\""));
     assert!(!json_line.contains("validator_defect"));
-}
-
-#[test]
-fn check_pair_1_1_base_1_0_is_unstable_cannot_judge() {
-    // Codex R3 P1 #9 pin 3b: base run 3 exits 1 but the second base
-    // confirmation exits 0 (the base disagrees with itself) -> unstable
-    // base -> CannotJudge with the pinned chronological row `1,1,1,0`,
-    // never a candidate rejection or a main_red fact.
-    let req = single_scenario_req(ScenarioKind::Check, None, None);
-    let mut exec = ScriptedExec::new();
-    exec.push(RunTree::Candidate, "001.sh", 1, "FAILED cand_a: x\n");
-    exec.push(RunTree::Candidate, "001.sh", 1, "FAILED cand_a: x\n");
-    exec.push(RunTree::Base, "001.sh", 1, "FAILED base_only: red once\n");
-    exec.push(RunTree::Base, "001.sh", 0, "");
-    let out = run_gate(&req, &mut exec);
-    assert_eq!(out.exit_code, EXIT_HOST_FAULT);
-    assert!(log_has(&out, "do not share the same failing tests"));
-    let cj = cannot_judge_of(out);
-    assert_eq!(cj.scenario, "001.sh");
-    assert_eq!(cj.runs, "1,1,1,0");
-    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 2);
-}
-
-#[test]
-fn check_pair_1_1_base_1_1_disjoint_base_names_is_unstable_cannot_judge() {
-    // Both base runs exit 1 but name disjoint failing tests: the two base
-    // runs do not agree on WHAT is red, so this is an unstable/host base,
-    // not main_red -> CannotJudge (codes row is still `1,1,1,1`).
-    let req = single_scenario_req(ScenarioKind::Check, None, None);
-    let mut exec = ScriptedExec::new();
-    exec.push(RunTree::Candidate, "001.sh", 1, "FAILED cand_a: x\n");
-    exec.push(RunTree::Candidate, "001.sh", 1, "FAILED cand_a: x\n");
-    exec.push(RunTree::Base, "001.sh", 1, "FAILED base_alpha: alpha\n");
-    exec.push(RunTree::Base, "001.sh", 1, "FAILED base_beta: beta\n");
-    let out = run_gate(&req, &mut exec);
-    assert_eq!(out.exit_code, EXIT_HOST_FAULT);
-    let cj = cannot_judge_of(out);
-    assert_eq!(cj.runs, "1,1,1,1");
-    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 2);
 }
 
 #[test]
@@ -1009,18 +1117,17 @@ fn check_pair_1_1_base_5_6_2_route_to_facts() {
             // P1-3: bare base exit 5 -> CannotJudge carrying the
             // base_check name (the verdict file's first key).
             "cannot5" => {
-                let cj = cannot_judge_of(out);
-                assert_eq!(cj.runs, runs);
-                assert_eq!(cj.base_check.as_deref(), Some("check-tests.sh"));
-                assert!(cj.reason.unwrap_or_default().contains("exit 5"));
+                assert_cj_reason(&out, runs, "exit 5");
+                assert_eq!(
+                    cannot_judge(&out).base_check.as_deref(),
+                    Some("check-tests.sh")
+                );
             }
             "cannot" => assert_eq!(cannot_judge_of(out).runs, runs),
             _ => {
-                let hf = host_fault_of(out);
-                assert_eq!(hf.runs, runs);
                 // Base confirmation code 2 rides the valid
                 // `candidate and base` host-fault shape.
-                assert_eq!(hf.on, "candidate and base");
+                assert_hf_on(&out, runs, "candidate and base");
             }
         }
     }
@@ -1051,7 +1158,7 @@ fn check_first_or_second_non_vote_codes_route_through_router() {
         // The serialized fact must be accepted by the spawn-cli parity reader
         // as a CannotJudge (covered exhaustively in p1_fact_parity.rs).
         assert!(line.contains("\"cannot_judge\":true"));
-        assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 0);
+        assert_calls(&exec, "001.sh", 1, 0);
     }
 
     // Pair 1,5 on the candidate routes to CannotJudge with the full label
@@ -1066,7 +1173,7 @@ fn check_first_or_second_non_vote_codes_route_through_router() {
     let cj = cannot_judge_of(out);
     assert_eq!(cj.runs, "1,5");
     assert!(cj.reason.unwrap_or_default().contains("exit 5"));
-    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 0);
+    assert_calls(&exec, "001.sh", 2, 0);
 
     // Pair 1,127 (second-run harness code) likewise -> CannotJudge "1,127".
     let req = single_scenario_req(ScenarioKind::Check, None, None);
@@ -1076,7 +1183,7 @@ fn check_first_or_second_non_vote_codes_route_through_router() {
     let out = run_gate(&req, &mut exec);
     assert_eq!(out.exit_code, EXIT_HOST_FAULT);
     assert_eq!(cannot_judge_of(out).runs, "1,127");
-    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 0);
+    assert_calls(&exec, "001.sh", 2, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1101,8 +1208,7 @@ fn objective_1_0_base0_third0_is_unstable_cannot_judge() {
     let cj = cannot_judge_of(out);
     assert_eq!(cj.runs, "1,0,0");
     assert!(cj.scenario == "001.sh");
-    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 3);
-    assert_eq!(exec.call_count(RunTree::Candidate, "001.sh"), 3);
+    assert_calls(&exec, "001.sh", 3, 3);
 }
 
 #[test]
@@ -1171,11 +1277,7 @@ fn objective_1_0_base_1_is_validator_defect() {
     exec.push(RunTree::Candidate, "001.sh", 1, "");
     exec.push(RunTree::Candidate, "001.sh", 0, "");
     let out = run_gate(&req, &mut exec);
-    assert_eq!(out.exit_code, EXIT_HOST_FAULT);
-    let hf = host_fault_of(out);
-    assert_eq!(hf.evidence.as_deref(), Some("validator_defect"));
-    assert_eq!(hf.validator_defects, vec!["001.sh"]);
-    assert_eq!(hf.runs, "1,0,1");
+    assert_validator_defect(&out, "1,0,1");
 }
 
 #[test]
@@ -1197,19 +1299,13 @@ fn objective_1_0_base_5_6_2_route_with_combined_runs() {
             "base confirm code {base_code}"
         );
         match kind {
-            "cannot5" => {
-                let cj = cannot_judge_of(out);
-                assert_eq!(cj.runs, runs);
-                assert!(cj.reason.unwrap_or_default().contains("exit 5"));
-            }
+            "cannot5" => assert_cj_reason(&out, runs, "exit 5"),
             "cannot" => assert_eq!(cannot_judge_of(out).runs, runs),
             _ => {
-                let hf = host_fault_of(out);
-                assert_eq!(hf.runs, runs);
                 // A late BASE run with code 2 is the valid
                 // `candidate and base` host-fault shape (no evidence needed
                 // unless it is the validator-defect arm).
-                assert_eq!(hf.on, "candidate and base");
+                assert_hf_on(&out, runs, "candidate and base");
             }
         }
     }
@@ -1231,8 +1327,7 @@ fn objective_pair_1_1_uses_shared_base_confirm_matrix() {
         verdict_of(out).reason.as_deref(),
         Some("regression: 001.sh fails on the candidate")
     );
-    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 3);
-    assert_eq!(exec.call_count(RunTree::Candidate, "001.sh"), 2);
+    assert_calls(&exec, "001.sh", 2, 3);
 
     // Late b3=1 -> validator defect with combined runs `1,1,1` (b4 not run).
     let req2 = single_scenario_req(ScenarioKind::Objective, None, None);
@@ -1242,11 +1337,8 @@ fn objective_pair_1_1_uses_shared_base_confirm_matrix() {
     exec2.push(RunTree::Candidate, "001.sh", 1, "");
     exec2.push(RunTree::Base, "001.sh", 1, "");
     let out2 = run_gate(&req2, &mut exec2);
-    assert_eq!(out2.exit_code, EXIT_HOST_FAULT);
-    let hf = host_fault_of(out2);
-    assert_eq!(hf.evidence.as_deref(), Some("validator_defect"));
-    assert_eq!(hf.runs, "1,1,1");
-    assert_eq!(exec2.call_count(RunTree::Base, "001.sh"), 2);
+    assert_validator_defect(&out2, "1,1,1");
+    assert_calls(&exec2, "001.sh", 2, 2);
 }
 
 #[test]
@@ -1301,17 +1393,11 @@ fn launch_error_with_marker_sentinel_becomes_sandbox_never_started_fault() {
         "sandbox_never_started: launcher marker absent; stderr tail: bwrap: error",
     );
     let out = run_gate(&req, &mut exec);
-    assert_eq!(out.exit_code, EXIT_HOST_FAULT);
-    let line = out.fact.as_ref().expect("fact").to_json_line();
-    let hf = host_fault_of(out);
+    let line = json_line(&out);
     // P1-4: every executor Err is a sandbox-never-started fact with the
     // exact evidence sentinel and a valid tree, regardless of the error
     // text's own sentinel.
-    assert_eq!(hf.on, "sandbox");
-    assert_eq!(hf.evidence.as_deref(), Some("sandbox_never_started"));
-    assert_eq!(hf.tree.as_deref(), Some("candidate"));
-    assert_eq!(hf.scenario, "001.sh");
-    assert!(hf.reason.contains("sandbox_never_started"));
+    assert_sandbox_fault(&out, "candidate", "sandbox_never_started");
     assert!(line.contains("\"on\":\"sandbox\""));
     assert!(line.contains("\"evidence\":\"sandbox_never_started\""));
     assert!(line.contains("\"tree\":\"candidate\""));
@@ -1331,14 +1417,8 @@ fn generic_executor_error_also_maps_to_valid_sandbox_never_started_fault() {
         "sandbox plan failed: bad profile",
     );
     let out = run_gate(&req, &mut exec);
-    assert_eq!(out.exit_code, EXIT_HOST_FAULT);
-    let hf = host_fault_of(out);
-    assert_eq!(hf.on, "sandbox");
-    assert_eq!(hf.evidence.as_deref(), Some("sandbox_never_started"));
-    assert_eq!(hf.tree.as_deref(), Some("candidate"));
-    assert_eq!(hf.scenario, "001.sh");
-    assert!(hf.reason.contains("bad profile"));
-    assert!(hf.reason.contains("candidate tree"));
+    assert_sandbox_fault(&out, "candidate", "bad profile");
+    assert!(host_fault(&out).reason.contains("candidate tree"));
 }
 
 #[test]
@@ -1354,19 +1434,8 @@ fn executor_error_on_base_tree_maps_to_sandbox_fault_with_base_tree() {
         // The objective's first engine call is the base classification run.
         exec.push_error(RunTree::Base, "001.sh", message);
         let out = run_gate(&req, &mut exec);
-        assert_eq!(out.exit_code, EXIT_HOST_FAULT, "message: {message}");
-        let hf = host_fault_of(out);
-        assert_eq!(hf.on, "sandbox", "message: {message}");
-        assert_eq!(
-            hf.evidence.as_deref(),
-            Some("sandbox_never_started"),
-            "message: {message}"
-        );
-        assert_eq!(hf.tree.as_deref(), Some("base"), "message: {message}");
-        assert_eq!(hf.scenario, "001.sh");
-        assert!(hf.reason.contains(message), "reason must preserve err text");
-        assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 1);
-        assert_eq!(exec.call_count(RunTree::Candidate, "001.sh"), 0);
+        assert_sandbox_fault(&out, "base", message);
+        assert_calls(&exec, "001.sh", 0, 1);
     }
 }
 
@@ -1379,24 +1448,9 @@ fn executor_error_on_base_tree_maps_to_sandbox_fault_with_base_tree() {
 fn baseline_phase_runs_every_base_before_any_candidate() {
     let mut req = base_req();
     req.regression_scenarios = vec![
-        ScenarioSpec {
-            name: "001.sh".into(),
-            kind: ScenarioKind::Objective,
-            header: ScenarioHeader::default(),
-            quarantined: false,
-        },
-        ScenarioSpec {
-            name: "002.sh".into(),
-            kind: ScenarioKind::Objective,
-            header: ScenarioHeader::default(),
-            quarantined: false,
-        },
-        ScenarioSpec {
-            name: "check-x.sh".into(),
-            kind: ScenarioKind::Check,
-            header: ScenarioHeader::default(),
-            quarantined: false,
-        },
+        scenario_spec("001.sh", ScenarioKind::Objective),
+        scenario_spec("002.sh", ScenarioKind::Objective),
+        scenario_spec("check-x.sh", ScenarioKind::Check),
     ];
     let mut exec = ScriptedExec::new();
     // Task base matrix: exit 1 twice agrees.
@@ -1449,9 +1503,9 @@ fn task_candidate_exit6_is_cannot_judge_runs_6() {
     exec.push(RunTree::Base, "180.sh", 1, "");
     exec.push(RunTree::Candidate, "180.sh", 6, "");
     let out = run_gate(&req, &mut exec);
-    assert_eq!(out.exit_code, EXIT_HOST_FAULT);
-    assert_eq!(cannot_judge_of(out).runs, "6");
-    assert_eq!(exec.call_count(RunTree::Candidate, "180.sh"), 1);
+    let cj = cj_runs(&out, "6");
+    assert_eq!(cj.scenario, "180.sh");
+    assert_calls(&exec, "180.sh", 1, 2);
 }
 
 #[test]
@@ -1463,10 +1517,10 @@ fn task_candidate_second_run_exit6_is_cannot_judge_runs_6() {
     exec.push(RunTree::Candidate, "180.sh", 0, "METRIC task ms=1\n");
     exec.push(RunTree::Candidate, "180.sh", 6, "");
     let out = run_gate(&req, &mut exec);
-    assert_eq!(out.exit_code, EXIT_HOST_FAULT);
     // The printer reports the literal result status "6", not the code list.
-    assert_eq!(cannot_judge_of(out).runs, "6");
-    assert_eq!(exec.call_count(RunTree::Candidate, "180.sh"), 2);
+    let cj = cj_runs(&out, "6");
+    assert_eq!(cj.scenario, "180.sh");
+    assert_calls(&exec, "180.sh", 2, 2);
 }
 
 #[test]
@@ -1479,13 +1533,8 @@ fn objective_1_0_late_base_0_1_is_validator_defect_without_third_candidate() {
     exec.push(RunTree::Candidate, "001.sh", 1, "");
     exec.push(RunTree::Candidate, "001.sh", 0, "");
     let out = run_gate(&req, &mut exec);
-    assert_eq!(out.exit_code, EXIT_HOST_FAULT);
-    let hf = host_fault_of(out);
-    assert_eq!(hf.evidence.as_deref(), Some("validator_defect"));
-    assert_eq!(hf.validator_defects, vec!["001.sh"]);
-    assert_eq!(hf.runs, "1,0,0,1");
-    assert_eq!(exec.call_count(RunTree::Candidate, "001.sh"), 2);
-    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 3);
+    assert_validator_defect(&out, "1,0,0,1");
+    assert_calls(&exec, "001.sh", 2, 3);
     assert_eq!(
         exec.calls,
         vec![
@@ -1515,20 +1564,11 @@ fn objective_1_0_late_base_0_x_routes_with_full_label() {
         let out = run_gate(&req, &mut exec);
         assert_eq!(out.exit_code, expected_exit, "late b4 code {late_code}");
         match kind {
-            "cannot5" => {
-                let cj = cannot_judge_of(out);
-                assert_eq!(cj.runs, runs);
-                assert!(cj.reason.unwrap_or_default().contains("exit 5"));
-            }
+            "cannot5" => assert_cj_reason(&out, runs, "exit 5"),
             "cannot" => assert_eq!(cannot_judge_of(out).runs, runs),
-            _ => {
-                let hf = host_fault_of(out);
-                assert_eq!(hf.runs, runs);
-                assert_eq!(hf.on, "candidate and base");
-            }
+            _ => assert_hf_on(&out, runs, "candidate and base"),
         }
-        assert_eq!(exec.call_count(RunTree::Candidate, "001.sh"), 2);
-        assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 3);
+        assert_calls(&exec, "001.sh", 2, 3);
     }
 }
 
@@ -1542,13 +1582,8 @@ fn objective_pair_1_1_late_base_0_1_is_validator_defect() {
     exec.push(RunTree::Candidate, "001.sh", 1, "");
     exec.push(RunTree::Candidate, "001.sh", 1, "");
     let out = run_gate(&req, &mut exec);
-    assert_eq!(out.exit_code, EXIT_HOST_FAULT);
-    let hf = host_fault_of(out);
-    assert_eq!(hf.evidence.as_deref(), Some("validator_defect"));
-    assert_eq!(hf.validator_defects, vec!["001.sh"]);
-    assert_eq!(hf.runs, "1,1,0,1");
-    assert_eq!(exec.call_count(RunTree::Candidate, "001.sh"), 2);
-    assert_eq!(exec.call_count(RunTree::Base, "001.sh"), 3);
+    assert_validator_defect(&out, "1,1,0,1");
+    assert_calls(&exec, "001.sh", 2, 3);
 }
 
 // ---------------------------------------------------------------------------
@@ -1557,13 +1592,7 @@ fn objective_pair_1_1_late_base_0_1_is_validator_defect() {
 
 #[test]
 fn base_cache_full_key_hit_skips_base_phase() {
-    let req = single_scenario_req(ScenarioKind::Objective, Some(BaseCacheResult::Solved), None);
-    let mut exec = ScriptedExec::new();
-    let out = run_gate(&req, &mut exec);
-    assert_eq!(out.exit_code, EXIT_OK);
-    let v = verdict_of(out);
-    assert_eq!(v.passed, vec!["001.sh"]);
-    assert_eq!(exec.calls, vec![(true, "001.sh".to_string())]);
+    assert_cached_solved_runs_candidate_once();
 }
 
 #[test]
@@ -1574,18 +1603,7 @@ fn base_cache_matching_inputs_key_is_found_by_derived_lookup() {
     // caller-supplied key string, yet matching inputs produce the same typed
     // `BaseCacheKey` and the cached Unsolved disposition short-circuits.
     let mut req = single_scenario_req(ScenarioKind::Objective, None, None);
-    let deps: &[(&str, &[u8])] = &[];
-    let explicit = BaseCacheKey::compute_v2(&BaseCacheKeyInputs {
-        base_commit: "1111111111111111111111111111111111111111",
-        scenario_name: "001.sh",
-        scenario_bytes: b"#!/bin/sh\nexit 0\n",
-        gate_key: "test-gate-key",
-        toolchain_key: "test-toolchain",
-        scenarios_key: "test-scenarios",
-        binds_key: "test-binds",
-        runs_alone: false,
-        depends_on: deps,
-    });
+    let explicit = BaseCacheKey::compute_v2(&fixed_test_key_inputs());
     assert_eq!(gate_base_cache_key(&req, "001.sh"), explicit);
     req.base_cache.insert(explicit, BaseCacheResult::Unsolved);
 
@@ -1601,7 +1619,7 @@ fn base_cache_matching_inputs_key_is_found_by_derived_lookup() {
 }
 
 /// One mutation applied to the canonical cache-matrix request.
-type CacheMutation = Box<dyn Fn(&mut GateRequest)>;
+type CacheMutation = fn(&mut GateRequest);
 
 #[test]
 fn base_cache_mutating_any_input_misses_stale_typed_entry() {
@@ -1611,59 +1629,39 @@ fn base_cache_mutating_any_input_misses_stale_typed_entry() {
     // typed lookup misses even though the store still holds the old entry,
     // and the gate re-runs the uncached base classification (one Base call)
     // instead of reusing the stale Solved disposition.
-    let mutations: Vec<(&str, CacheMutation)> = vec![
-        (
-            "scenario_bytes",
-            Box::new(|req| {
-                req.cache_fingerprints.scenario_bytes.insert(
-                    "001.sh".to_string(),
-                    b"#!/bin/sh\nexit 1\n# mutated bytes".to_vec(),
-                );
-            }),
-        ),
-        (
-            "base_commit",
-            Box::new(|req| {
-                req.base_commit = "3333333333333333333333333333333333333333".to_string();
-            }),
-        ),
-        (
-            "gate_key",
-            Box::new(|req| req.cache_fingerprints.gate_key = "mutated-gate-key".to_string()),
-        ),
-        (
-            "toolchain_key",
-            Box::new(|req| {
-                req.cache_fingerprints.toolchain_key = "mutated-toolchain-key".to_string();
-            }),
-        ),
-        (
-            "scenarios_key",
-            Box::new(|req| {
-                req.cache_fingerprints.scenarios_key = "mutated-scenarios-key".to_string();
-            }),
-        ),
-        (
-            "binds_key",
-            Box::new(|req| req.cache_fingerprints.binds_key = "mutated-binds-key".to_string()),
-        ),
-        (
-            "runs_alone",
-            Box::new(|req| {
-                req.cache_fingerprints
-                    .runs_alone
-                    .insert("001.sh".to_string(), true);
-            }),
-        ),
-        (
-            "depends_on",
-            Box::new(|req| {
-                req.cache_fingerprints.depends_on.insert(
-                    "001.sh".to_string(),
-                    vec![("controller/helper.sh".to_string(), b"echo dep".to_vec())],
-                );
-            }),
-        ),
+    let mutations: [(&str, CacheMutation); 8] = [
+        ("scenario_bytes", |req| {
+            req.cache_fingerprints.scenario_bytes.insert(
+                "001.sh".to_string(),
+                b"#!/bin/sh\nexit 1\n# mutated bytes".to_vec(),
+            );
+        }),
+        ("base_commit", |req| {
+            req.base_commit = "3333333333333333333333333333333333333333".to_string();
+        }),
+        ("gate_key", |req| {
+            req.cache_fingerprints.gate_key = "mutated-gate-key".to_string();
+        }),
+        ("toolchain_key", |req| {
+            req.cache_fingerprints.toolchain_key = "mutated-toolchain-key".to_string();
+        }),
+        ("scenarios_key", |req| {
+            req.cache_fingerprints.scenarios_key = "mutated-scenarios-key".to_string();
+        }),
+        ("binds_key", |req| {
+            req.cache_fingerprints.binds_key = "mutated-binds-key".to_string();
+        }),
+        ("runs_alone", |req| {
+            req.cache_fingerprints
+                .runs_alone
+                .insert("001.sh".to_string(), true);
+        }),
+        ("depends_on", |req| {
+            req.cache_fingerprints.depends_on.insert(
+                "001.sh".to_string(),
+                vec![("controller/helper.sh".to_string(), b"echo dep".to_vec())],
+            );
+        }),
     ];
 
     for (dimension, mutate) in mutations {
