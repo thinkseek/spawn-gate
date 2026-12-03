@@ -1,16 +1,25 @@
 name: Release
 
-# Dual-architecture release for the standalone spawn-gate workspace.
+# Dual-architecture, STATICALLY LINKED musl release for the standalone
+# spawn-gate workspace. The binaries must execute on the oldest supported
+# host (N252: Debian 10, glibc 2.28); dynamic binaries built on
+# ubuntu-24.04 require glibc 2.39 and cannot run there. Both arches are
+# therefore built against musl with full static CRT linkage (no PT_INTERP,
+# no dependency on the host glibc).
 #
 # On a `v*` tag push:
-#   1. build matrix compiles both binaries natively on ubuntu-24.04 (x86_64)
-#      and ubuntu-24.04-arm (aarch64);
-#   2. the final release job downloads all four binaries, writes one unified
-#      SHA256SUMS, verifies it with `sha256sum -c`, and publishes the GitHub
-#      Release with gh.
+#   1. the build matrix compiles both binaries natively on ubuntu-24.04
+#      (x86_64-unknown-linux-musl + musl-tools) and ubuntu-24.04-arm
+#      (aarch64-unknown-linux-musl + musl-tools); each job asserts with
+#      `file` that the ELF is statically linked and with readelf that it
+#      carries no PT_INTERP;
+#   2. the final release job downloads all four binaries, re-checks their
+#      static ELF type, writes one unified SHA256SUMS, verifies it with
+#      `sha256sum -c`, and publishes the GitHub Release with gh.
 #
-# A workflow_dispatch run exercises the same matrix and uploads the build
-# artifacts but does not create a release (no tag ref).
+# A workflow_dispatch run exercises the same matrix, static checks and
+# checksum assembly and uploads the build artifacts, but does not create a
+# release (the publish step is tag-ref gated).
 
 on:
   push:
@@ -22,22 +31,27 @@ permissions:
 
 jobs:
   build:
-    name: build (${{ matrix.arch }})
+    name: build (${{ matrix.arch }} musl)
     strategy:
       fail-fast: false
       matrix:
         include:
           - runner: ubuntu-24.04
             arch: x86_64
-            target: x86_64-unknown-linux-gnu
+            target: x86_64-unknown-linux-musl
           - runner: ubuntu-24.04-arm
             arch: aarch64
-            target: aarch64-unknown-linux-gnu
+            target: aarch64-unknown-linux-musl
 
     runs-on: ${{ matrix.runner }}
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install musl linker toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools file binutils
 
       - name: Install Rust 1.95.0 (pinned by rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@1.95.0
@@ -47,11 +61,31 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
 
-      - name: Build release binaries
+      - name: Build static musl release binaries
+        env:
+          # musl targets are static-CRT by default; make the intent explicit.
+          RUSTFLAGS: "-C target-feature=+crt-static"
         run: |
           cargo build --release --locked \
             --target ${{ matrix.target }} \
             --bin spawn-gate --bin spawn-check
+
+      - name: Verify static musl ELF linkage
+        shell: bash
+        run: |
+          set -euo pipefail
+          for b in \
+            "target/${{ matrix.target }}/release/spawn-gate" \
+            "target/${{ matrix.target }}/release/spawn-check"; do
+            echo "== $b =="
+            file "$b"
+            ldd "$b" 2>&1 || true
+            file "$b" | grep -qi 'statically linked'
+            if readelf -l "$b" | grep -q 'INTERP'; then
+              echo "ERROR: $b carries a PT_INTERP (dynamic linker); musl static build failed"
+              exit 1
+            fi
+          done
 
       - name: Stage architecture artifacts
         shell: bash
@@ -64,6 +98,7 @@ jobs:
              "staging/spawn-check-linux-${{ matrix.arch }}"
           chmod 0755 "staging/spawn-gate-linux-${{ matrix.arch }}" \
                      "staging/spawn-check-linux-${{ matrix.arch }}"
+          file staging/*
           ls -l staging
 
       - name: Upload architecture artifact bundle
@@ -94,6 +129,15 @@ jobs:
           cp artifacts/binaries-x86_64/spawn-check-linux-x86_64 dist/
           cp artifacts/binaries-aarch64/spawn-gate-linux-aarch64 dist/
           cp artifacts/binaries-aarch64/spawn-check-linux-aarch64 dist/
+          echo "---- artifact ELF types (all four must be statically linked) ----"
+          for b in dist/spawn-gate-linux-x86_64 dist/spawn-check-linux-x86_64 \
+                   dist/spawn-gate-linux-aarch64 dist/spawn-check-linux-aarch64; do
+            file "$b"
+            file "$b" | grep -qi 'statically linked'
+            if readelf -l "$b" | grep -q 'INTERP'; then
+              echo "ERROR: $b carries PT_INTERP"; exit 1
+            fi
+          done
           cd dist
           sha256sum \
             spawn-gate-linux-x86_64 \

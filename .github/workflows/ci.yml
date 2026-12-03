@@ -16,15 +16,16 @@ env:
 jobs:
   # Fast correctness gate on the primary supported host.
   test-x86_64:
-    name: fmt / clippy / test / release-build (x86_64)
+    name: fmt / clippy / test / static-musl release-build (x86_64)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install bubblewrap (real sandbox backend for integration tests)
+      - name: Install bubblewrap and musl linker
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap uidmap
+          sudo apt-get install -y --no-install-recommends \
+            bubblewrap uidmap musl-tools file binutils
 
       - name: Allow bwrap uid-map setup (Ubuntu 24.04 AppArmor userns default)
         run: |
@@ -41,6 +42,7 @@ jobs:
         uses: dtolnay/rust-toolchain@1.95.0
         with:
           components: rustfmt, clippy
+          targets: x86_64-unknown-linux-musl
 
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
@@ -54,24 +56,67 @@ jobs:
       - name: Run workspace test suite (all targets, no fail-fast)
         run: cargo test --workspace --locked --no-fail-fast
 
-      - name: Release build of both binaries
-        run: cargo build --release --locked --bin spawn-gate --bin spawn-check
+      - name: Static musl release build of both binaries (x86_64)
+        env:
+          # musl targets are static-CRT by default; make the intent explicit.
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          cargo build --release --locked \
+            --target x86_64-unknown-linux-musl \
+            --bin spawn-gate --bin spawn-check
 
-  # De-risk the aarch64 release matrix on every push: the release workflow
-  # ships linux-aarch64 binaries built on ubuntu-24.04-arm.
+      - name: Verify x86_64 musl binaries are static ELF
+        run: |
+          set -euo pipefail
+          for b in target/x86_64-unknown-linux-musl/release/spawn-gate \
+                   target/x86_64-unknown-linux-musl/release/spawn-check; do
+            file "$b"
+            file "$b" | grep -qi 'statically linked'
+            if readelf -l "$b" | grep -q 'INTERP'; then
+              echo "ERROR: $b carries a PT_INTERP (dynamic linker)"
+              exit 1
+            fi
+          done
+
+  # De-risk the aarch64 static-musl release matrix on every push: the release
+  # workflow ships linux-aarch64 musl-static binaries built on
+  # ubuntu-24.04-arm (runnable on glibc-2.28 hosts such as N252).
   build-aarch64:
-    name: release-build (aarch64)
+    name: static-musl release-build (aarch64)
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install musl linker toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools file binutils
+
       - name: Install Rust 1.95.0 (pinned by rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@1.95.0
         with:
-          targets: aarch64-unknown-linux-gnu
+          targets: aarch64-unknown-linux-musl
 
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
 
-      - name: Release build of both binaries (native aarch64)
-        run: cargo build --release --locked --target aarch64-unknown-linux-gnu --bin spawn-gate --bin spawn-check
+      - name: Static musl release build of both binaries (native aarch64)
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          cargo build --release --locked \
+            --target aarch64-unknown-linux-musl \
+            --bin spawn-gate --bin spawn-check
+
+      - name: Verify aarch64 musl binaries are static ELF
+        run: |
+          set -euo pipefail
+          for b in target/aarch64-unknown-linux-musl/release/spawn-gate \
+                   target/aarch64-unknown-linux-musl/release/spawn-check; do
+            file "$b"
+            file "$b" | grep -qi 'statically linked'
+            if readelf -l "$b" | grep -q 'INTERP'; then
+              echo "ERROR: $b carries a PT_INTERP (dynamic linker)"
+              exit 1
+            fi
+          done
