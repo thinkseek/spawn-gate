@@ -3328,6 +3328,134 @@ fn wrap_with_systemd(
     Ok((program, wrapped))
 }
 
+/// Shared scaffolding for the inline `bwrap` unit suites (lossless slimming).
+/// These helpers only deduplicate repeated scratch-tree, version-stub,
+/// argv-string, probe-cache and version-parse mechanics; every named test
+/// keeps its own scenario, fixtures, comments and assertions in the modules
+/// below. No production code lives here.
+#[cfg(all(test, unix))]
+mod m_slim_support {
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
+    use std::fmt::Write as _;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{ProbeCacheKey, SYSTEMD_VERSION_PROBE_CACHE};
+
+    /// Process-wide ordinal for unique scratch/temp names across the inline
+    /// suites; each caller still tags its names with its R-round prefix.
+    static SCRATCH_NEXT: AtomicU64 = AtomicU64::new(0);
+
+    /// Create a unique `n252-pr410-<tag>-<label>-<pid>-<ordinal>` scratch
+    /// directory with mode `0700`. The caller owns removal (or wraps the path
+    /// in a `remove_dir_all` Drop guard).
+    pub(super) fn unique_scratch_dir(tag: &str, label: &str) -> PathBuf {
+        let ordinal = SCRATCH_NEXT.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let root = std::env::temp_dir().join(format!("n252-pr410-{tag}-{label}-{pid}-{ordinal}"));
+        fs::create_dir_all(&root).expect("create shared scratch dir");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
+            .expect("chmod shared scratch 0700");
+        root
+    }
+
+    /// A unique nonexistent temp path with the same naming convention as
+    /// [`unique_scratch_dir`] (used by missing-launcher probes).
+    pub(super) fn unique_temp_path(tag: &str) -> PathBuf {
+        let ordinal = SCRATCH_NEXT.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        std::env::temp_dir().join(format!("n252-pr410-{tag}-{pid}-{ordinal}"))
+    }
+
+    /// Write a shell stub at `program` that prints `version_line` as its first
+    /// `--version` line. `mode` is the permission bits (e.g. `0o755` or
+    /// `0o644`); `exit_code` appends an explicit `exit <code>` line for
+    /// failure-shape stubs (`None` ends the script after `printf`, whose
+    /// status is zero).
+    pub(super) fn write_version_stub(
+        program: &Path,
+        version_line: &str,
+        mode: u32,
+        exit_code: Option<i32>,
+    ) {
+        if let Some(parent) = program.parent() {
+            fs::create_dir_all(parent).expect("create stub parent");
+        }
+        let mut script = format!("#!/bin/sh\nprintf '%s\\n' '{version_line}'\n");
+        if let Some(code) = exit_code {
+            let _ = writeln!(script, "exit {code}");
+        }
+        fs::write(program, script).expect("write version stub");
+        fs::set_permissions(program, fs::Permissions::from_mode(mode)).expect("chmod version stub");
+    }
+
+    /// Convert wrapped argv `OsString` words to lossy strings for assertions.
+    pub(super) fn argv_strings(wrapped: &[OsString]) -> Vec<String> {
+        wrapped
+            .iter()
+            .map(|word| word.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// The process-wide systemd version probe cache, initialized on first use.
+    pub(super) fn probe_cache() -> &'static Mutex<BTreeMap<ProbeCacheKey, Option<u32>>> {
+        SYSTEMD_VERSION_PROBE_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+    }
+
+    /// Assert no probe-cache key carries `path`; on failure list the matching
+    /// keys so the diagnostic matches the original inline checks.
+    pub(super) fn assert_cache_has_no_path(path: &Path, context: &str) {
+        let guard = probe_cache().lock().expect("probe cache lock");
+        assert!(
+            !guard.keys().any(|key| key.path == path),
+            "{context}: unexpected cache entry for {}: {:?}",
+            path.display(),
+            guard
+                .keys()
+                .filter(|key| key.path == path)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// Assert the cache verdict for the first key carrying `path` equals
+    /// `expected`. The outer `Option` is entry presence; `expected = None`
+    /// means an entry caching a failed/unparseable probe verdict.
+    pub(super) fn assert_cache_verdict(path: &Path, expected: Option<u32>, context: &str) {
+        let guard = probe_cache().lock().expect("probe cache lock");
+        let cached = guard
+            .iter()
+            .find(|(key, _)| key.path == path)
+            .map(|(_, value)| *value);
+        assert_eq!(
+            cached,
+            Some(expected),
+            "{context}: cache verdict for {}",
+            path.display()
+        );
+    }
+
+    /// Count cache keys whose path equals `path` (the R8 P2-1 env-key test
+    /// expects one key per distinct plan environment).
+    pub(super) fn cache_key_count_for_path(path: &Path) -> usize {
+        let guard = probe_cache().lock().expect("probe cache lock");
+        guard.keys().filter(|key| key.path == path).count()
+    }
+
+    /// Collect the cached verdicts of every key whose path equals `path`.
+    pub(super) fn cache_verdicts_for_path(path: &Path) -> Vec<Option<u32>> {
+        let guard = probe_cache().lock().expect("probe cache lock");
+        guard
+            .iter()
+            .filter(|(key, _)| key.path == path)
+            .map(|(_, value)| *value)
+            .collect()
+    }
+}
+
 #[cfg(all(test, unix))]
 mod r4_bwrap_audit_tests {
     use std::collections::BTreeMap;
@@ -3336,18 +3464,64 @@ mod r4_bwrap_audit_tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use super::m_slim_support::{self, argv_strings};
     use super::{ActiveAncestorDirs, AncestorEnter, audit_tree_sockets};
 
     static R4_INLINE_NEXT: AtomicU64 = AtomicU64::new(0);
 
     fn r4_inline_scratch(label: &str) -> PathBuf {
-        let ordinal = R4_INLINE_NEXT.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let root =
-            std::env::temp_dir().join(format!("n252-pr410-r4-inline-{label}-{pid}-{ordinal}"));
-        fs::create_dir_all(&root).expect("create inline audit scratch");
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("chmod scratch 0700");
-        root
+        m_slim_support::unique_scratch_dir("r4-inline", label)
+    }
+
+    /// Build a scratch root containing one child directory chmod'ed to `mode`,
+    /// and arm a [`R4ModeRestore`] that resets the child to `0o700` when the
+    /// guard is dropped so the tree can always be removed. The caller keeps the
+    /// guard alive through the audit, then drops it and removes the root in
+    /// the original cleanup order.
+    fn r4_mode_fixture(label: &str, child: &str, mode: u32) -> (PathBuf, PathBuf, R4ModeRestore) {
+        let root = r4_inline_scratch(label);
+        let fixture = root.join(child);
+        fs::create_dir_all(&fixture).expect("create mode fixture dir");
+        fs::set_permissions(&fixture, fs::Permissions::from_mode(mode))
+            .expect("chmod mode fixture");
+        let restore = R4ModeRestore {
+            path: fixture.clone(),
+            mode: 0o700,
+        };
+        (root, fixture, restore)
+    }
+
+    /// Assert one `ActiveAncestorDirs::enter` returns the expected verdict.
+    fn r4_assert_enter(
+        tracker: &mut ActiveAncestorDirs,
+        mount_id: Option<u64>,
+        dev: u64,
+        ino: u64,
+        expected: AncestorEnter,
+        context: &str,
+    ) {
+        let actual = tracker
+            .enter(mount_id, dev, ino)
+            .unwrap_or_else(|error| panic!("{context}: enter failed: {error}"));
+        assert_eq!(actual, expected, "{context}");
+    }
+
+    /// Assert a repeated identity with an ambiguous mount id fails closed with
+    /// the shared `mount id is unavailable` diagnostic.
+    fn r4_assert_enter_unavailable(
+        tracker: &mut ActiveAncestorDirs,
+        mount_id: Option<u64>,
+        dev: u64,
+        ino: u64,
+    ) {
+        let error = tracker
+            .enter(mount_id, dev, ino)
+            .expect_err("unknown mount id on a repeated identity must fail closed");
+        let message = error.to_string();
+        assert!(
+            message.contains("mount id is unavailable"),
+            "unexpected error message: {message}"
+        );
     }
 
     /// Restore a fixture directory's mode before Drop removes the tree.
@@ -3380,14 +3554,7 @@ mod r4_bwrap_audit_tests {
         // Codex R4 P1-3 strict /etc rule: a 0o111 directory is searchable
         // (the dot probe succeeds) but read_dir is denied; such a directory
         // can hide socket entries and must fail the audit.
-        let root = r4_inline_scratch("etc-0111");
-        let locked = root.join("locked");
-        fs::create_dir_all(&locked).expect("locked fixture dir");
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o111)).expect("chmod 0111");
-        let restore = R4ModeRestore {
-            path: locked.clone(),
-            mode: 0o700,
-        };
+        let (root, _locked, restore) = r4_mode_fixture("etc-0111", "locked", 0o111);
 
         let mut visited = ActiveAncestorDirs::new();
         let err = audit_tree_sockets(&root, true, &mut visited)
@@ -3405,14 +3572,7 @@ mod r4_bwrap_audit_tests {
         // A 0o000 directory blocks both read_dir and the dot probe (no search
         // bit); the kernel cannot traverse it for anyone without CAP_DAC_OVERRIDE,
         // so the defensive /etc audit tolerates it and returns no sockets.
-        let root = r4_inline_scratch("etc-000");
-        let denied = root.join("denied");
-        fs::create_dir_all(&denied).expect("denied fixture dir");
-        fs::set_permissions(&denied, fs::Permissions::from_mode(0o000)).expect("chmod 000");
-        let restore = R4ModeRestore {
-            path: denied.clone(),
-            mode: 0o700,
-        };
+        let (root, _denied, restore) = r4_mode_fixture("etc-000", "denied", 0o000);
 
         let mut visited = ActiveAncestorDirs::new();
         let sockets = audit_tree_sockets(&root, true, &mut visited)
@@ -3430,18 +3590,22 @@ mod r4_bwrap_audit_tests {
         // the frame the same identity may be entered again (a non-ancestor
         // re-exposure of the tree under another path).
         let mut tracker = ActiveAncestorDirs::new();
-        assert_eq!(
-            tracker
-                .enter(Some(100), 1, 200)
-                .expect("first enter proceeds"),
-            AncestorEnter::Proceed
+        r4_assert_enter(
+            &mut tracker,
+            Some(100),
+            1,
+            200,
+            AncestorEnter::Proceed,
+            "first enter",
         );
         tracker.exit(1, 200);
-        assert_eq!(
-            tracker
-                .enter(Some(100), 1, 200)
-                .expect("re-enter after exit proceeds"),
-            AncestorEnter::Proceed
+        r4_assert_enter(
+            &mut tracker,
+            Some(100),
+            1,
+            200,
+            AncestorEnter::Proceed,
+            "re-enter after exit",
         );
         tracker.exit(1, 200);
     }
@@ -3453,18 +3617,30 @@ mod r4_bwrap_audit_tests {
         // CycleSkip, and the skip pushes no frame (so one Exit pops the outer
         // frame and removes the key).
         let mut tracker = ActiveAncestorDirs::new();
-        assert_eq!(
-            tracker.enter(Some(42), 7, 99).unwrap(),
-            AncestorEnter::Proceed
+        r4_assert_enter(
+            &mut tracker,
+            Some(42),
+            7,
+            99,
+            AncestorEnter::Proceed,
+            "first same-mount enter",
         );
-        assert_eq!(
-            tracker.enter(Some(42), 7, 99).unwrap(),
-            AncestorEnter::CycleSkip
+        r4_assert_enter(
+            &mut tracker,
+            Some(42),
+            7,
+            99,
+            AncestorEnter::CycleSkip,
+            "matching active mount id",
         );
         tracker.exit(7, 99);
-        assert_eq!(
-            tracker.enter(Some(42), 7, 99).unwrap(),
-            AncestorEnter::Proceed
+        r4_assert_enter(
+            &mut tracker,
+            Some(42),
+            7,
+            99,
+            AncestorEnter::Proceed,
+            "enter after cycle-skip frame pop",
         );
         tracker.exit(7, 99);
     }
@@ -3476,29 +3652,49 @@ mod r4_bwrap_audit_tests {
         // aliased onto a descendant), not a cycle -> each distinct id pushes
         // a Proceed frame; a later repeat of an already-active id skips.
         let mut tracker = ActiveAncestorDirs::new();
-        assert_eq!(
-            tracker.enter(Some(100), 5, 500).unwrap(),
-            AncestorEnter::Proceed
+        r4_assert_enter(
+            &mut tracker,
+            Some(100),
+            5,
+            500,
+            AncestorEnter::Proceed,
+            "mount id 100",
         );
-        assert_eq!(
-            tracker.enter(Some(200), 5, 500).unwrap(),
-            AncestorEnter::Proceed
+        r4_assert_enter(
+            &mut tracker,
+            Some(200),
+            5,
+            500,
+            AncestorEnter::Proceed,
+            "mount id 200 distinct bind",
         );
-        assert_eq!(
-            tracker.enter(Some(300), 5, 500).unwrap(),
-            AncestorEnter::Proceed
+        r4_assert_enter(
+            &mut tracker,
+            Some(300),
+            5,
+            500,
+            AncestorEnter::Proceed,
+            "mount id 300 distinct bind",
         );
-        assert_eq!(
-            tracker.enter(Some(200), 5, 500).unwrap(),
-            AncestorEnter::CycleSkip
+        r4_assert_enter(
+            &mut tracker,
+            Some(200),
+            5,
+            500,
+            AncestorEnter::CycleSkip,
+            "repeat of active mount 200",
         );
         // Three Proceed frames were pushed; LIFO exits release them all.
         tracker.exit(5, 500);
         tracker.exit(5, 500);
         tracker.exit(5, 500);
-        assert_eq!(
-            tracker.enter(Some(100), 5, 500).unwrap(),
-            AncestorEnter::Proceed
+        r4_assert_enter(
+            &mut tracker,
+            Some(100),
+            5,
+            500,
+            AncestorEnter::Proceed,
+            "re-enter after LIFO exits",
         );
         tracker.exit(5, 500);
     }
@@ -3511,18 +3707,15 @@ mod r4_bwrap_audit_tests {
         // ambiguous between a same-mount cycle and a distinct ancestor-bind
         // exposure -> BackendValidation, never a silent walk.
         let mut tracker = ActiveAncestorDirs::new();
-        assert_eq!(
-            tracker.enter(Some(100), 1, 2).unwrap(),
-            AncestorEnter::Proceed
+        r4_assert_enter(
+            &mut tracker,
+            Some(100),
+            1,
+            2,
+            AncestorEnter::Proceed,
+            "known active frame",
         );
-        let err = tracker
-            .enter(None, 1, 2)
-            .expect_err("unknown current mount id on a repeated identity must fail closed");
-        let message = err.to_string();
-        assert!(
-            message.contains("mount id is unavailable"),
-            "unexpected error message: {message}"
-        );
+        r4_assert_enter_unavailable(&mut tracker, None, 1, 2);
     }
 
     #[test]
@@ -3534,15 +3727,15 @@ mod r4_bwrap_audit_tests {
         let mut tracker = ActiveAncestorDirs::new();
         // A fresh key always inserts whatever mount id it was given, including
         // None (the real walk only reaches the tracker after identity stat).
-        assert_eq!(tracker.enter(None, 3, 4).unwrap(), AncestorEnter::Proceed);
-        let err = tracker
-            .enter(Some(55), 3, 4)
-            .expect_err("unknown active mount id on a repeated identity must fail closed");
-        let message = err.to_string();
-        assert!(
-            message.contains("mount id is unavailable"),
-            "unexpected error message: {message}"
+        r4_assert_enter(
+            &mut tracker,
+            None,
+            3,
+            4,
+            AncestorEnter::Proceed,
+            "fresh None-mount frame",
         );
+        r4_assert_enter_unavailable(&mut tracker, Some(55), 3, 4);
     }
 
     #[test]
@@ -3608,10 +3801,7 @@ mod r4_bwrap_audit_tests {
         let cg = r5_cg_plan();
 
         let expanded = super::systemd_scope_prefix(&cg, true);
-        let expanded_str: Vec<String> = expanded
-            .iter()
-            .map(|w| w.to_string_lossy().into_owned())
-            .collect();
+        let expanded_str = argv_strings(&expanded);
         assert_eq!(
             expanded_str,
             vec![
@@ -3628,10 +3818,7 @@ mod r4_bwrap_audit_tests {
         );
 
         let legacy = super::systemd_scope_prefix(&cg, false);
-        let legacy_str: Vec<String> = legacy
-            .iter()
-            .map(|w| w.to_string_lossy().into_owned())
-            .collect();
+        let legacy_str = argv_strings(&legacy);
         assert_eq!(
             legacy_str,
             vec![
@@ -3656,9 +3843,7 @@ mod r4_bwrap_audit_tests {
     fn r5_fake_systemd_run(label: &str, version_line: &str, code: i32) -> PathBuf {
         let root = r4_inline_scratch(&format!("p1-6-{label}"));
         let program = root.join("systemd-run");
-        let script = format!("#!/bin/sh\nprintf '%s\\n' '{version_line}'\nexit {code}\n");
-        fs::write(&program, script).expect("write fake systemd-run");
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("chmod fake");
+        m_slim_support::write_version_stub(&program, version_line, 0o755, Some(code));
         program
     }
 
@@ -3669,59 +3854,39 @@ mod r4_bwrap_audit_tests {
         // failures or a missing program. Each fake program has a unique path
         // so the process-wide cache cannot cross cases.
         let empty_env = BTreeMap::new();
-        let v255 = r5_fake_systemd_run("v255", "systemd 255.4-1", 0);
-        assert_eq!(
-            super::probe_systemd_major_version(&v255, &empty_env),
-            Some(255)
-        );
+        // (label, --version line, stub exit code, expected major verdict).
+        let cases: &[(&str, &str, i32, Option<u32>)] = &[
+            ("v255", "systemd 255.4-1", 0, Some(255)),
+            ("v254", "systemd 254", 0, Some(254)),
+            ("v253", "systemd 253.7", 0, Some(253)),
+            ("v241", "systemd 241 (241-1)", 0, Some(241)),
+            ("bad", "not-a-version-line", 0, None),
+            ("fail", "systemd 255", 1, None),
+        ];
+        let mut programs = Vec::with_capacity(cases.len());
+        for &(label, version_line, code, expected) in cases {
+            let program = r5_fake_systemd_run(label, version_line, code);
+            assert_eq!(
+                super::probe_systemd_major_version(&program, &empty_env),
+                expected,
+                "probe for stub `{label}` (`{version_line}`, exit {code}) must report {expected:?}"
+            );
+            programs.push(program);
+        }
         // Cached result is stable on a second call.
         assert_eq!(
-            super::probe_systemd_major_version(&v255, &empty_env),
+            super::probe_systemd_major_version(&programs[0], &empty_env),
             Some(255)
         );
 
-        let v254 = r5_fake_systemd_run("v254", "systemd 254", 0);
-        assert_eq!(
-            super::probe_systemd_major_version(&v254, &empty_env),
-            Some(254)
-        );
-
-        let v253 = r5_fake_systemd_run("v253", "systemd 253.7", 0);
-        assert_eq!(
-            super::probe_systemd_major_version(&v253, &empty_env),
-            Some(253)
-        );
-
-        let v241 = r5_fake_systemd_run("v241", "systemd 241 (241-1)", 0);
-        assert_eq!(
-            super::probe_systemd_major_version(&v241, &empty_env),
-            Some(241)
-        );
-
-        let bad_output = r5_fake_systemd_run("bad", "not-a-version-line", 0);
-        assert_eq!(
-            super::probe_systemd_major_version(&bad_output, &empty_env),
-            None
-        );
-
-        let failing = r5_fake_systemd_run("fail", "systemd 255", 1);
-        assert_eq!(
-            super::probe_systemd_major_version(&failing, &empty_env),
-            None
-        );
-
-        let missing = std::env::temp_dir().join(format!(
-            "n252-pr410-r5-no-such-systemd-run-{}-{}",
-            std::process::id(),
-            R4_INLINE_NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
+        let missing = m_slim_support::unique_temp_path("r5-no-such-systemd-run");
         assert_eq!(
             super::probe_systemd_major_version(&missing, &empty_env),
             None
         );
 
-        for p in [v255, v254, v253, v241, bad_output, failing] {
-            let _ = fs::remove_dir_all(p.parent().expect("fake parent"));
+        for program in &programs {
+            let _ = fs::remove_dir_all(program.parent().expect("fake parent"));
         }
     }
 }
@@ -3736,35 +3901,23 @@ mod r6_p2_1_resolution_tests {
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
 
+    use super::m_slim_support::{
+        self, argv_strings, assert_cache_has_no_path, cache_key_count_for_path,
+        cache_verdicts_for_path,
+    };
     use super::{
-        SYSTEMD_VERSION_PROBE_CACHE, probe_systemd_major_version, resolve_program_in_env_path,
+        probe_systemd_major_version, resolve_program_in_env_path,
         resolve_program_in_env_path_with_defpath,
     };
 
-    static R6_RESOLVE_NEXT: AtomicU64 = AtomicU64::new(0);
-
     fn r6_resolve_scratch(label: &str) -> PathBuf {
-        let ordinal = R6_RESOLVE_NEXT.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "n252-pr410-r6-inline-resolve-{label}-{}-{ordinal}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&root).expect("create r6 resolution scratch");
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
-            .expect("chmod r6 resolution scratch 0700");
-        root
+        m_slim_support::unique_scratch_dir("r6-inline-resolve", label)
     }
 
     /// Write a fake launcher script at `path` with the given permission mode.
     fn r6_write_stub(path: &Path, version_line: &str, mode: u32) {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).expect("create stub parent");
-        }
-        let script = format!("#!/bin/sh\nprintf '%s\\n' '{version_line}'\n");
-        fs::write(path, script).expect("write fake launcher stub");
-        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod stub");
+        m_slim_support::write_version_stub(path, version_line, mode, None);
     }
 
     fn r6_path_env(entries: &[&Path]) -> BTreeMap<String, OsString> {
@@ -3774,6 +3927,35 @@ mod r6_p2_1_resolution_tests {
             .collect::<Vec<_>>()
             .join(":");
         BTreeMap::from([("PATH".to_string(), OsString::from(value))])
+    }
+
+    /// Build a `BwrapBackend` whose configured systemd-run launcher is `program`.
+    fn r6_backend(program: &Path) -> super::BwrapBackend {
+        super::BwrapBackend {
+            systemd_run_program: program.to_path_buf(),
+            ..super::BwrapBackend::default()
+        }
+    }
+
+    /// An empty-property cgroup scope plan (the R7 P2-2 wrap tests).
+    fn r6_empty_scope(scope: &str) -> crate::limits::CgroupV2Plan {
+        crate::limits::CgroupV2Plan {
+            scope_name: scope.to_string(),
+            properties: Vec::new(),
+            delegated: false,
+            slice: None,
+        }
+    }
+
+    /// Call `wrap_with_systemd` with the caller-supplied bwrap argument vector.
+    fn r6_wrap(
+        backend: &super::BwrapBackend,
+        cg: &crate::limits::CgroupV2Plan,
+        env: &BTreeMap<String, OsString>,
+        pins: &mut [super::PinnedMount],
+        bwrap_args: Vec<OsString>,
+    ) -> Result<(PathBuf, Vec<OsString>), super::SandboxError> {
+        super::wrap_with_systemd(backend, Some(cg), env, bwrap_args, pins)
     }
 
     #[test]
@@ -4033,16 +4215,8 @@ mod r6_p2_1_resolution_tests {
         //     emits the scope prefix WITHOUT `--expand-environment=no`.
         // (When the PATH key is entirely omitted, R8 P1-2 instead resolves the
         // bare word through the hardcoded defpath — covered by the R8 tests.)
-        let backend = super::BwrapBackend {
-            systemd_run_program: PathBuf::from("systemd-run"),
-            ..super::BwrapBackend::default()
-        };
-        let cg = crate::limits::CgroupV2Plan {
-            scope_name: "r7-bare-unresolvable".to_string(),
-            properties: Vec::new(),
-            delegated: false,
-            slice: None,
-        };
+        let backend = r6_backend(Path::new("systemd-run"));
+        let cg = r6_empty_scope("r7-bare-unresolvable");
         let empty_env = BTreeMap::from([("PATH".to_string(), OsString::new())]);
         assert_eq!(
             probe_systemd_major_version(Path::new("systemd-run"), &empty_env),
@@ -4050,31 +4224,22 @@ mod r6_p2_1_resolution_tests {
             "bare unresolvable word must short-circuit to None"
         );
 
-        let cache =
-            SYSTEMD_VERSION_PROBE_CACHE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
-        let cache_guard = cache.lock().expect("probe cache lock");
-        assert!(
-            !cache_guard
-                .keys()
-                .any(|key| key.path == Path::new("systemd-run")),
-            "no zero-identity cache key may be inserted for the bare word"
+        assert_cache_has_no_path(
+            Path::new("systemd-run"),
+            "no zero-identity cache key may be inserted for the bare word",
         );
-        drop(cache_guard);
 
         let mut pins: Vec<super::PinnedMount> = Vec::new();
-        let (program, wrapped) = super::wrap_with_systemd(
+        let (program, wrapped) = r6_wrap(
             &backend,
-            Some(&cg),
+            &cg,
             &empty_env,
-            vec![OsString::from("--version")],
             &mut pins,
+            vec![OsString::from("--version")],
         )
         .expect("empty-property scope wrap must succeed");
         assert_eq!(program, PathBuf::from("systemd-run"));
-        let words: Vec<String> = wrapped
-            .iter()
-            .map(|word| word.to_string_lossy().into_owned())
-            .collect();
+        let words = argv_strings(&wrapped);
         assert!(
             !words.iter().any(|word| word.contains("expand-environment")),
             "unresolvable bare launcher must not carry the expand flag: {words:?}"
@@ -4119,16 +4284,8 @@ mod r6_p2_1_resolution_tests {
         r6_write_stub(&stub, "systemd 255.4-1", 0o755);
         let env = r6_path_env(&[&bin_dir]);
 
-        let backend = super::BwrapBackend {
-            systemd_run_program: PathBuf::from("systemd-run"),
-            ..super::BwrapBackend::default()
-        };
-        let cg = crate::limits::CgroupV2Plan {
-            scope_name: "r7-bare-resolved".to_string(),
-            properties: Vec::new(),
-            delegated: false,
-            slice: None,
-        };
+        let backend = r6_backend(Path::new("systemd-run"));
+        let cg = r6_empty_scope("r7-bare-resolved");
 
         let resolved = resolve_program_in_env_path(Path::new("systemd-run"), &env)
             .expect("bare name must resolve through plan PATH");
@@ -4140,26 +4297,23 @@ mod r6_p2_1_resolution_tests {
         );
 
         let mut pins: Vec<super::PinnedMount> = Vec::new();
-        let (program, wrapped) = super::wrap_with_systemd(
+        let (program, wrapped) = r6_wrap(
             &backend,
-            Some(&cg),
+            &cg,
             &env,
+            &mut pins,
             vec![
                 OsString::from("--bind"),
                 OsString::from("/a"),
                 OsString::from("/b"),
             ],
-            &mut pins,
         )
         .expect("v255 empty-property scope wrap must succeed");
         assert_eq!(
             program,
             fs::canonicalize(&stub).expect("canonical stub program")
         );
-        let words: Vec<String> = wrapped
-            .iter()
-            .map(|word| word.to_string_lossy().into_owned())
-            .collect();
+        let words = argv_strings(&wrapped);
         assert!(
             words.iter().any(|word| word == "--expand-environment=no"),
             "resolved v255 launcher must emit the expand flag: {words:?}"
@@ -4231,19 +4385,7 @@ mod r6_p2_1_resolution_tests {
             output.status.success(),
             "real systemd-run --version must succeed"
         );
-        let text = String::from_utf8_lossy(&output.stdout);
-        let major = text
-            .lines()
-            .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-            .and_then(|token| {
-                token
-                    .chars()
-                    .take_while(char::is_ascii_digit)
-                    .collect::<String>()
-                    .parse::<u32>()
-                    .ok()
-            })
+        let major = super::parse_systemd_major_version(&output.stdout)
             .expect("parse the systemd major version from --version");
         assert_eq!(
             probe_systemd_major_version(&resolved, &empty_env),
@@ -4377,12 +4519,9 @@ mod r6_p2_1_resolution_tests {
                 "bare systemd-run under an exclusive non-usable PATH must short-circuit None"
             );
         }
-        let cache =
-            SYSTEMD_VERSION_PROBE_CACHE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
-        let guard = cache.lock().expect("probe cache lock");
-        assert!(
-            !guard.keys().any(|key| key.path == Path::new("systemd-run")),
-            "no cache key may be inserted for the unresolved bare word"
+        assert_cache_has_no_path(
+            Path::new("systemd-run"),
+            "no cache key may be inserted for the unresolved bare word",
         );
     }
 
@@ -4428,25 +4567,16 @@ mod r6_p2_1_resolution_tests {
 
         // The cache must hold TWO distinct keys for the identical wrapper
         // path (one per env map), carrying the two different version verdicts.
-        let cache =
-            SYSTEMD_VERSION_PROBE_CACHE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
-        let guard = cache.lock().expect("probe cache lock");
-        let wrapper_keys: Vec<&super::ProbeCacheKey> =
-            guard.keys().filter(|key| key.path == wrapper).collect();
         assert_eq!(
-            wrapper_keys.len(),
+            cache_key_count_for_path(&wrapper),
             2,
-            "one cache entry per distinct plan_env for the same wrapper path: {wrapper_keys:?}"
+            "one cache entry per distinct plan_env for the same wrapper path"
         );
-        let verdicts: Vec<Option<u32>> = wrapper_keys
-            .iter()
-            .map(|key| guard.get(*key).copied().expect("cached verdict"))
-            .collect();
+        let verdicts = cache_verdicts_for_path(&wrapper);
         assert!(
             verdicts.contains(&None) && verdicts.contains(&Some(255)),
             "the two env keys must carry the None and Some(255) verdicts: {verdicts:?}"
         );
-        drop(guard);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -4484,6 +4614,18 @@ mod r7_alias_scope_tests {
         paths.iter().map(PathBuf::from).collect()
     }
 
+    /// Run the alias anchor gate for a single-link alias whose configured
+    /// link path is `link` (the R7 Case 1/2 tests share this call shape).
+    fn r7_anchor_gate(alias: &LayoutAlias, link: &str) -> Result<(), super::SandboxError> {
+        check_alias_anchor(
+            0,
+            Path::new(link),
+            &[PathBuf::from(link)],
+            std::slice::from_ref(alias),
+            &[],
+        )
+    }
+
     #[test]
     fn r7_p1_1_relative_target_anchors_at_link_parent_only() {
         // Case 1: `/opt/app/current -> run`. The relative target `run` must
@@ -4511,14 +4653,8 @@ mod r7_alias_scope_tests {
 
         // The anchor gate must therefore accept a destination stacking over
         // the alias link (no protected target).
-        check_alias_anchor(
-            0,
-            Path::new("/opt/app/current"),
-            &[PathBuf::from("/opt/app/current")],
-            std::slice::from_ref(&alias),
-            &[],
-        )
-        .expect("`/opt/app/current -> run` must not be rejected as a /run shield alias");
+        r7_anchor_gate(&alias, "/opt/app/current")
+            .expect("`/opt/app/current -> run` must not be rejected as a /run shield alias");
     }
 
     #[test]
@@ -4542,14 +4678,8 @@ mod r7_alias_scope_tests {
             crate::profile::runtime_shield_covering(Path::new("/var/run")),
             Some("/var/run")
         );
-        let err = check_alias_anchor(
-            0,
-            Path::new("/var/app/current"),
-            &[PathBuf::from("/var/app/current")],
-            std::slice::from_ref(&alias),
-            &[],
-        )
-        .expect_err("alias reaching `/var/run` must fail the anchor gate");
+        let err = r7_anchor_gate(&alias, "/var/app/current")
+            .expect_err("alias reaching `/var/run` must fail the anchor gate");
         let message = err.to_string();
         assert!(
             message.contains("protected runtime/shield root") || message.contains("/var/run"),
@@ -4627,17 +4757,16 @@ mod r11_systemd_gate_tests {
     use std::collections::BTreeMap;
     use std::ffi::OsString;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
 
+    use super::m_slim_support::{self, assert_cache_has_no_path, assert_cache_verdict};
+    // The shared argv-word converter keeps the module's historical local name.
+    use super::m_slim_support::argv_strings as r11_words;
     use super::{
-        BwrapBackend, PinnedMount, PinnedMountKind, SYSTEMD_VERSION_PROBE_CACHE, SandboxError,
-        shift_pinned_indices, wrap_with_systemd,
+        BwrapBackend, PinnedMount, PinnedMountKind, SandboxError, shift_pinned_indices,
+        wrap_with_systemd,
     };
     use crate::limits::CgroupV2Plan;
-
-    static R11_GATE_NEXT: AtomicU64 = AtomicU64::new(0);
 
     /// RAII scratch tree removed at test end even on panic.
     struct R11GateScratch {
@@ -4651,28 +4780,38 @@ mod r11_systemd_gate_tests {
     }
 
     fn r11_gate_scratch(label: &str) -> R11GateScratch {
-        let ordinal = R11_GATE_NEXT.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "n252-pr410-r11-gate-{label}-{}-{ordinal}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&root).expect("create r11 gate scratch");
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
-            .expect("chmod r11 gate scratch 0700");
-        R11GateScratch { root }
+        R11GateScratch {
+            root: m_slim_support::unique_scratch_dir("r11-gate", label),
+        }
     }
 
     /// Write an executable `systemd-run` stub that prints `version_line` as
     /// its first `--version` line. The production probe's bounded
     /// ETXTBSY/EAGAIN retry covers the host write+exec burst race.
     fn r11_version_stub(dir: &Path, version_line: &str) -> PathBuf {
-        fs::create_dir_all(dir).expect("create stub dir");
         let program = dir.join("systemd-run");
-        let script = format!("#!/bin/sh\nprintf '%s\\n' '{version_line}'\n");
-        fs::write(&program, script).expect("write r11 version stub");
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755))
-            .expect("chmod r11 version stub 0755");
+        m_slim_support::write_version_stub(&program, version_line, 0o755, None);
         program
+    }
+
+    /// Build a pinned MaskFile mount with the common `0o444` mode and zero uid.
+    fn r11_mask_pin(
+        src: PathBuf,
+        dst: PathBuf,
+        dev: u64,
+        ino: u64,
+        argv_index: Option<usize>,
+    ) -> PinnedMount {
+        PinnedMount {
+            kind: PinnedMountKind::MaskFile,
+            src,
+            dst,
+            dev,
+            ino,
+            uid: 0,
+            mode: 0o444,
+            argv_index,
+        }
     }
 
     fn r11_cg(scope: &str, properties: &[(&str, &str)]) -> CgroupV2Plan {
@@ -4692,13 +4831,6 @@ mod r11_systemd_gate_tests {
             systemd_run_program: program.to_path_buf(),
             ..BwrapBackend::default()
         }
-    }
-
-    fn r11_words(wrapped: &[OsString]) -> Vec<String> {
-        wrapped
-            .iter()
-            .map(|word| word.to_string_lossy().into_owned())
-            .collect()
     }
 
     fn r11_wrap(
@@ -4736,33 +4868,63 @@ mod r11_systemd_gate_tests {
         );
     }
 
-    #[test]
-    fn r11_f6_v241_ungated_properties_wrap_ok_without_expand_flag() {
-        let scratch = r11_gate_scratch("v241-ungated");
-        let stub = r11_version_stub(&scratch.root.join("bin"), "systemd 241 (241)");
-        let backend = r11_backend(&stub);
-        let env = BTreeMap::new();
-        let cg = r11_cg(
-            "r11-f6-v241-ungated",
-            &[("MemoryMax", "100M"), ("TasksMax", "10")],
-        );
-        let mut pins = Vec::new();
-        let (program, wrapped) = r11_wrap(&backend, &cg, &env, &mut pins)
-            .expect("ungated properties on systemd 241 must wrap");
-        assert_eq!(program, fs::canonicalize(&stub).expect("canonical stub"));
-        let words = r11_words(&wrapped);
+    /// Expected `--expand-environment=no` treatment for a version-matrix row.
+    #[derive(Debug, Clone, Copy)]
+    enum R11ExpandExpect {
+        /// No wrapped word may contain the `expand-environment` substring
+        /// (the original v241/v242 assertion shape).
+        AbsentContains,
+        /// The exact flag word must be absent (the original v244 shape).
+        AbsentExact,
+        /// The exact flag word must be present (the original v254 shape).
+        PresentExact,
+    }
+
+    /// Outcome of one version-gating matrix row: a closed fail naming the
+    /// property/requirement/detected version, or a successful wrap with the
+    /// stated expand-flag expectation.
+    #[derive(Debug, Clone, Copy)]
+    enum R11MatrixOutcome {
+        Reject {
+            property: &'static str,
+            required: u32,
+            detected: &'static str,
+        },
+        Ok(R11ExpandExpect),
+    }
+
+    /// Assert one `--property=<key>=<value>` word is present.
+    fn r11_assert_property_word(words: &[String], key: &str, value: &str) {
+        let needle = format!("--property={key}={value}");
         assert!(
-            words.contains(&"--property=MemoryMax=100M".to_string()),
-            "{words:?}"
+            words.contains(&needle),
+            "missing property word `{needle}`: {words:?}"
         );
-        assert!(
-            words.contains(&"--property=TasksMax=10".to_string()),
-            "{words:?}"
-        );
-        assert!(
-            !words.iter().any(|word| word.contains("expand-environment")),
-            "systemd 241 must not receive --expand-environment=no: {words:?}"
-        );
+    }
+
+    /// Assert the expand-flag treatment encoded by `expect`; `tag` is the
+    /// short version label used in diagnostics (e.g. `"241"`).
+    fn r11_assert_expand(words: &[String], expect: R11ExpandExpect, tag: &str) {
+        match expect {
+            R11ExpandExpect::AbsentContains => assert!(
+                !words.iter().any(|word| word.contains("expand-environment")),
+                "systemd {tag} must not receive --expand-environment=no: {words:?}"
+            ),
+            R11ExpandExpect::AbsentExact => assert!(
+                !words.iter().any(|word| word == "--expand-environment=no"),
+                "systemd {tag} (< 254) must not emit the expand flag: {words:?}"
+            ),
+            R11ExpandExpect::PresentExact => assert!(
+                words.iter().any(|word| word == "--expand-environment=no"),
+                "systemd {tag} must emit --expand-environment=no: {words:?}"
+            ),
+        }
+    }
+
+    /// The shared `r11_wrap` call always appends the inner `bwrap` program
+    /// word and the single `--version` argument after the systemd prefix's
+    /// `--` separator.
+    fn r11_assert_bwrap_tail(words: &[String]) {
         let dashdash = words
             .iter()
             .position(|word| word == "--")
@@ -4771,33 +4933,115 @@ mod r11_systemd_gate_tests {
         assert_eq!(words[dashdash + 2], "--version");
     }
 
-    #[test]
-    fn r11_f6_v241_cpu_quota_period_rejected_naming_242_and_241() {
-        let scratch = r11_gate_scratch("v241-cpu-period");
-        let stub = r11_version_stub(&scratch.root.join("bin"), "systemd 241 (241)");
+    /// Shared body for the R11 F6 version-gating matrix rows: build the
+    /// version-stamped stub and cgroup plan, wrap, and apply the row's exact
+    /// reject/accept expectations (the same assertions as the original named
+    /// tests).
+    fn r11_run_matrix_row(
+        label: &str,
+        version_line: &str,
+        tag: &str,
+        scope: &str,
+        properties: &[(&str, &str)],
+        outcome: R11MatrixOutcome,
+        expect_message: &str,
+    ) {
+        let scratch = r11_gate_scratch(label);
+        let stub = r11_version_stub(&scratch.root.join("bin"), version_line);
         let backend = r11_backend(&stub);
         let env = BTreeMap::new();
-        let cg = r11_cg(
-            "r11-f6-v241-cpu-period",
-            &[("CPUQuotaPeriodSec", "100000us")],
-        );
+        let cg = r11_cg(scope, properties);
         let mut pins = Vec::new();
-        let err = r11_wrap(&backend, &cg, &env, &mut pins)
-            .expect_err("CPUQuotaPeriodSec on systemd 241 must fail closed");
-        r11_assert_unsupported(&err, "CPUQuotaPeriodSec", 242, "systemd 241");
+        match outcome {
+            R11MatrixOutcome::Reject {
+                property,
+                required,
+                detected,
+            } => {
+                let err = r11_wrap(&backend, &cg, &env, &mut pins).expect_err(expect_message);
+                r11_assert_unsupported(&err, property, required, detected);
+            }
+            R11MatrixOutcome::Ok(expand) => {
+                let (program, wrapped) =
+                    r11_wrap(&backend, &cg, &env, &mut pins).expect(expect_message);
+                assert_eq!(program, fs::canonicalize(&stub).expect("canonical stub"));
+                let words = r11_words(&wrapped);
+                for (key, value) in properties {
+                    r11_assert_property_word(&words, key, value);
+                }
+                r11_assert_expand(&words, expand, tag);
+                r11_assert_bwrap_tail(&words);
+            }
+        }
     }
 
-    #[test]
-    fn r11_f6_v241_runtime_max_rejected_naming_244_and_241() {
-        let scratch = r11_gate_scratch("v241-wall");
-        let stub = r11_version_stub(&scratch.root.join("bin"), "systemd 241 (241)");
-        let backend = r11_backend(&stub);
-        let env = BTreeMap::new();
-        let cg = r11_cg("r11-f6-v241-wall", &[("RuntimeMaxSec", "3600s")]);
-        let mut pins = Vec::new();
-        let err = r11_wrap(&backend, &cg, &env, &mut pins)
-            .expect_err("RuntimeMaxSec on systemd 241 must fail closed");
-        r11_assert_unsupported(&err, "RuntimeMaxSec", 244, "systemd 241");
+    /// Emit one named `#[test]` per R11 F6 matrix row. Each row is one
+    /// coherent data case `name => (label, version line, tag, scope,
+    /// properties, outcome, expect message)`; the shared runner body stays
+    /// normally formatted in `r11_run_matrix_row`.
+    macro_rules! r11_version_matrix {
+        (
+            $(
+                $name:ident => (
+                    $label:literal, $version:literal, $tag:literal, $scope:literal,
+                    $props:expr, $outcome:expr, $expect:literal $(,)?
+                );
+            )*
+        ) => {
+            $(
+                #[test]
+                fn $name() {
+                    r11_run_matrix_row(
+                        $label,
+                        $version,
+                        $tag,
+                        $scope,
+                        $props,
+                        $outcome,
+                        $expect,
+                    );
+                }
+            )*
+        };
+    }
+
+    r11_version_matrix! {
+        r11_f6_v241_ungated_properties_wrap_ok_without_expand_flag => (
+            "v241-ungated", "systemd 241 (241)", "241", "r11-f6-v241-ungated",
+            &[("MemoryMax", "100M"), ("TasksMax", "10")],
+            R11MatrixOutcome::Ok(R11ExpandExpect::AbsentContains),
+            "ungated properties on systemd 241 must wrap",
+        );
+        r11_f6_v241_cpu_quota_period_rejected_naming_242_and_241 => (
+            "v241-cpu-period", "systemd 241 (241)", "241", "r11-f6-v241-cpu-period",
+            &[("CPUQuotaPeriodSec", "100000us")],
+            R11MatrixOutcome::Reject { property: "CPUQuotaPeriodSec", required: 242, detected: "systemd 241" },
+            "CPUQuotaPeriodSec on systemd 241 must fail closed",
+        );
+        r11_f6_v241_runtime_max_rejected_naming_244_and_241 => (
+            "v241-wall", "systemd 241 (241)", "241", "r11-f6-v241-wall",
+            &[("RuntimeMaxSec", "3600s")],
+            R11MatrixOutcome::Reject { property: "RuntimeMaxSec", required: 244, detected: "systemd 241" },
+            "RuntimeMaxSec on systemd 241 must fail closed",
+        );
+        r11_f6_v243_runtime_max_still_rejected => (
+            "v243-wall", "systemd 243.7", "243", "r11-f6-v243-wall",
+            &[("RuntimeMaxSec", "3600s")],
+            R11MatrixOutcome::Reject { property: "RuntimeMaxSec", required: 244, detected: "systemd 243" },
+            "RuntimeMaxSec on systemd 243 must fail (needs 244)",
+        );
+        r11_f6_v244_both_gated_properties_ok_without_expand_flag => (
+            "v244", "systemd 244", "244", "r11-f6-v244-both",
+            &[("CPUQuotaPeriodSec", "100000us"), ("RuntimeMaxSec", "3600s")],
+            R11MatrixOutcome::Ok(R11ExpandExpect::AbsentExact),
+            "both gated properties on systemd 244 must be accepted",
+        );
+        r11_f6_v254_both_gated_properties_ok_with_expand_flag => (
+            "v254", "systemd 254", "254", "r11-f6-v254-both",
+            &[("CPUQuotaPeriodSec", "100000us"), ("RuntimeMaxSec", "3600s")],
+            R11MatrixOutcome::Ok(R11ExpandExpect::PresentExact),
+            "both gated properties on systemd 254 must be accepted",
+        );
     }
 
     #[test]
@@ -4807,100 +5051,24 @@ mod r11_systemd_gate_tests {
         let backend = r11_backend(&stub);
         let env = BTreeMap::new();
 
+        // Phase 1: CPUQuotaPeriodSec (gate introduced in systemd 242) is
+        // accepted and emitted as a property word; the 254-only expand flag
+        // must still be absent by substring.
         let cpu_cg = r11_cg("r11-f6-v242-cpu", &[("CPUQuotaPeriodSec", "100000us")]);
         let mut pins = Vec::new();
         let (_program, wrapped) = r11_wrap(&backend, &cpu_cg, &env, &mut pins)
             .expect("CPUQuotaPeriodSec on systemd 242 must be accepted");
         let words = r11_words(&wrapped);
-        assert!(
-            words.contains(&"--property=CPUQuotaPeriodSec=100000us".to_string()),
-            "{words:?}"
-        );
-        assert!(
-            !words.iter().any(|word| word.contains("expand-environment")),
-            "systemd 242 (< 254) must not get the expand flag: {words:?}"
-        );
+        r11_assert_property_word(&words, "CPUQuotaPeriodSec", "100000us");
+        r11_assert_expand(&words, R11ExpandExpect::AbsentContains, "242");
 
+        // Phase 2: RuntimeMaxSec needs 244, so the same v242 stub must fail
+        // closed naming requirement 244 and the detected `systemd 242`.
         let wall_cg = r11_cg("r11-f6-v242-wall", &[("RuntimeMaxSec", "3600s")]);
         let mut pins = Vec::new();
         let err = r11_wrap(&backend, &wall_cg, &env, &mut pins)
             .expect_err("RuntimeMaxSec on systemd 242 must still fail (needs 244)");
         r11_assert_unsupported(&err, "RuntimeMaxSec", 244, "systemd 242");
-    }
-
-    #[test]
-    fn r11_f6_v243_runtime_max_still_rejected() {
-        let scratch = r11_gate_scratch("v243-wall");
-        let stub = r11_version_stub(&scratch.root.join("bin"), "systemd 243.7");
-        let backend = r11_backend(&stub);
-        let env = BTreeMap::new();
-        let cg = r11_cg("r11-f6-v243-wall", &[("RuntimeMaxSec", "3600s")]);
-        let mut pins = Vec::new();
-        let err = r11_wrap(&backend, &cg, &env, &mut pins)
-            .expect_err("RuntimeMaxSec on systemd 243 must fail (needs 244)");
-        r11_assert_unsupported(&err, "RuntimeMaxSec", 244, "systemd 243");
-    }
-
-    #[test]
-    fn r11_f6_v244_both_gated_properties_ok_without_expand_flag() {
-        let scratch = r11_gate_scratch("v244");
-        let stub = r11_version_stub(&scratch.root.join("bin"), "systemd 244");
-        let backend = r11_backend(&stub);
-        let env = BTreeMap::new();
-        let cg = r11_cg(
-            "r11-f6-v244-both",
-            &[
-                ("CPUQuotaPeriodSec", "100000us"),
-                ("RuntimeMaxSec", "3600s"),
-            ],
-        );
-        let mut pins = Vec::new();
-        let (_program, wrapped) = r11_wrap(&backend, &cg, &env, &mut pins)
-            .expect("both gated properties on systemd 244 must be accepted");
-        let words = r11_words(&wrapped);
-        assert!(
-            words.contains(&"--property=CPUQuotaPeriodSec=100000us".to_string()),
-            "{words:?}"
-        );
-        assert!(
-            words.contains(&"--property=RuntimeMaxSec=3600s".to_string()),
-            "{words:?}"
-        );
-        assert!(
-            !words.iter().any(|word| word == "--expand-environment=no"),
-            "systemd 244 (< 254) must not emit the expand flag: {words:?}"
-        );
-    }
-
-    #[test]
-    fn r11_f6_v254_both_gated_properties_ok_with_expand_flag() {
-        let scratch = r11_gate_scratch("v254");
-        let stub = r11_version_stub(&scratch.root.join("bin"), "systemd 254");
-        let backend = r11_backend(&stub);
-        let env = BTreeMap::new();
-        let cg = r11_cg(
-            "r11-f6-v254-both",
-            &[
-                ("CPUQuotaPeriodSec", "100000us"),
-                ("RuntimeMaxSec", "3600s"),
-            ],
-        );
-        let mut pins = Vec::new();
-        let (_program, wrapped) = r11_wrap(&backend, &cg, &env, &mut pins)
-            .expect("both gated properties on systemd 254 must be accepted");
-        let words = r11_words(&wrapped);
-        assert!(
-            words.contains(&"--expand-environment=no".to_string()),
-            "systemd 254 must emit --expand-environment=no: {words:?}"
-        );
-        assert!(
-            words.contains(&"--property=CPUQuotaPeriodSec=100000us".to_string()),
-            "{words:?}"
-        );
-        assert!(
-            words.contains(&"--property=RuntimeMaxSec=3600s".to_string()),
-            "{words:?}"
-        );
     }
 
     #[test]
@@ -4917,17 +5085,7 @@ mod r11_systemd_gate_tests {
 
         // `try_for_path` short-circuits before cache insertion: no key for
         // the un-stat-able path may exist.
-        let cache =
-            SYSTEMD_VERSION_PROBE_CACHE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
-        let guard = cache.lock().expect("probe cache lock");
-        assert!(
-            !guard.keys().any(|key| key.path == missing),
-            "missing launcher must not get a cache entry: {:?}",
-            guard
-                .keys()
-                .filter(|k| k.path == missing)
-                .collect::<Vec<_>>()
-        );
+        assert_cache_has_no_path(&missing, "missing launcher must not get a cache entry");
     }
 
     #[test]
@@ -4943,14 +5101,7 @@ mod r11_systemd_gate_tests {
         r11_assert_unsupported(&err, "RuntimeMaxSec", 244, "unprobed or unparseable");
 
         // The unparseable verdict is cached as `None` for the stub identity.
-        let cache =
-            SYSTEMD_VERSION_PROBE_CACHE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
-        let guard = cache.lock().expect("probe cache lock");
-        let cached = guard
-            .iter()
-            .find(|(key, _)| key.path == stub)
-            .map(|(_, value)| *value);
-        assert_eq!(cached, Some(None), "unparseable probe must cache None");
+        assert_cache_verdict(&stub, None, "unparseable probe must cache None");
     }
 
     #[test]
@@ -4981,37 +5132,20 @@ mod r11_systemd_gate_tests {
             .expect_err("RuntimeMaxSec gate must fail while the stub is un-spawnable");
         r11_assert_unsupported(&err, "RuntimeMaxSec", 244, "unprobed or unparseable");
 
-        let cache =
-            SYSTEMD_VERSION_PROBE_CACHE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
-        {
-            let guard = cache.lock().expect("probe cache lock");
-            assert!(
-                !guard.keys().any(|key| key.path == canonical_stub),
-                "a transient spawn failure must not be cached: {:?}",
-                guard
-                    .iter()
-                    .filter(|(key, _)| key.path == canonical_stub)
-                    .collect::<Vec<_>>()
-            );
-        }
+        assert_cache_has_no_path(
+            &canonical_stub,
+            "a transient spawn failure must not be cached",
+        );
         drop(writer);
 
         let (_program, wrapped) = r11_wrap(&backend, &cg, &env, &mut pins)
             .expect("the v255 stub must wrap RuntimeMaxSec after the writer is released");
         let words = r11_words(&wrapped);
-        assert!(
-            words.contains(&"--property=RuntimeMaxSec=3600s".to_string()),
-            "RuntimeMaxSec property must be emitted for the authoritative v255 probe: {words:?}"
-        );
-        let guard = cache.lock().expect("probe cache lock");
-        let cached = guard
-            .iter()
-            .find(|(key, _)| key.path == canonical_stub)
-            .map(|(_, value)| *value);
-        assert_eq!(
-            cached,
-            Some(Some(255)),
-            "the recovered authoritative v255 probe must be cached: {cached:?}"
+        r11_assert_property_word(&words, "RuntimeMaxSec", "3600s");
+        assert_cache_verdict(
+            &canonical_stub,
+            Some(255),
+            "the recovered authoritative v255 probe must be cached",
         );
         println!("R12_P1_TRANSIENT_CACHE_OK");
     }
@@ -5023,16 +5157,13 @@ mod r11_systemd_gate_tests {
         let backend = r11_backend(&stub);
         let env = BTreeMap::new();
         let cg = r11_cg("r11-f6-pin-shift", &[]);
-        let mut pins = vec![PinnedMount {
-            kind: PinnedMountKind::MaskFile,
-            src: scratch.root.join("mask"),
-            dst: PathBuf::from("/etc/secret"),
-            dev: 1,
-            ino: 2,
-            uid: 0,
-            mode: 0o444,
-            argv_index: Some(7),
-        }];
+        let mut pins = vec![r11_mask_pin(
+            scratch.root.join("mask"),
+            PathBuf::from("/etc/secret"),
+            1,
+            2,
+            Some(7),
+        )];
         let (_program, wrapped) = r11_wrap(&backend, &cg, &env, &mut pins)
             .expect("empty-property wrap with a pin must succeed");
         // bwrap_args is the single `--version` word, so the prefix offset is
@@ -5045,16 +5176,13 @@ mod r11_systemd_gate_tests {
         );
 
         // The standalone shift helper saturates at usize::MAX.
-        let mut overflow = vec![PinnedMount {
-            kind: PinnedMountKind::MaskFile,
-            src: PathBuf::from("/x"),
-            dst: PathBuf::from("/y"),
-            dev: 0,
-            ino: 0,
-            uid: 0,
-            mode: 0o444,
-            argv_index: Some(usize::MAX),
-        }];
+        let mut overflow = vec![r11_mask_pin(
+            PathBuf::from("/x"),
+            PathBuf::from("/y"),
+            0,
+            0,
+            Some(usize::MAX),
+        )];
         shift_pinned_indices(&mut overflow, 8);
         assert_eq!(overflow[0].argv_index, Some(usize::MAX));
     }
@@ -5078,19 +5206,7 @@ mod r11_systemd_gate_tests {
                 return;
             }
         };
-        let first = String::from_utf8_lossy(&output.stdout);
-        let major = first
-            .lines()
-            .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-            .and_then(|token| {
-                token
-                    .chars()
-                    .take_while(char::is_ascii_digit)
-                    .collect::<String>()
-                    .parse::<u32>()
-                    .ok()
-            });
+        let major = super::parse_systemd_major_version(&output.stdout);
         if major != Some(241) {
             eprintln!(
                 "skipping r11_f6_real_host_systemd_241: host systemd major is {major:?}, not 241"
@@ -5132,7 +5248,7 @@ mod r5_p1_5_exemption_predicate_tests {
     // is_the_only_exempt_shape` pins the plan-level argv/record consequence;
     // this module owns the predicate contract itself so it stays hermetic on
     // hosts whose real `/etc` tree contains searchable-but-unreadable dirs.
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use crate::profile::{MountSpec, normalize_abs_path};
 
@@ -5166,56 +5282,81 @@ mod r5_p1_5_exemption_predicate_tests {
         assert_eq!(FHS_AUDIT_ROOTS.len(), 8);
     }
 
-    #[test]
-    fn read_write_bind_of_fhs_root_is_not_exempt() {
-        let path = normalized("/etc");
-        let mount = MountSpec::RwBind {
-            src: path.clone(),
-            dst: path.clone(),
-        };
-        assert!(!fhs_canonical_same_path_exempt(&mount, &path, &path));
+    /// Mount shapes exercised by the negative exemption rows.
+    #[derive(Debug, Clone, Copy)]
+    enum ExemptionShape {
+        RoBind,
+        RoBindTry,
+        RwBind,
     }
 
-    #[test]
-    fn relocated_read_only_fhs_bind_is_not_exempt() {
-        let src = normalized("/etc");
-        let dst = normalized("/sandbox/etc");
-        let binds = [
-            MountSpec::RoBind {
-                src: src.clone(),
-                dst: dst.clone(),
-            },
-            MountSpec::RoBindTry {
-                src: src.clone(),
-                dst: dst.clone(),
-            },
-        ];
-        for mount in &binds {
-            assert!(
-                !fhs_canonical_same_path_exempt(mount, &src, &dst),
-                "relocated FHS bind must run the full audit: {mount:?}"
+    impl ExemptionShape {
+        /// Build the corresponding [`MountSpec`] with the row's src/dst.
+        fn mount(self, src: PathBuf, dst: PathBuf) -> MountSpec {
+            match self {
+                ExemptionShape::RoBind => MountSpec::RoBind { src, dst },
+                ExemptionShape::RoBindTry => MountSpec::RoBindTry { src, dst },
+                ExemptionShape::RwBind => MountSpec::RwBind { src, dst },
+            }
+        }
+    }
+
+    /// Run one predicate row over every requested mount shape and assert the
+    /// exact exemption verdict. `lexical_src`/`lexical_dst` go through the
+    /// same absolute-path normalization as the original fixtures.
+    fn assert_exemption_row(
+        lexical_src: &str,
+        lexical_dst: &str,
+        shapes: &[ExemptionShape],
+        expected: bool,
+    ) {
+        let src = normalized(lexical_src);
+        let dst = normalized(lexical_dst);
+        for shape in shapes {
+            let mount = shape.mount(src.clone(), dst.clone());
+            assert_eq!(
+                fhs_canonical_same_path_exempt(&mount, &src, &dst),
+                expected,
+                "exemption row src={lexical_src} dst={lexical_dst} shape={shape:?} \
+                 expected={expected} mount={mount:?}"
             );
         }
     }
 
     #[test]
+    fn read_write_bind_of_fhs_root_is_not_exempt() {
+        // A writable bind of a canonical FHS root never qualifies for the
+        // read-only narrow exemption.
+        assert_exemption_row("/etc", "/etc", &[ExemptionShape::RwBind], false);
+    }
+
+    #[test]
+    fn relocated_read_only_fhs_bind_is_not_exempt() {
+        // Relocation breaks the canonical same-path identity, so both
+        // read-only bind shapes must run the full socket audit.
+        assert_exemption_row(
+            "/etc",
+            "/sandbox/etc",
+            &[ExemptionShape::RoBind, ExemptionShape::RoBindTry],
+            false,
+        );
+    }
+
+    #[test]
     fn same_path_non_fhs_root_is_not_exempt() {
-        let path = normalized("/opt/spawn-agent");
-        let mount = MountSpec::RoBindTry {
-            src: path.clone(),
-            dst: path.clone(),
-        };
-        assert!(!fhs_canonical_same_path_exempt(&mount, &path, &path));
+        // Same-path alone is insufficient: the root must be one of the eight
+        // canonical FHS audit roots.
+        assert_exemption_row(
+            "/opt/spawn-agent",
+            "/opt/spawn-agent",
+            &[ExemptionShape::RoBindTry],
+            false,
+        );
     }
 
     #[test]
     fn component_prefix_lookalike_etc2_is_not_exempt() {
         // Path equality is component-wise: `/etc2` must not match `/etc`.
-        let path = normalized("/etc2");
-        let mount = MountSpec::RoBindTry {
-            src: path.clone(),
-            dst: path.clone(),
-        };
-        assert!(!fhs_canonical_same_path_exempt(&mount, &path, &path));
+        assert_exemption_row("/etc2", "/etc2", &[ExemptionShape::RoBindTry], false);
     }
 }
