@@ -29,8 +29,14 @@ build, test, and release as a standalone workspace with **no dependency on
 - Workspace: Rust 1.95.0 (pinned in `rust-toolchain.toml`), edition 2024
 - `#![forbid(unsafe_code)]` in every crate; workspace Clippy runs with
   `-D warnings` under `all` + `pedantic`
-- Test suite: **864 tests, 0 failures, 0 ignored** on Linux x86_64 and
-  aarch64 CI
+- Test suite: **868 tests, 0 failures, 0 ignored** — the 864 frozen test
+  names preserved verbatim from the monorepo extraction (the 19-slice
+  inventory oracle, `comm -23` empty) plus four controlled host-portability
+  teeth added while making the baseline host-pollution failures
+  deterministic: the synthetic-FHS pollution predicate in two suites, the
+  `bwrap` uid-map runtime probe and the systemd 237/255 scope-announcement
+  wording. The exact tally is green on N252 (Debian 10 / glibc 2.28 with
+  Rust 1.95) and on the Linux x86_64 and aarch64 CI runners.
 
 ## Prebuilt binaries
 
