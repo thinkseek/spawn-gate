@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
 #[cfg(unix)]
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::net::UnixListener;
 
@@ -33,51 +33,196 @@ fn os_strings(args: &[OsString]) -> Vec<String> {
         .collect()
 }
 
-/// Create and return a unique short-lived scratch directory under `/tmp` for
-/// R2/R3 filesystem regression fixtures.
+/// Select the shortest trustworthy canonical temp root for R2/R3 fixture
+/// trees and Unix-domain-socket scratch.
 ///
-/// The temp root is canonicalized first (so a `TMPDIR` spelling with a symlink
-/// cannot make the returned path differ from the path the planner
-/// canonicalizes) and the fixture directory is created with mode `0o700` so
-/// pinned-mount trusted-chain checks see a sound immediate parent.
-fn r2_scratch(label: &str) -> PathBuf {
-    let ordinal = R2_SCRATCH_NEXT.fetch_add(1, Ordering::Relaxed);
-    let temp_root =
-        std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
-    let dir = temp_root.join(format!(
-        "n252-p2-r2-{label}-{}-{ordinal}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).expect("create R2 scratch dir");
-    #[cfg(unix)]
-    std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o700))
-        .expect("chmod 0700 R2 scratch dir");
-    dir
+/// A `sockaddr_un` `sun_path` is only 108 bytes on Linux (the socket tests
+/// enforce a stricter `< 100` budget with margin for the NUL terminator). The
+/// locked ADR-012 CI contract runs the workspace suite under `umask 0077` and
+/// a >=90-byte `TMPDIR`; rooting socket scratch under that deep ambient
+/// spelling makes even the compact `sp-s-<pid>-<ordinal>` directory overflow
+/// `SUN_LEN`, so `UnixListener::bind` panics with "path must be shorter than
+/// SUN_LEN". Fixture scratch therefore prefers the canonical system `/tmp` (a
+/// real directory on Linux; canonicalization also resolves macOS `/tmp` to
+/// `/private/tmp`) and only falls back to the ambient temp directory on hosts
+/// that do not provide `/tmp`. The result is always canonical spelling so the
+/// confined-open `canonicalize(...).starts_with(base)` containment checks see
+/// the same root the planner canonicalizes.
+fn r2_short_temp_root() -> PathBuf {
+    let candidate = if Path::new("/tmp").is_dir() {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    std::fs::canonicalize(&candidate).unwrap_or(candidate)
 }
 
-/// Codex R11 F5: a short scratch directory for Unix-domain socket fixtures.
+/// Mix monotonic time, pid, retry attempt and a stack address into a compact
+/// unpredictable entropy value for exclusive scratch names. The security
+/// boundary is atomic exclusive `mkdir` (see [`r2_create_exclusive_0700`]);
+/// this suffix only makes name squatting impractical and collisions rare.
+#[allow(clippy::cast_possible_truncation)] // only the low 32 entropy bits are needed
+fn r2_scratch_entropy(attempt: u64) -> u32 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let stack_marker = 0u8;
+    let mut hasher = DefaultHasher::new();
+    nanos.hash(&mut hasher);
+    std::process::id().hash(&mut hasher);
+    attempt.hash(&mut hasher);
+    (std::ptr::addr_of!(stack_marker) as usize).hash(&mut hasher);
+    hasher.finish() as u32
+}
+
+/// Atomically create a fresh `0o700` directory at
+/// `root/<base_name>-<entropy8>` and wrap it immediately in an RAII
+/// [`R2Scratch`] guard.
 ///
-/// A `sockaddr_un` sun_path is only 108 bytes with a 104-byte usable path on
-/// Linux; the legacy `n252-p2-r2-<label>-<pid>-<ordinal>` names plus deep
-/// tree-audit prefixes (`/tmp/r6-p1-3-dual/tree/real/...`) overflow that
-/// limit and make `UnixListener::bind` fail with ENAMETOOLONG. The socket
-/// scratch root therefore uses the compact `sp-s-<pid>-<ordinal>` form with
-/// NO label component; callers that need the socket to live inside an audited
-/// tree pass that tree root as `base` (see `r2_bind_short_socket` call sites).
-fn r2_socket_scratch(base: Option<&Path>) -> PathBuf {
-    let ordinal = R2_SCRATCH_NEXT.fetch_add(1, Ordering::Relaxed);
-    let root = match base {
-        Some(base) => base.to_path_buf(),
-        None => {
-            std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir())
+/// This is the shared-`/tmp` safe creation primitive for every R2/R3 fixture
+/// tree and socket scratch: it uses exclusive `DirBuilder::create` (the
+/// `mkdir(2)` equivalent with `O_EXCL`), so a predictable name can never be
+/// reused or hijacked by a pre-existing directory or symlink. On
+/// `AlreadyExists` (the candidate exists as a directory *or* a symlink) it
+/// retries with fresh entropy; every other error panics fail-closed. The RAII
+/// guard is constructed immediately upon `mkdir` success before verifying mode
+/// `0o700` via `symlink_metadata` and `set_permissions`, so even a panic during
+/// permission verification/repair removes the directory on unwind.
+/// `create_dir_all` is never used for shared-`/tmp` scratch.
+fn r2_create_exclusive_0700(root: &Path, base_name: &str) -> R2Scratch {
+    let mut attempt = 0u64;
+    loop {
+        let entropy = r2_scratch_entropy(attempt);
+        let dir = root.join(format!("{base_name}-{entropy:08x}"));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        match builder.create(&dir) {
+            Ok(()) => {
+                // Construct RAII cleanup owner immediately before any fallible checks.
+                let guard = R2Scratch { dir };
+                #[cfg(unix)]
+                {
+                    let metadata = std::fs::symlink_metadata(&guard.dir)
+                        .expect("symlink_metadata on the freshly created scratch dir");
+                    assert!(
+                        metadata.file_type().is_dir(),
+                        "exclusive scratch path is not a directory: {}",
+                        guard.dir.display()
+                    );
+                    let mode = metadata.permissions().mode() & 0o777;
+                    if mode != 0o700 {
+                        std::fs::set_permissions(&guard.dir, PermissionsExt::from_mode(0o700))
+                            .expect("force mode 0o700 on exclusive scratch dir");
+                    }
+                }
+                return guard;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                attempt += 1;
+                assert!(
+                    attempt < 64,
+                    "exclusive scratch name kept colliding under {} after 64 retries",
+                    root.display()
+                );
+            }
+            Err(error) => panic!(
+                "exclusive 0o700 scratch create failed at {}: {error}",
+                dir.display()
+            ),
         }
-    };
-    let dir = root.join(format!("sp-s-{}-{ordinal}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("create short socket scratch dir");
-    #[cfg(unix)]
-    std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o700))
-        .expect("chmod 0700 short socket scratch dir");
-    dir
+    }
+}
+
+/// RAII owner of an exclusively-created labeled R2/R3 fixture tree. The whole
+/// tree is removed on [`Drop`] (best effort), including when a test panics
+/// after creation; the [`Deref`] to [`Path`] (plus the [`AsRef`] impl)
+/// exposes the directory for joins and `&Path` arguments.
+struct R2Scratch {
+    dir: PathBuf,
+}
+
+impl R2Scratch {
+    /// Create `n252-p2-r2-<label>-<pid>-<ordinal>-<entropy8>` exclusively
+    /// under the short canonical temp root and own it immediately.
+    fn new(label: &str) -> Self {
+        let ordinal = R2_SCRATCH_NEXT.fetch_add(1, Ordering::Relaxed);
+        let root = r2_short_temp_root();
+        let base_name = format!("n252-p2-r2-{label}-{}-{ordinal}", std::process::id());
+        r2_create_exclusive_0700(&root, &base_name)
+    }
+}
+
+impl AsRef<Path> for R2Scratch {
+    fn as_ref(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl std::ops::Deref for R2Scratch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl std::fmt::Debug for R2Scratch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("R2Scratch").field("dir", &self.dir).finish()
+    }
+}
+
+impl Drop for R2Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Create and return an RAII-owned unique short-lived scratch directory
+/// under the canonical short temp root for R2/R3 filesystem regression
+/// fixtures.
+///
+/// The directory is created atomically and exclusively with mode `0o700`
+/// (see [`r2_create_exclusive_0700`]); the returned [`R2Scratch`] removes
+/// the whole tree on normal scope exit and on panic. The root is the same
+/// short canonical selector used by [`R2SocketScratch::new`]: socket
+/// fixtures nested in a labeled R2 tree (for example
+/// `n252-p2-r2-<label>-<pid>-<ord>-<entropy>/sockets/pg.sock`) stay inside
+/// the `sun_path` budget even when the ambient `TMPDIR` is the deep
+/// ADR-012 hardened CI path.
+fn r2_scratch(label: &str) -> R2Scratch {
+    R2Scratch::new(label)
+}
+
+/// RAII owner of a compact `sp-s-<pid>-<ordinal>-<entropy8>` Unix-socket
+/// scratch directory. The directory is created exclusively with mode `0o700`
+/// and the guard exists before any socket is bound or fixture file written;
+/// the whole tree is removed on [`Drop`], including during unwinding from a
+/// bind/length-guard panic.
+struct R2SocketScratch {
+    scratch: R2Scratch,
+}
+
+impl R2SocketScratch {
+    /// Create the exclusive socket scratch directory under `base` (the
+    /// audited mounted tree for in-tree socket tests) or under the short
+    /// canonical `/tmp` selector when `base` is `None`.
+    fn new(base: Option<&Path>) -> Self {
+        let ordinal = R2_SCRATCH_NEXT.fetch_add(1, Ordering::Relaxed);
+        let root = match base {
+            Some(base) => base.to_path_buf(),
+            None => r2_short_temp_root(),
+        };
+        let base_name = format!("sp-s-{}-{ordinal}", std::process::id());
+        let scratch = r2_create_exclusive_0700(&root, &base_name);
+        R2SocketScratch { scratch }
+    }
+
+    fn dir(&self) -> &Path {
+        &self.scratch
+    }
 }
 
 /// Bind a Unix listener at `path` after asserting the path fits the Linux
@@ -100,14 +245,16 @@ fn r2_bind_short_socket(path: &Path) -> UnixListener {
     })
 }
 
-/// Create a short socket path inside a fresh `r2_socket_scratch` directory
-/// and bind it via [`r2_bind_short_socket`].
+/// Create a short socket path inside a fresh exclusive `R2SocketScratch`
+/// directory and bind it via [`r2_bind_short_socket`]. The third tuple element
+/// is the RAII scratch guard (created before the bind) that removes the
+/// directory tree on drop, including when the bind panics.
 #[cfg(unix)]
-fn r2_short_socket(label_file: &str) -> (PathBuf, UnixListener, PathBuf) {
-    let dir = r2_socket_scratch(None);
-    let path = dir.join(label_file);
+fn r2_short_socket(label_file: &str) -> (PathBuf, UnixListener, R2SocketScratch) {
+    let scratch = R2SocketScratch::new(None);
+    let path = scratch.dir().join(label_file);
     let listener = r2_bind_short_socket(&path);
-    (path, listener, dir)
+    (path, listener, scratch)
 }
 
 /// Assert an argv slice contains the exact native argument `expected`.
@@ -2784,29 +2931,35 @@ fn r2_p2_3_firecracker_bundle_rejects_non_utf8_paths_with_clean_error() {
 // trusted ancestor chains, delegate fail-closed, and `--new-session` gating.
 // ---------------------------------------------------------------------------
 
-/// A real bound Unix domain socket living in a canonical `0o700` scratch
-/// directory. The listener stays alive until [`TempUnixSocket::close`] or
-/// drop; drop removes the socket path and the directory.
+/// A real bound Unix domain socket living in a canonical `0o700` exclusive
+/// scratch directory. The RAII [`R2SocketScratch`] guard is created and
+/// stored *before* `UnixListener::bind`, so a bind/length panic inside
+/// [`TempUnixSocket::new`] still unwinds the guard and removes the directory.
+/// The listener stays alive until [`TempUnixSocket::close`] or drop; drop
+/// closes the listener, unlinks the socket path, and the scratch guard
+/// removes the whole directory tree.
 struct TempUnixSocket {
     path: PathBuf,
-    dir: PathBuf,
     listener: Option<UnixListener>,
+    _scratch: R2SocketScratch,
 }
 
 impl TempUnixSocket {
     fn new(label: &str) -> Self {
         // Codex R11 F5: the legacy `n252-pr410-r3-<label>-<pid>-<ord>/pg.sock`
         // form can approach the 104-byte `sockaddr_un.sun_path` budget on a
-        // deep TMPDIR; the compact `sp-s-<pid>-<ord>` directory plus a short
-        // labeled socket name stays well under it, and `r2_bind_short_socket`
-        // turns any future overflow into a clear panic before `bind`.
-        let dir = r2_socket_scratch(None);
-        let path = dir.join(format!("{label}.sock"));
+        // deep TMPDIR; the compact `sp-s-<pid>-<ord>-<entropy>` directory plus
+        // a short labeled socket name stays well under it, and
+        // `r2_bind_short_socket` turns any future overflow into a clear panic
+        // before `bind`. The exclusive 0o700 scratch guard exists before the
+        // bind so every failure path is cleaned up by RAII.
+        let scratch = R2SocketScratch::new(None);
+        let path = scratch.dir().join(format!("{label}.sock"));
         let listener = r2_bind_short_socket(&path);
         Self {
             path,
-            dir,
             listener: Some(listener),
+            _scratch: scratch,
         }
     }
 
@@ -2823,9 +2976,12 @@ impl TempUnixSocket {
 
 impl Drop for TempUnixSocket {
     fn drop(&mut self) {
+        // Dropping the listener here closes the bound socket before the
+        // pathname is unlinked and the scratch guard removes the directory.
         self.listener = None;
         let _ = std::fs::remove_file(&self.path);
-        let _ = std::fs::remove_dir(&self.dir);
+        // `self._scratch` drops after this `Drop` impl returns and performs
+        // `remove_dir_all` on the exclusive scratch directory.
     }
 }
 
@@ -2938,13 +3094,17 @@ fn r3_p1_2_shield_covering_validators_reject_var_and_root() {
 
 #[test]
 fn r3_p1_2_socket_in_mounted_tree_rejected_but_later_tmpfs_covers() {
-    // Codex R12 P2: use the compact `r2_socket_scratch` root directly (rather
-    // than nesting a `r2_scratch("r3-socket-audit")` tree under another
-    // `sp-s-...` socket dir) so the `s/pg.sock` path stays within the
+    // Codex R12 P2: use the compact exclusive `R2SocketScratch` root directly
+    // (rather than nesting a `r2_scratch("r3-socket-audit")` tree under
+    // another `sp-s-...` socket dir) so the `s/pg.sock` path stays within the
     // `sockaddr_un.sun_path` budget on hosts with a long canonical TMPDIR
-    // (Darwin's `/private/var/folders/...`), not just Linux. The socket remains
-    // inside the audited mounted tree `root`.
-    let root = r2_socket_scratch(None);
+    // (Darwin's `/private/var/folders/...`), not just Linux. The socket
+    // remains inside the audited mounted tree `root`. `root_scratch` is the
+    // RAII owner (created before the bind) that removes the tree on drop even
+    // on panic; `root` is the stable path used by the profile/mount
+    // construction below. The explicit teardown at the end is retained.
+    let root_scratch = R2SocketScratch::new(None);
+    let root = root_scratch.dir().to_path_buf();
     let sock_dir = root.join("s");
     std::fs::create_dir_all(&sock_dir).expect("create compact socket parent");
     let socket_path = sock_dir.join("pg.sock");
@@ -3401,8 +3561,8 @@ fn r4_p1_2_mutated_gate_bind_with_credential_entries_rejected() {
             name: label.clone(),
             workdir: None,
             mounts: vec![MountSpec::RwBind {
-                src: root.clone(),
-                dst: root.clone(),
+                src: root.to_path_buf(),
+                dst: root.to_path_buf(),
             }],
             env: EnvPolicy::default(),
             isolation: r4_isolation(false, NetworkPolicy::LoopbackOnly),
@@ -3435,8 +3595,8 @@ fn r4_p1_2_credential_planted_after_plan_fails_verify_and_prepare() {
         name: "r4-p1-2-rescan".to_string(),
         workdir: None,
         mounts: vec![MountSpec::RwBind {
-            src: root.clone(),
-            dst: root.clone(),
+            src: root.to_path_buf(),
+            dst: root.to_path_buf(),
         }],
         env: EnvPolicy::default(),
         isolation: r4_isolation(true, NetworkPolicy::LoopbackOnly),
@@ -3570,8 +3730,8 @@ fn r4_p1_3_searchable_unreadable_0111_dir_outside_etc_fails_closed() {
     let profile = r4_engine_profile(
         "r4-p1-3-0111",
         vec![MountSpec::RwBind {
-            src: root.clone(),
-            dst: root.clone(),
+            src: root.to_path_buf(),
+            dst: root.to_path_buf(),
         }],
         r4_isolation(true, NetworkPolicy::LoopbackOnly),
     );
@@ -3598,8 +3758,8 @@ fn r4_p1_3_inherited_network_with_socket_mask_rejected() {
     let profile = r4_engine_profile(
         "r4-p1-3-inherited",
         vec![MountSpec::RwBind {
-            src: root.clone(),
-            dst: root.clone(),
+            src: root.to_path_buf(),
+            dst: root.to_path_buf(),
         }],
         r4_isolation(true, NetworkPolicy::Inherited),
     );
@@ -3630,8 +3790,8 @@ fn r4_p1_3_allowlisted_socket_inside_generic_tree_is_still_rejected() {
     let profile = r4_engine_profile(
         "r4-p1-3-allow-generic",
         vec![MountSpec::RwBind {
-            src: root.clone(),
-            dst: root.clone(),
+            src: root.to_path_buf(),
+            dst: root.to_path_buf(),
         }],
         isolation,
     );
@@ -3659,8 +3819,8 @@ fn r4_p1_3_new_socket_after_plan_caught_by_prepare_launch() {
         name: "r4-p1-3-new-socket".to_string(),
         workdir: None,
         mounts: vec![MountSpec::RwBind {
-            src: root.clone(),
-            dst: root.clone(),
+            src: root.to_path_buf(),
+            dst: root.to_path_buf(),
         }],
         env: EnvPolicy::default(),
         isolation: r4_isolation(true, NetworkPolicy::LoopbackOnly),
@@ -4552,7 +4712,7 @@ fn r5_p1_2_multi_hop_alias_chain_resolves_bind_destination_to_shield() {
                 size_bytes: None,
             },
             MountSpec::RoBind {
-                src: scratch.clone(),
+                src: scratch.to_path_buf(),
                 dst: PathBuf::from("/a/cred"),
             },
             // Writable-root requirement only; unique path, no overlap.
@@ -4598,7 +4758,7 @@ fn r5_p1_2_alias_cycle_terminates_and_unrelated_bind_plans() {
                 link: PathBuf::from("/b"),
             },
             MountSpec::RoBind {
-                src: scratch.clone(),
+                src: scratch.to_path_buf(),
                 dst: PathBuf::from("/opt/r5-p1-2-unrelated"),
             },
             MountSpec::Tmpfs {
@@ -5726,9 +5886,12 @@ fn r5_p2_5_approved_cargo_bin_stub_leads_path_and_resolves_bare_cargo() {
 
 /// Common scratch layout for the R5 P2-5 cargo approval-rejection cases:
 /// `<root>/home/.cargo/bin` + `.cargo/registry`, `<root>/rustup`, `<root>/ws`.
-/// Returns `(root, home, cargo_dir, registry, rustup, tree)`; the caller adds
-/// the case-specific credential/toolchain leaves and picks the approved path.
-fn r5_p2_5_cargo_scaffold(label: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
+/// Returns `(root_guard, home, cargo_dir, registry, rustup, tree)`; the
+/// first element is the RAII [`R2Scratch`] owner that removes the whole tree
+/// when the caller's test scope ends (the caller's explicit
+/// `remove_dir_all` remains the normal path). The caller adds the
+/// case-specific credential/toolchain leaves and picks the approved path.
+fn r5_p2_5_cargo_scaffold(label: &str) -> (R2Scratch, PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
     let root = r2_scratch(label);
     let home = root.join("home");
     let cargo_dir = home.join(".cargo");
@@ -6554,9 +6717,9 @@ fn r6_p1_3_dual_exposure_same_inode_walked_under_both_non_ancestor_paths() {
 // ---------------------------------------------------------------------------
 
 /// A scratch tree exercising every R6 rich source classification at once.
-#[allow(dead_code)] // `root` is retained for manual inspection/cleanup sweeps
+#[allow(dead_code)] // `root` is the RAII owner retained for scope-end cleanup
 struct R6RichTree {
-    root: PathBuf,
+    root: R2Scratch,
     dir_src: PathBuf,
     file_src: PathBuf,
     link_file: PathBuf,
@@ -8624,14 +8787,17 @@ fn run_f7_dangling_integration_in(scratch_root: &Path) {
 fn r11_f5_short_socket_helper_binds_under_sun_path_budget() {
     // The compact helper must hand back a working listener whose path is
     // strictly under the 100-byte test budget (Linux sun_path is 108 bytes).
-    let (path, listener, dir) = r2_short_socket("r11-f5-budget.sock");
+    let (path, listener, scratch) = r2_short_socket("r11-f5-budget.sock");
     let len = path.as_os_str().as_encoded_bytes().len();
     assert!(len < 100, "short socket path {path:?} is {len} bytes");
     assert!(
-        dir.file_name()
+        scratch
+            .dir()
+            .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.starts_with("sp-s-")),
-        "socket scratch dir must use the compact sp-s-<pid>-<ord> form: {dir:?}"
+        "socket scratch dir must use the compact sp-s-<pid>-<ord> form: {:?}",
+        scratch.dir()
     );
     assert!(
         std::fs::symlink_metadata(&path)
@@ -8641,9 +8807,9 @@ fn r11_f5_short_socket_helper_binds_under_sun_path_budget() {
         "the helper must bind a real Unix socket at {path:?}"
     );
     eprintln!("R11_F5_SHORT_SOCKET_OK path={} len={len}", path.display());
+    // Close the listener explicitly; `scratch` removes the socket node and
+    // its compact directory on Drop, including if an assertion above panics.
     drop(listener);
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(unix)]

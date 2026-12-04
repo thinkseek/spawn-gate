@@ -2626,18 +2626,151 @@ mod tests {
         );
     }
 
-    #[test]
-    fn r4_cache_walk_skips_fifo_socket_and_symlink() {
-        use std::os::unix::net::UnixListener;
-        let dir = std::env::temp_dir().join(format!(
+    /// Short canonical root for the special-entry (FIFO/socket/symlink)
+    /// fixture tree that hosts `sock.sock`. The ADR-012 hardened CI uses a
+    /// `TMPDIR` of at least 90 bytes; rooting
+    /// `w4-dag-special-<pid>-<nanos>/sock.sock` under that deep spelling
+    /// would exceed the 108-byte `sockaddr_un.sun_path` budget and make
+    /// `UnixListener::bind` panic with the SUN_LEN path-length error. Prefer
+    /// canonical `/tmp` and fall back to the ambient temp directory where
+    /// `/tmp` is unavailable; canonical spelling keeps the
+    /// `sha256_confined_rel` containment check aligned.
+    fn short_test_temp_root() -> PathBuf {
+        let candidate = if Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        std::fs::canonicalize(&candidate).unwrap_or(candidate)
+    }
+
+    /// RAII cleanup for the special-entry fixture directory. The guard is
+    /// returned by [`exclusive_dag_test_dir`] immediately after the atomic
+    /// exclusive `0o700` creation, before any fixture write or
+    /// `UnixListener::bind`; it removes the whole tree on scope exit and on
+    /// panic.
+    struct DagTempDirGuard(PathBuf);
+
+    impl AsRef<Path> for DagTempDirGuard {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl std::ops::Deref for DagTempDirGuard {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl std::fmt::Debug for DagTempDirGuard {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_tuple("DagTempDirGuard").field(&self.0).finish()
+        }
+    }
+
+    impl Drop for DagTempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Compact unpredictable entropy for exclusive scratch names (mixes
+    /// monotonic time, pid, retry attempt and a stack address). The security
+    /// boundary is the atomic exclusive `mkdir` in
+    /// [`exclusive_dag_test_dir`]; the suffix only defeats name squatting and
+    /// makes collisions rare.
+    #[allow(clippy::cast_possible_truncation)] // only the low 32 entropy bits are needed
+    fn dag_exclusive_entropy(attempt: u64) -> u32 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let stack_marker = 0u8;
+        let mut hasher = DefaultHasher::new();
+        nanos.hash(&mut hasher);
+        std::process::id().hash(&mut hasher);
+        attempt.hash(&mut hasher);
+        (std::ptr::addr_of!(stack_marker) as usize).hash(&mut hasher);
+        hasher.finish() as u32
+    }
+
+    /// Atomically create the `w4-dag-special-<pid>-<nanos>-<entropy8>`
+    /// fixture directory under [`short_test_temp_root`] with exclusive
+    /// `DirBuilder::create` and mode `0o700`. A predictable shared-`/tmp`
+    /// name can never be reused or hijacked by a pre-existing directory or
+    /// symlink: `AlreadyExists` retries with fresh entropy (bounded to 64),
+    /// every other error panics fail-closed, and the resulting mode is
+    /// verified with `symlink_metadata` plus an explicit `set_permissions`
+    /// when needed. `create_dir_all` is never used for this shared-`/tmp`
+    /// scratch. The returned guard owns the directory before the caller
+    /// writes fixtures or binds `sock.sock`.
+    fn exclusive_dag_test_dir() -> DagTempDirGuard {
+        let root = short_test_temp_root();
+        let prefix = format!(
             "w4-dag-special-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        );
+        let mut attempt = 0u64;
+        loop {
+            let candidate = root.join(format!("{prefix}-{:08x}", dag_exclusive_entropy(attempt)));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => {
+                    // Construct RAII cleanup owner immediately before any fallible checks.
+                    let guard = DagTempDirGuard(candidate);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let metadata = std::fs::symlink_metadata(&guard.0)
+                            .expect("symlink_metadata on the freshly created dag test dir");
+                        assert!(
+                            metadata.file_type().is_dir(),
+                            "exclusive dag test path is not a directory: {}",
+                            guard.0.display()
+                        );
+                        if metadata.permissions().mode() & 0o777 != 0o700 {
+                            std::fs::set_permissions(&guard.0, PermissionsExt::from_mode(0o700))
+                                .expect("force mode 0o700 on exclusive dag test dir");
+                        }
+                    }
+                    return guard;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    attempt += 1;
+                    assert!(
+                        attempt < 64,
+                        "exclusive dag test dir name kept colliding under {} after 64 retries",
+                        root.display()
+                    );
+                }
+                Err(error) => panic!(
+                    "exclusive 0o700 dag test dir create failed at {}: {error}",
+                    candidate.display()
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn r4_cache_walk_skips_fifo_socket_and_symlink() {
+        use std::os::unix::net::UnixListener;
+        // The guard is returned immediately after the atomic exclusive 0o700
+        // creation, before any fixture write or socket bind; it removes the
+        // tree on scope exit and on panic. The explicit remove_dir_all at the
+        // end stays as the normal path.
+        let dir = exclusive_dag_test_dir();
         std::fs::write(dir.join("keep.txt"), b"cache-me").unwrap();
         // FIFO (never opened by a writer; the walk must lstat-skip it).
         let mkfifo = std::process::Command::new("mkfifo")
