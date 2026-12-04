@@ -2327,9 +2327,11 @@ mod tests {
     /// symlink in shared `/tmp`. `AlreadyExists` retries with fresh entropy
     /// (bounded); every other error panics fail-closed. The mode is
     /// requested as `0o700` and verified via `symlink_metadata` with an
-    /// explicit `set_permissions(0o700)` if needed. `create_dir_all` is
-    /// never used for shared-`/tmp` scratch.
-    fn exclusive_test_dir(prefix: &str) -> PathBuf {
+    /// explicit `set_permissions(0o700)` if needed; the [`TempDirGuard`] is
+    /// constructed immediately upon `mkdir` success so even panics during
+    /// permission verification/repair clean up the directory. `create_dir_all`
+    /// is never used for shared-`/tmp` scratch.
+    fn exclusive_test_dir(prefix: &str) -> TempDirGuard {
         let root = short_test_temp_root();
         let mut attempt = 0u64;
         loop {
@@ -2342,22 +2344,24 @@ mod tests {
             }
             match builder.create(&dir) {
                 Ok(()) => {
+                    // Construct RAII cleanup owner immediately before any fallible checks.
+                    let guard = TempDirGuard(dir);
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt;
-                        let metadata = std::fs::symlink_metadata(&dir)
+                        let metadata = std::fs::symlink_metadata(&guard.0)
                             .expect("symlink_metadata on the freshly created test dir");
                         assert!(
                             metadata.file_type().is_dir(),
                             "exclusive test path is not a directory: {}",
-                            dir.display()
+                            guard.0.display()
                         );
                         if metadata.permissions().mode() & 0o777 != 0o700 {
-                            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+                            fs::set_permissions(&guard.0, fs::Permissions::from_mode(0o700))
                                 .expect("force mode 0o700 on exclusive test dir");
                         }
                     }
-                    return dir;
+                    return guard;
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     attempt += 1;
@@ -2391,7 +2395,7 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         );
-        TempDirGuard(exclusive_test_dir(&prefix))
+        exclusive_test_dir(&prefix)
     }
 
     #[test]

@@ -78,19 +78,20 @@ fn r2_scratch_entropy(attempt: u64) -> u32 {
 }
 
 /// Atomically create a fresh `0o700` directory at
-/// `root/<base_name>-<entropy8>`.
+/// `root/<base_name>-<entropy8>` and wrap it immediately in an RAII
+/// [`R2Scratch`] guard.
 ///
 /// This is the shared-`/tmp` safe creation primitive for every R2/R3 fixture
 /// tree and socket scratch: it uses exclusive `DirBuilder::create` (the
 /// `mkdir(2)` equivalent with `O_EXCL`), so a predictable name can never be
 /// reused or hijacked by a pre-existing directory or symlink. On
 /// `AlreadyExists` (the candidate exists as a directory *or* a symlink) it
-/// retries with fresh entropy; every other error panics fail-closed. The
-/// mode is requested as `0o700` (a umask cannot remove owner bits) and the
-/// result is verified with `symlink_metadata` plus an explicit
-/// `set_permissions(0o700)` when needed. `create_dir_all` is never used for
-/// shared-`/tmp` scratch.
-fn r2_create_exclusive_0700(root: &Path, base_name: &str) -> PathBuf {
+/// retries with fresh entropy; every other error panics fail-closed. The RAII
+/// guard is constructed immediately upon `mkdir` success before verifying mode
+/// `0o700` via `symlink_metadata` and `set_permissions`, so even a panic during
+/// permission verification/repair removes the directory on unwind.
+/// `create_dir_all` is never used for shared-`/tmp` scratch.
+fn r2_create_exclusive_0700(root: &Path, base_name: &str) -> R2Scratch {
     let mut attempt = 0u64;
     loop {
         let entropy = r2_scratch_entropy(attempt);
@@ -100,22 +101,24 @@ fn r2_create_exclusive_0700(root: &Path, base_name: &str) -> PathBuf {
         builder.mode(0o700);
         match builder.create(&dir) {
             Ok(()) => {
+                // Construct RAII cleanup owner immediately before any fallible checks.
+                let guard = R2Scratch { dir };
                 #[cfg(unix)]
                 {
-                    let metadata = std::fs::symlink_metadata(&dir)
+                    let metadata = std::fs::symlink_metadata(&guard.dir)
                         .expect("symlink_metadata on the freshly created scratch dir");
                     assert!(
                         metadata.file_type().is_dir(),
                         "exclusive scratch path is not a directory: {}",
-                        dir.display()
+                        guard.dir.display()
                     );
                     let mode = metadata.permissions().mode() & 0o777;
                     if mode != 0o700 {
-                        std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o700))
+                        std::fs::set_permissions(&guard.dir, PermissionsExt::from_mode(0o700))
                             .expect("force mode 0o700 on exclusive scratch dir");
                     }
                 }
-                return dir;
+                return guard;
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 attempt += 1;
@@ -148,8 +151,7 @@ impl R2Scratch {
         let ordinal = R2_SCRATCH_NEXT.fetch_add(1, Ordering::Relaxed);
         let root = r2_short_temp_root();
         let base_name = format!("n252-p2-r2-{label}-{}-{ordinal}", std::process::id());
-        let dir = r2_create_exclusive_0700(&root, &base_name);
-        R2Scratch { dir }
+        r2_create_exclusive_0700(&root, &base_name)
     }
 }
 
@@ -200,7 +202,7 @@ fn r2_scratch(label: &str) -> R2Scratch {
 /// the whole tree is removed on [`Drop`], including during unwinding from a
 /// bind/length-guard panic.
 struct R2SocketScratch {
-    dir: PathBuf,
+    scratch: R2Scratch,
 }
 
 impl R2SocketScratch {
@@ -214,18 +216,12 @@ impl R2SocketScratch {
             None => r2_short_temp_root(),
         };
         let base_name = format!("sp-s-{}-{ordinal}", std::process::id());
-        let dir = r2_create_exclusive_0700(&root, &base_name);
-        R2SocketScratch { dir }
+        let scratch = r2_create_exclusive_0700(&root, &base_name);
+        R2SocketScratch { scratch }
     }
 
     fn dir(&self) -> &Path {
-        &self.dir
-    }
-}
-
-impl Drop for R2SocketScratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        &self.scratch
     }
 }
 

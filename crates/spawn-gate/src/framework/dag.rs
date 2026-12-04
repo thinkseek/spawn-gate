@@ -2718,7 +2718,7 @@ mod tests {
                 .as_nanos()
         );
         let mut attempt = 0u64;
-        let dir = loop {
+        loop {
             let candidate = root.join(format!("{prefix}-{:08x}", dag_exclusive_entropy(attempt)));
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
@@ -2728,22 +2728,24 @@ mod tests {
             }
             match builder.create(&candidate) {
                 Ok(()) => {
+                    // Construct RAII cleanup owner immediately before any fallible checks.
+                    let guard = DagTempDirGuard(candidate);
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt;
-                        let metadata = std::fs::symlink_metadata(&candidate)
+                        let metadata = std::fs::symlink_metadata(&guard.0)
                             .expect("symlink_metadata on the freshly created dag test dir");
                         assert!(
                             metadata.file_type().is_dir(),
                             "exclusive dag test path is not a directory: {}",
-                            candidate.display()
+                            guard.0.display()
                         );
                         if metadata.permissions().mode() & 0o777 != 0o700 {
-                            std::fs::set_permissions(&candidate, PermissionsExt::from_mode(0o700))
+                            std::fs::set_permissions(&guard.0, PermissionsExt::from_mode(0o700))
                                 .expect("force mode 0o700 on exclusive dag test dir");
                         }
                     }
-                    break candidate;
+                    return guard;
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     attempt += 1;
@@ -2758,8 +2760,7 @@ mod tests {
                     candidate.display()
                 ),
             }
-        };
-        DagTempDirGuard(dir)
+        }
     }
 
     #[test]
