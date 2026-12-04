@@ -53,8 +53,29 @@ jobs:
       - name: Clippy (workspace, all targets, warnings denied)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Run workspace test suite (all targets, no fail-fast)
-        run: cargo test --workspace --locked --no-fail-fast
+      - name: Run workspace test suite under hardened umask and long TMPDIR
+        run: |
+          set -euo pipefail
+          # ADR-012 (Cross-Repo CI & Test Hygiene Contract): exercise the full
+          # workspace suite under `umask 0077` and a >=90-byte TMPDIR. This
+          # makes SUN_LEN/sockaddr_un path overflows (the 108-byte sun_path
+          # limit) and umask-dependent fixture permission regressions fail CI
+          # immediately instead of only on deep-TMPDIR hosts. The nested
+          # long directory is removed by an EXIT trap.
+          tmp_parent="$(mktemp -d /tmp/spawn-gate-hardened-tmp.XXXXXXXXXX)"
+          trap 'rm -rf -- "$tmp_parent"' EXIT
+          long_tmp="$tmp_parent/$(printf 'd%.0s' $(seq 1 64))"
+          mkdir -p "$long_tmp"
+          echo "Hardened TMPDIR=$long_tmp length=${#long_tmp}"
+          if [ "${#long_tmp}" -lt 90 ]; then
+            echo "ERROR: hardened TMPDIR is only ${#long_tmp} bytes (need >= 90)" >&2
+            exit 1
+          fi
+          (
+            umask 0077
+            export TMPDIR="$long_tmp"
+            cargo test --workspace --locked --no-fail-fast
+          )
 
       - name: Static musl release build of both binaries (x86_64)
         env:

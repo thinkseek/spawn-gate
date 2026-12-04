@@ -2246,8 +2246,40 @@ mod tests {
         );
     }
 
+    /// Short canonical root for fixture trees that host Unix-domain sockets.
+    ///
+    /// The locked ADR-012 CI contract runs the suite under `umask 0077` with
+    /// a `TMPDIR` of at least 90 bytes. A socket bound at
+    /// `<deep TMPDIR>/w4-r3-plugin-<label>-<pid>-<nanos>/sock.sock` then
+    /// exceeds the 108-byte Linux `sockaddr_un.sun_path` budget and
+    /// `UnixListener::bind` panics with the SUN_LEN path-length error.
+    /// Prefer the canonical system `/tmp` (falling back to the ambient temp
+    /// directory where `/tmp` is absent) so every `unique_temp_dir` socket
+    /// path stays short; canonical spelling also keeps the
+    /// `open_confined_source` `canonicalize(...).starts_with(base)`
+    /// containment check aligned.
+    fn short_test_temp_root() -> PathBuf {
+        let candidate = if Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        std::fs::canonicalize(&candidate).unwrap_or(candidate)
+    }
+
+    /// RAII cleanup for a unique fixture directory: removes the whole tree on
+    /// drop so a panicked assertion (for example a socket-bind expect) cannot
+    /// leak scratch directories.
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     fn unique_temp_dir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = short_test_temp_root().join(format!(
             "w4-r3-plugin-{label}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -2410,6 +2442,9 @@ mod tests {
     fn r4_confined_open_rejects_non_regular_before_open() {
         use std::os::unix::net::UnixListener;
         let dir = unique_temp_dir("r4-confined-special");
+        // RAII teardown: the explicit remove_dir_all at the end stays as the
+        // normal path; this guard also cleans up if an assertion/bind panics.
+        let _dir_guard = TempDirGuard(dir.clone());
         // A directory and a Unix socket are rejected by the lstat pre-check.
         fs::create_dir_all(dir.join("adir")).unwrap();
         let _sock = UnixListener::bind(dir.join("sock.sock")).expect("bind unix socket");

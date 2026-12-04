@@ -2626,10 +2626,37 @@ mod tests {
         );
     }
 
+    /// Short canonical root for the special-entry (FIFO/socket/symlink)
+    /// fixture tree that hosts `sock.sock`. The ADR-012 hardened CI uses a
+    /// `TMPDIR` of at least 90 bytes; rooting
+    /// `w4-dag-special-<pid>-<nanos>/sock.sock` under that deep spelling
+    /// would exceed the 108-byte `sockaddr_un.sun_path` budget and make
+    /// `UnixListener::bind` panic with the SUN_LEN path-length error. Prefer
+    /// canonical `/tmp` and fall back to the ambient temp directory where
+    /// `/tmp` is unavailable; canonical spelling keeps the
+    /// `sha256_confined_rel` containment check aligned.
+    fn short_test_temp_root() -> PathBuf {
+        let candidate = if Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        std::fs::canonicalize(&candidate).unwrap_or(candidate)
+    }
+
+    /// RAII cleanup for the special-entry fixture directory.
+    struct DagTempDirGuard(PathBuf);
+
+    impl Drop for DagTempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn r4_cache_walk_skips_fifo_socket_and_symlink() {
         use std::os::unix::net::UnixListener;
-        let dir = std::env::temp_dir().join(format!(
+        let dir = short_test_temp_root().join(format!(
             "w4-dag-special-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -2638,6 +2665,9 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        // RAII teardown alongside the explicit remove_dir_all at the end; the
+        // guard also removes the tree if the socket bind or an assertion panics.
+        let _dir_guard = DagTempDirGuard(dir.clone());
         std::fs::write(dir.join("keep.txt"), b"cache-me").unwrap();
         // FIFO (never opened by a writer; the walk must lstat-skip it).
         let mkfifo = std::process::Command::new("mkfifo")
