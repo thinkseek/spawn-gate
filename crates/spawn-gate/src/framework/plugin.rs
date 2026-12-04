@@ -2269,8 +2269,29 @@ mod tests {
 
     /// RAII cleanup for a unique fixture directory: removes the whole tree on
     /// drop so a panicked assertion (for example a socket-bind expect) cannot
-    /// leak scratch directories.
+    /// leak scratch directories. The guard is returned by
+    /// [`unique_temp_dir`] immediately after the atomic exclusive `0o700`
+    /// creation, before any fixture write or `UnixListener::bind`.
     struct TempDirGuard(PathBuf);
+
+    impl AsRef<Path> for TempDirGuard {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl std::ops::Deref for TempDirGuard {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl std::fmt::Debug for TempDirGuard {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_tuple("TempDirGuard").field(&self.0).finish()
+        }
+    }
 
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
@@ -2278,17 +2299,99 @@ mod tests {
         }
     }
 
-    fn unique_temp_dir(label: &str) -> PathBuf {
-        let dir = short_test_temp_root().join(format!(
+    /// Compact unpredictable entropy for exclusive scratch names: mixes
+    /// monotonic time, pid, retry attempt and a stack address. The security
+    /// boundary is the atomic exclusive `mkdir` in
+    /// [`exclusive_test_dir`]; the suffix only defeats name squatting and
+    /// makes collisions rare.
+    #[allow(clippy::cast_possible_truncation)] // only the low 32 entropy bits are needed
+    fn exclusive_test_entropy(attempt: u64) -> u32 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let stack_marker = 0u8;
+        let mut hasher = DefaultHasher::new();
+        nanos.hash(&mut hasher);
+        std::process::id().hash(&mut hasher);
+        attempt.hash(&mut hasher);
+        (std::ptr::addr_of!(stack_marker) as usize).hash(&mut hasher);
+        hasher.finish() as u32
+    }
+
+    /// Atomically create a fresh `0o700` test directory under
+    /// [`short_test_temp_root`] at `<prefix>-<entropy8>`. Uses exclusive
+    /// `DirBuilder::create` (`mkdir(2)` with `O_EXCL`): a predictable name
+    /// can never be reused or hijacked by a pre-existing directory or
+    /// symlink in shared `/tmp`. `AlreadyExists` retries with fresh entropy
+    /// (bounded); every other error panics fail-closed. The mode is
+    /// requested as `0o700` and verified via `symlink_metadata` with an
+    /// explicit `set_permissions(0o700)` if needed. `create_dir_all` is
+    /// never used for shared-`/tmp` scratch.
+    fn exclusive_test_dir(prefix: &str) -> PathBuf {
+        let root = short_test_temp_root();
+        let mut attempt = 0u64;
+        loop {
+            let dir = root.join(format!("{prefix}-{:08x}", exclusive_test_entropy(attempt)));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let metadata = std::fs::symlink_metadata(&dir)
+                            .expect("symlink_metadata on the freshly created test dir");
+                        assert!(
+                            metadata.file_type().is_dir(),
+                            "exclusive test path is not a directory: {}",
+                            dir.display()
+                        );
+                        if metadata.permissions().mode() & 0o777 != 0o700 {
+                            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+                                .expect("force mode 0o700 on exclusive test dir");
+                        }
+                    }
+                    return dir;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    attempt += 1;
+                    assert!(
+                        attempt < 64,
+                        "exclusive test dir name kept colliding under {} after 64 retries",
+                        root.display()
+                    );
+                }
+                Err(error) => panic!(
+                    "exclusive 0o700 test dir create failed at {}: {error}",
+                    dir.display()
+                ),
+            }
+        }
+    }
+
+    /// Create an RAII-owned unique fixture directory. The directory is
+    /// created atomically and exclusively with mode `0o700`; the returned
+    /// [`TempDirGuard`] removes the whole tree on normal scope exit and on
+    /// panic. The existing `w4-r3-plugin-<label>-<pid>-<nanos>` name
+    /// components are retained (plus an entropy suffix) so logs and the
+    /// plugin-snap leak assertions stay recognizable; the short canonical
+    /// root keeps socket paths under `sun_path`.
+    fn unique_temp_dir(label: &str) -> TempDirGuard {
+        let prefix = format!(
             "w4-r3-plugin-{label}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+        );
+        TempDirGuard(exclusive_test_dir(&prefix))
     }
 
     #[test]
@@ -2442,9 +2545,10 @@ mod tests {
     fn r4_confined_open_rejects_non_regular_before_open() {
         use std::os::unix::net::UnixListener;
         let dir = unique_temp_dir("r4-confined-special");
-        // RAII teardown: the explicit remove_dir_all at the end stays as the
-        // normal path; this guard also cleans up if an assertion/bind panics.
-        let _dir_guard = TempDirGuard(dir.clone());
+        // `dir` is itself the `TempDirGuard` returned immediately after the
+        // atomic exclusive 0o700 creation; it removes the tree on scope exit
+        // and on panic (the explicit remove_dir_all at the end stays as the
+        // normal path).
         // A directory and a Unix socket are rejected by the lstat pre-check.
         fs::create_dir_all(dir.join("adir")).unwrap();
         let _sock = UnixListener::bind(dir.join("sock.sock")).expect("bind unix socket");
@@ -2460,7 +2564,7 @@ mod tests {
             .status();
         if matches!(mkfifo, Ok(status) if status.success()) {
             let (tx, rx) = std::sync::mpsc::channel();
-            let fifo_dir = dir.clone();
+            let fifo_dir = dir.to_path_buf();
             std::thread::spawn(move || {
                 let result = open_confined_source(&fifo_dir, "pipe.fifo", "fifo");
                 let _ = tx.send(result.is_err());
