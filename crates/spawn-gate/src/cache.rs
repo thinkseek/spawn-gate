@@ -271,6 +271,54 @@ fn require_flag<'a>(value: Option<&'a String>, flag: &str) -> Result<&'a str, St
         .ok_or_else(|| format!("cache-key --shell requires {flag}"))
 }
 
+/// Validate the direct `cache-key --shell` string arguments at the CLI
+/// boundary (issue #475).
+///
+/// The legacy envelope is a line-oriented byte stream (`key value\n`), so
+/// any interpolated argument carrying a CR or LF could inject extra envelope
+/// lines and make two distinct argument sets hash to the same key. The
+/// shell callers pass git object ids and controlled key strings that never
+/// contain line breaks. For the objective mode `--scenario-blob` is the
+/// scenario file's git blob id (`git hash-object`): a 40-hex SHA-1 id (or
+/// 64-hex SHA-256), so malformed hex is rejected rather than keying a cache
+/// entry under an unintended envelope.
+fn validate_shell_cli_args(mode: &str, opts: &ShellCacheKeyArgs) -> Result<(), String> {
+    let string_values: [(&str, Option<&str>); 10] = [
+        ("--base", opts.base.as_deref()),
+        ("--scenario-blob", opts.scenario_blob.as_deref()),
+        ("--gate-key", opts.gate_key.as_deref()),
+        ("--toolchain-key", opts.toolchain_key.as_deref()),
+        ("--scenarios-key", opts.scenarios_key.as_deref()),
+        ("--binds-key", opts.binds_key.as_deref()),
+        ("--tree", opts.tree.as_deref()),
+        ("--lock", opts.lock.as_deref()),
+        ("--cargo-args", opts.cargo_args.as_deref()),
+        ("--libtest-args", opts.libtest_args.as_deref()),
+    ];
+    for (flag, value) in string_values {
+        if let Some(value) = value
+            && (value.contains('\n') || value.contains('\r'))
+        {
+            return Err(format!(
+                "cache-key --shell: {flag} must not contain a line break (CR/LF)"
+            ));
+        }
+    }
+    if mode == "objective"
+        && let Some(blob) = opts.scenario_blob.as_deref()
+        && !blob.is_empty()
+    {
+        let valid_blob_len = blob.len() == 40 || blob.len() == 64;
+        if !valid_blob_len || !blob.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "cache-key --shell: --scenario-blob must be a 40- or 64-character \
+                 hexadecimal git blob id, got `{blob}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `spawn-gate cache-key --shell objective|listing …`: reproduce the legacy
 /// length-free shell envelope and print its SHA-256 hex. This is the
 /// byte-compatible keying path used by the cut-over `gate.sh`; the v2
@@ -295,6 +343,10 @@ pub fn cmd_shell_cache_key(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Err(err) = validate_shell_cli_args(mode, &opts) {
+        eprintln!("{err}");
+        return ExitCode::from(2);
+    }
 
     let envelope = match mode {
         "objective" => {

@@ -296,11 +296,14 @@ fn shell_key_usage_and_io_errors_exit_2() {
     }
 
     // Unreadable deps file is a usage-class error (exit 2), not a panic.
+    // The scenario blob uses the validated git blob-id shape so the new
+    // boundary validation passes and the run reaches the deps-file read.
     let tmp = TempDir::new("missing-deps");
     let missing = tmp.path().join("does-not-exist.deps");
+    let blob40 = rep('a', 40);
     let out = run(&objective_argv(
         "1",
-        "a",
+        &blob40,
         "g",
         "t",
         "s",
@@ -340,7 +343,94 @@ fn shell_key_usage_and_io_errors_exit_2() {
 #[test]
 fn shell_key_empty_optional_files_still_hashes() {
     // No --deps-file / --probe-file at all: empty streams are legal and the
-    // command still emits a 64-hex hash on stdout.
-    let out = run(&objective_argv("-", "", "", "", "", "", None, false));
+    // command still emits a 64-hex hash on stdout. The scenario blob carries
+    // the validated git blob-id shape (40 hex); the other key strings may be
+    // empty at the direct CLI boundary.
+    let blob = rep('a', 40);
+    let out = run(&objective_argv("-", &blob, "", "", "", "", None, false));
+    assert_64_hex_stdout(&out);
+}
+
+#[test]
+fn shell_key_rejects_line_breaks_in_string_arguments() {
+    // A newline in any interpolated key/value would forge extra envelope
+    // lines; the direct CLI boundary rejects it with usage exit 2.
+    let blob40 = rep('a', 40);
+    let forged_base = "1111111111111111111111111111111111111111\nscenario forged";
+    let out = run(&[
+        "cache-key",
+        "--shell",
+        "objective",
+        "--base",
+        forged_base,
+        "--scenario-blob",
+        &blob40,
+        "--gate-key",
+        "g",
+        "--toolchain-key",
+        "t",
+        "--scenarios-key",
+        "s",
+        "--binds-key",
+        "none",
+    ]);
+    assert_exit_code(&out, 2);
+    assert_stderr_contains(&out, "must not contain a line break");
+
+    // CR is rejected too, on the listing path's cargo selector.
+    let base40 = rep('1', 40);
+    let tree40 = rep('2', 40);
+    let cr_cargo = "test --quiet\r--forged";
+    let out = run(&[
+        "cache-key",
+        "--shell",
+        "listing",
+        "--base",
+        &base40,
+        "--tree",
+        &tree40,
+        "--lock",
+        "none",
+        "--cargo-args",
+        cr_cargo,
+        "--libtest-args",
+        "--list",
+        "--gate-key",
+        "g",
+    ]);
+    assert_exit_code(&out, 2);
+    assert_stderr_contains(&out, "must not contain a line break");
+}
+
+#[test]
+fn shell_key_validates_scenario_blob_hex() {
+    // Malformed or wrong-length blob ids are usage errors at the boundary.
+    let g40 = "g".repeat(40);
+    let zero39 = "0".repeat(39);
+    for bad_blob in ["not-hex!", "abc", &g40, &zero39] {
+        let out = run(&[
+            "cache-key",
+            "--shell",
+            "objective",
+            "--scenario-blob",
+            bad_blob,
+        ]);
+        assert_exit_code(&out, 2);
+        assert_stderr_contains(&out, "--scenario-blob");
+    }
+
+    // A 64-hex SHA-256 blob id is accepted and the full envelope hashes.
+    let blob64 = rep('b', 64);
+    let base40 = rep('1', 40);
+    let out = run(&objective_argv(
+        &base40,
+        &blob64,
+        "gate-key",
+        "toolchain",
+        "scenarios",
+        "none",
+        None,
+        false,
+    ));
     assert_64_hex_stdout(&out);
 }

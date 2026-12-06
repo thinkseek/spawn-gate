@@ -535,6 +535,74 @@ fn no_room_disk_fields_order_and_usage_errors() {
     assert_exit_code(&out, 2);
 }
 
+#[test]
+fn no_room_rejects_incomplete_or_ambiguous_shapes_at_cli_boundary() {
+    // No evidence fields at all: neither the disk trio nor the slot shape.
+    let out = run(&[
+        "emit-verdict",
+        "no-room",
+        "--base",
+        BASE,
+        "--candidate",
+        CAND,
+    ]);
+    assert_exit_code(&out, 2);
+    assert_stderr_contains(&out, "provide either the disk shortfall fields");
+
+    // A partial disk trio is rejected (all three must travel together).
+    let out = run_emit_pairs("no-room", &[("--free-kb", "1024"), ("--min-gb", "20")]);
+    assert_exit_code(&out, 2);
+    assert_stderr_contains(&out, "requires all of");
+
+    // The slot marker without its measured waited/budget fields.
+    let out = run_emit_pairs(
+        "no-room",
+        &[("--check", "host scenario slot"), ("--scenario", "007.sh")],
+    );
+    assert_exit_code(&out, 2);
+    assert_stderr_contains(&out, "shape requires --waited-ms and --budget");
+
+    // The slot shape must not mix in disk shortfall fields.
+    let out = run_emit_pairs(
+        "no-room",
+        &[
+            ("--check", "host scenario slot"),
+            ("--waited-ms", "1000"),
+            ("--budget", "60000"),
+            ("--free-kb", "1"),
+        ],
+    );
+    assert_exit_code(&out, 2);
+    assert_stderr_contains(&out, "must not carry disk shortfall fields");
+
+    // An unknown check name is not a recognized no-room shape.
+    let out = run_emit_pairs("no-room", &[("--check", "some other check")]);
+    assert_exit_code(&out, 2);
+    assert_stderr_contains(&out, "unsupported --check");
+
+    // A complete disk shape still exits 5 and a complete slot shape still
+    // exits 5 (the two production call shapes).
+    let disk = run_emit_pairs(
+        "no-room",
+        &[
+            ("--free-kb", "2048"),
+            ("--min-gb", "10"),
+            ("--tmpdir", "/data01/tmp"),
+        ],
+    );
+    assert_exit_code(&disk, 5);
+    let slot = run_emit_pairs(
+        "no-room",
+        &[
+            ("--check", "host scenario slot"),
+            ("--waited-ms", "1234"),
+            ("--budget", "60000"),
+            ("--scenario", "009-slot.sh"),
+        ],
+    );
+    assert_exit_code(&slot, 5);
+}
+
 // ---------------------------------------------------------------------------
 // output destination / env / errors
 // ---------------------------------------------------------------------------
