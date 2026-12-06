@@ -15,6 +15,15 @@
 //!   failed in the second run to a destination file and exits `0` iff that
 //!   file is non-empty (the shell `[ -s "$3" ]`).
 //!
+//! Field splitting mirrors awk's default `FS`: runs of ASCII spaces and tabs
+//! separate fields with leading/trailing runs ignored; carriage returns and
+//! other control/Unicode whitespace are **not** separators. Records are
+//! split on `\n` only, so a trailing `\r` from CRLF input stays part of
+//! the record exactly as awk's `$0` keeps it, and the verbatim `shared` /
+//! `crashed` output preserves that CR before the LF framing (issue #475).
+//! The verdict emitter's `shell_json_safe` deletes the control character
+//! when the line is later serialized.
+//!
 //! Exit-code contract (the shell cut-over treats anything other than the
 //! documented codes as a fail-closed infrastructure abort):
 //!
@@ -44,29 +53,45 @@ use std::process::ExitCode;
 
 use crate::verdict::RedFailure;
 
+/// Split log text into awk-style records: `\n` is the record separator
+/// (awk's default `RS`). Unlike [`str::lines`], a trailing `\r` of a CRLF
+/// record is kept as part of the record, exactly as awk's `$0` retains it;
+/// the empty record after a final terminating `\n` never matches a marker.
+fn awk_records(text: &str) -> impl Iterator<Item = &str> {
+    text.split('\n')
+}
+
+/// Awk default-`FS` field split: runs of ASCII spaces and tabs separate
+/// fields and leading/trailing runs are ignored. This deliberately does not
+/// use [`str::split_whitespace`], which also splits on CR, vertical tab,
+/// form feed and Unicode whitespace and would diverge from the legacy awk
+/// helpers (issue #475).
+fn awk_fields(line: &str) -> impl Iterator<Item = &str> {
+    line.split([' ', '\t']).filter(|field| !field.is_empty())
+}
+
 /// Whether the output contains a line beginning with the `FAILED ` marker
 /// (gate.sh: `grep -q '^FAILED '`).
 pub fn has_failed_marker(text: &str) -> bool {
-    text.lines().any(|line| line.starts_with("FAILED "))
+    awk_records(text).any(|line| line.starts_with("FAILED "))
 }
 
 /// Whether the output contains a line beginning with the `CRASHED ` marker
 /// (`grep -q '^CRASHED '`): a crashed/killed test binary names no failing
 /// test, so two such runs cannot be compared by identity.
 pub fn has_crashed_marker(text: &str) -> bool {
-    text.lines().any(|line| line.starts_with("CRASHED "))
+    awk_records(text).any(|line| line.starts_with("CRASHED "))
 }
 
 /// Extract the awk `$2` test token from a `FAILED <test>[:] …` line, applying
 /// `sub(/:$/, "", t)` (strip one trailing colon). Returns `None` when the
-/// line's first whitespace field is not `FAILED` or there is no second
-/// token.
+/// line's first awk field is not `FAILED` or there is no second token.
 pub fn failed_test_token(line: &str) -> Option<String> {
-    let mut tokens = line.split_whitespace();
-    if tokens.next() != Some("FAILED") {
+    let mut fields = awk_fields(line);
+    if fields.next() != Some("FAILED") {
         return None;
     }
-    let token = tokens.next()?;
+    let token = fields.next()?;
     Some(token.strip_suffix(':').unwrap_or(token).to_string())
 }
 
@@ -92,7 +117,7 @@ pub fn parse_failed_line(line: &str) -> Option<RedFailure> {
 /// The returned string has no trailing separator or newline.
 pub fn failed_names_preview(text: &str, limit: usize) -> String {
     let mut names = Vec::new();
-    for line in text.lines() {
+    for line in awk_records(text) {
         if let Some(failure) = parse_failed_line(line)
             && names.len() < limit
         {
@@ -105,7 +130,7 @@ pub fn failed_names_preview(text: &str, limit: usize) -> String {
 /// Build the set of failing test names named by a red-baseline output
 /// (the awk `FNR == NR` pass over `$new_red` / `"$2"`).
 fn red_test_set(text: &str) -> std::collections::HashSet<String> {
-    text.lines().filter_map(failed_test_token).collect()
+    awk_records(text).filter_map(failed_test_token).collect()
 }
 
 /// Port of `shared_failed <first> <second> <dest>` core: the full parsed
@@ -118,7 +143,7 @@ pub fn shared_failed_lines(first: &str, second: &str) -> Vec<RedFailure> {
     let seen = red_test_set(second);
     let mut said = std::collections::HashSet::new();
     let mut shared = Vec::new();
-    for line in first.lines() {
+    for line in awk_records(first) {
         if let Some(failure) = parse_failed_line(line)
             && seen.contains(&failure.test)
             && said.insert(failure.test.clone())
@@ -132,12 +157,12 @@ pub fn shared_failed_lines(first: &str, second: &str) -> Vec<RedFailure> {
 /// The verbatim first-run lines selected by [`shared_failed_lines`]
 /// semantics: awk `print` emits `$0` unchanged because only the local `t`
 /// variable is assigned. One entry per selected line, in first-run order,
-/// deduped by shared test name.
+/// deduped by shared test name. CRLF records keep their trailing CR.
 pub fn shared_raw_lines(first: &str, second: &str) -> Vec<String> {
     let seen = red_test_set(second);
     let mut said = std::collections::HashSet::new();
     let mut shared = Vec::new();
-    for line in first.lines() {
+    for line in awk_records(first) {
         if let Some(test) = failed_test_token(line)
             && seen.contains(&test)
             && said.insert(test)
@@ -164,7 +189,7 @@ pub fn new_failure_output(red_text: &str, out_texts: &[String]) -> String {
             stream.push("(no FAILED line)".to_string());
             continue;
         }
-        for line in out.lines() {
+        for line in awk_records(out) {
             if let Some(test) = failed_test_token(line)
                 && !red.contains(&test)
             {
@@ -176,11 +201,12 @@ pub fn new_failure_output(red_text: &str, out_texts: &[String]) -> String {
 }
 
 /// Port of `crashed_lines`: full `^CRASHED ` lines from every output in
-/// argument order, first-seen deduped by exact line, LF-framed.
+/// argument order, first-seen deduped by exact line, LF-framed. CRLF input
+/// keeps its trailing CR in the emitted line, matching awk `print $0`.
 pub fn crashed_output(out_texts: &[String]) -> String {
     let mut stream: Vec<String> = Vec::new();
     for out in out_texts {
-        for line in out.lines() {
+        for line in awk_records(out) {
             if line.starts_with("CRASHED ") {
                 stream.push(line.to_string());
             }
@@ -414,5 +440,69 @@ mod tests {
             crashed_output(&[out1.into(), out2.into()]),
             "CRASHED /tmp/t1: signal 6\nCRASHED /tmp/t2: abort\n"
         );
+    }
+
+    #[test]
+    fn token_splits_only_spaces_and_tabs_like_awk_default_fs() {
+        // Tabs and runs of spaces are awk blanks; leading blanks are skipped.
+        assert_eq!(
+            failed_test_token("FAILED\ttabbed_test: boom").as_deref(),
+            Some("tabbed_test")
+        );
+        assert_eq!(
+            failed_test_token("FAILED   spaced_test: boom").as_deref(),
+            Some("spaced_test")
+        );
+        assert_eq!(
+            failed_test_token("  FAILED leading_test: boom").as_deref(),
+            Some("leading_test")
+        );
+        // A vertical tab is not an awk blank: it stays inside `$2`.
+        assert_eq!(
+            failed_test_token("FAILED vt\x0btest: x").as_deref(),
+            Some("vt\x0btest")
+        );
+        // A trailing CR from CRLF is record content, not whitespace to
+        // trim: with no `: ` separator it rides along in the token exactly
+        // as awk's `$2` carries it.
+        assert_eq!(
+            failed_test_token("FAILED crlf_test\r").as_deref(),
+            Some("crlf_test\r")
+        );
+        // With a message present the CR sits at the end of `$0`/message and
+        // the test token is still clean.
+        let f = parse_failed_line("FAILED crlf_test: assertion\r").unwrap();
+        assert_eq!(f.test, "crlf_test");
+        assert_eq!(f.message, "assertion\r");
+    }
+
+    #[test]
+    fn verbatim_shared_and_crashed_output_preserve_cr() {
+        let first = "FAILED alpha: first message\r\nFAILED beta: b1\r\n";
+        let second = "FAILED alpha: base msg\r\nFAILED gamma: g\r\n";
+        // The selected verbatim first-run record keeps its CR; the CLI adds
+        // the LF framing when writing the destination.
+        assert_eq!(
+            shared_raw_lines(first, second),
+            vec!["FAILED alpha: first message\r"]
+        );
+        let parsed = shared_failed_lines(first, second);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].test, "alpha");
+        assert_eq!(parsed[0].message, "first message\r");
+
+        let crashed = crashed_output(&["CRASHED /tmp/t1: signal 6\r\n".into()]);
+        assert_eq!(crashed, "CRASHED /tmp/t1: signal 6\r\n");
+    }
+
+    #[test]
+    fn shared_crlf_intersection_matches_on_cr_suffixed_tokens() {
+        // Both runs are CRLF and the FAILED lines carry no `: ` message:
+        // awk's `$2` includes the CR on both sides, so the intersection
+        // selects the line; the Rust scan uses the same raw records.
+        let first = "FAILED crlf_only\r\n";
+        let second = "FAILED crlf_only\r\n";
+        assert_eq!(shared_raw_lines(first, second), vec!["FAILED crlf_only\r"]);
+        assert_eq!(shared_failed_lines(first, second).len(), 1);
     }
 }

@@ -1281,6 +1281,21 @@ fn verify_task_base(
     }
 }
 
+/// Run the task scenario's candidate acceptance: three runs must all exit
+/// `0` (P25). The first run's stdout supplies the `METRIC` line.
+///
+/// Exit convention (issue #475 evaluation, mirrored in `scripts/rsi/gate.sh`
+/// header): the task scenario is the task's own acceptance test and the base
+/// phase has already settled `1,1`, proving the controller-owned scenario
+/// and the host harness (sandbox, tools, test server) are healthy on this
+/// host. Therefore every non-zero candidate code other than the scenario's
+/// explicit `6` (cannot-judge) is a candidate rejection — including
+/// harness-shaped `2`/`127` on the first attempt or after a pass (the
+/// latter is the "unstable … 3 of 3" rejection). Objective/check
+/// regressions instead route exit `2+` to `CannotJudge` ("harness on the
+/// candidate"); the task path deliberately does not, because its required
+/// result is three passes and the base `1,1` bounds harness health. The raw
+/// codes are preserved in the rejection reason's run list for diagnosis.
 fn verify_task_candidate_3_of_3(
     req: &GateRequest,
     name: &str,

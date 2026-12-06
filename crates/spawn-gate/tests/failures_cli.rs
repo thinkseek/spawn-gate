@@ -172,6 +172,36 @@ fn shared_writes_verbatim_first_lines_and_exit_reflects_nonempty() {
 }
 
 #[test]
+fn shared_preserves_cr_in_verbatim_crlf_lines() {
+    // Issue #475: the legacy awk `print $0` keeps the CR of a CRLF record;
+    // the Rust port must write the same bytes to the destination.
+    let tmp = TempDir::new("shared-crlf");
+    let first = tmp.write(
+        "first.log",
+        b"FAILED alpha: first message\r\nFAILED beta: b1\r\n",
+    );
+    let second = tmp.write("second.log", b"FAILED alpha: base msg\r\n");
+    let dest = tmp.join("main-red");
+
+    let out = classify("shared", &[&first, &second, &dest]);
+    assert_exit_code(&out, 0);
+    assert_eq!(fs::read(&dest).unwrap(), b"FAILED alpha: first message\r\n");
+
+    // `crashed` frames verbatim CRLF lines with the CR retained.
+    let crashed = tmp.write("crashed.log", b"CRASHED /tmp/t1: signal 6\r\n");
+    let out = classify("crashed", &[&crashed]);
+    assert_exit_code(&out, 0);
+    assert_eq!(out.stdout, b"CRASHED /tmp/t1: signal 6\r\n");
+
+    // `names` uses awk space/tab field splitting: the test token of a
+    // normal `FAILED name: msg\r` line is clean (CR is in the message).
+    let names_log = tmp.write("names.log", b"FAILED crlf_test: boom\r\n");
+    let out = classify("names", &[&names_log]);
+    assert_exit_code(&out, 0);
+    assert_eq!(out.stdout, b"crlf_test");
+}
+
+#[test]
 fn shared_no_common_failure_creates_empty_dest_and_exits_1() {
     let tmp = TempDir::new("shared-empty");
     let first = tmp.write("first.log", "FAILED alpha: x\n");

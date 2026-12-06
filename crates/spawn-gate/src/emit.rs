@@ -129,6 +129,69 @@ fn safe_opt(value: Option<&String>) -> Option<String> {
     raw_opt(value).map(shell_json_safe)
 }
 
+/// The slot-shape `--check` marker `gate.sh`'s `slot_no_room` passes.
+const NO_ROOM_SLOT_CHECK: &str = "host scenario slot";
+
+/// Validate that a `no-room` invocation carries one of the two evidence
+/// shapes [`NoRoomFact`] documents and `spawn-cli`'s `gate::facts::no_room`
+/// parses (issue #475):
+///
+/// - the disk shortfall trio `--free-kb`, `--min-gb`, `--tmpdir` (all
+///   together);
+/// - the host scenario slot shape `--check "host scenario slot"` with
+///   `--waited-ms` and `--budget`.
+///
+/// An evidence-less or half-populated exit-5 line would parse as no fact on
+/// the consumer side and lose the no-room signal, so the direct CLI
+/// boundary rejects it with a usage error (exit 2) before any verdict is
+/// written or the fact's exit 5 is returned.
+fn validate_no_room_shape(f: &EmitFlags) -> Result<(), String> {
+    let check = raw_opt(f.check.as_ref());
+    let tmpdir = raw_opt(f.tmpdir.as_ref());
+    let disk_present = [f.free_kb.is_some(), f.min_gb.is_some(), tmpdir.is_some()]
+        .into_iter()
+        .filter(|present| *present)
+        .count();
+
+    if check == Some(NO_ROOM_SLOT_CHECK) {
+        if f.waited_ms.is_none() || f.budget.is_none() {
+            return Err(format!(
+                "emit-verdict no-room: the `{NO_ROOM_SLOT_CHECK}` shape requires \
+                 --waited-ms and --budget"
+            ));
+        }
+        if disk_present != 0 {
+            return Err(format!(
+                "emit-verdict no-room: the `{NO_ROOM_SLOT_CHECK}` shape must not \
+                 carry disk shortfall fields (--free-kb/--min-gb/--tmpdir)"
+            ));
+        }
+        return Ok(());
+    }
+    if let Some(other) = check {
+        return Err(format!(
+            "emit-verdict no-room: unsupported --check `{other}`; expected \
+             `{NO_ROOM_SLOT_CHECK}` or omit --check for the disk shortfall shape"
+        ));
+    }
+    if disk_present == 0 {
+        return Err(
+            "emit-verdict no-room: provide either the disk shortfall fields \
+             (--free-kb --min-gb --tmpdir) or the host scenario slot fields \
+             (--check \"host scenario slot\" --waited-ms --budget)"
+                .to_string(),
+        );
+    }
+    if disk_present != 3 {
+        return Err(
+            "emit-verdict no-room: the disk shortfall shape requires all of \
+             --free-kb, --min-gb and --tmpdir together"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Read a one-name-per-line list file into sanitized JSON string entries.
 fn read_name_list(path: Option<&Path>) -> Result<Vec<String>, String> {
     let Some(path) = path else {
@@ -342,21 +405,24 @@ fn build_fact(kind: &str, f: &EmitFlags) -> Result<GateFact, String> {
                 candidate: candidate.to_string(),
             }))
         }
-        "no-room" => Ok(GateFact::NoRoom(NoRoomFact {
-            v: 1,
-            no_room: true,
-            free_kb: f.free_kb,
-            min_gb: f.min_gb,
-            tmpdir: raw_opt(f.tmpdir.as_ref()).map(str::to_string),
-            check: raw_opt(f.check.as_ref()).map(str::to_string),
-            waited_ms: f.waited_ms,
-            budget: f.budget,
-            scenario: safe_opt(f.scenario.as_ref()),
-            base_check,
-            main_red_scenarios,
-            base: Some(base.to_string()),
-            candidate: Some(candidate.to_string()),
-        })),
+        "no-room" => {
+            validate_no_room_shape(f)?;
+            Ok(GateFact::NoRoom(NoRoomFact {
+                v: 1,
+                no_room: true,
+                free_kb: f.free_kb,
+                min_gb: f.min_gb,
+                tmpdir: raw_opt(f.tmpdir.as_ref()).map(str::to_string),
+                check: raw_opt(f.check.as_ref()).map(str::to_string),
+                waited_ms: f.waited_ms,
+                budget: f.budget,
+                scenario: safe_opt(f.scenario.as_ref()),
+                base_check,
+                main_red_scenarios,
+                base: Some(base.to_string()),
+                candidate: Some(candidate.to_string()),
+            }))
+        }
         other => Err(format!(
             "emit-verdict: unknown kind `{other}` (expected accepted|rejected|host-fault|main-red|cannot-judge|no-room)"
         )),
