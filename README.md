@@ -57,9 +57,9 @@ N252 verification host used during extraction:
 Verify a download:
 
 ```sh
-curl -fsSLO https://github.com/thinkseek/spawn-gate/releases/download/v0.1.0/SHA256SUMS
-curl -fsSLO https://github.com/thinkseek/spawn-gate/releases/download/v0.1.0/spawn-gate-linux-x86_64
-curl -fsSLO https://github.com/thinkseek/spawn-gate/releases/download/v0.1.0/spawn-check-linux-x86_64
+curl -fsSLO https://github.com/thinkseek/spawn-gate/releases/download/v0.1.1/SHA256SUMS
+curl -fsSLO https://github.com/thinkseek/spawn-gate/releases/download/v0.1.1/spawn-gate-linux-x86_64
+curl -fsSLO https://github.com/thinkseek/spawn-gate/releases/download/v0.1.1/spawn-check-linux-x86_64
 sha256sum -c SHA256SUMS
 chmod +x spawn-gate-linux-x86_64 spawn-check-linux-x86_64
 ./spawn-gate-linux-x86_64 --help
