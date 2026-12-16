@@ -3,24 +3,28 @@
 //! This module is the self-contained home of the dynamic pipeline framework:
 //!
 //! * [`ir`] — the versioned canonical Pipeline IR v1 and strict parser;
+//! * [`manifest`] — the declarative `gate.toml` compiler targeting Pipeline IR;
 //! * [`trust`] — the monotonic platform/project two-layer trust overlay;
 //! * [`policy`] — the five composable policy combinators and verdicts;
 //! * [`plugin`] — the hot-reload plugin registry and stage executor seam;
 //! * [`dag`] — glob matching, topological waves, cache keys, aggregation.
 //!
-//! The CLI entry points [`cmd_pipeline_plan`] and [`cmd_pipeline_run`] are
-//! wired into `src/main.rs` as `spawn-gate pipeline-plan` and
-//! `spawn-gate pipeline-run`. All framework logic is library code; only this
-//! facade touches the process environment and the filesystem boundary.
+//! The CLI entry points [`cmd_pipeline_plan`], [`cmd_pipeline_run`], and
+//! [`cmd_verify`] are wired into `src/main.rs` as `spawn-gate pipeline-plan`,
+//! `spawn-gate pipeline-run`, and `spawn-gate verify`. All framework logic is
+//! library code; only this facade touches the process environment and the
+//! filesystem boundary.
 
 pub mod dag;
 pub mod ir;
+pub mod manifest;
 pub mod plugin;
 pub mod policy;
 pub mod trust;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 pub use dag::{
     AttemptRecord, PipelineOverall, PipelinePlan, PipelineRunOutcome, PlanPlugin, PlanStage,
@@ -33,6 +37,10 @@ pub use ir::{
     Concurrency, GatePipelineIr, IrError, MetricOp, PluginDefIr, PluginKind, PolicyCombinatorIr,
     SandboxLevel, StageActionIr, StageDefIr, StageKind, TrustFloorIr, parse_pipeline_ir,
     parse_pipeline_ir_file, validate_http_judge_url, validate_identifier,
+};
+pub use manifest::{
+    DEFAULT_STAGE_TIMEOUT_S, MANIFEST_SCHEMA_V1, ManifestCompileOptions, ManifestError,
+    ManifestTrustMode, compile_manifest, compile_manifest_file,
 };
 pub use plugin::{
     LoadedPlugin, PluginError, PluginRegistry, PluginSnapshot, RoBind, ScenarioSnapshotVault,
@@ -56,6 +64,7 @@ use crate::emit::write_verdict_atomic;
 #[derive(Debug, Default)]
 struct PipelineCliOpts {
     ir: Option<PathBuf>,
+    manifest: Option<PathBuf>,
     trust_floor: Option<PathBuf>,
     plugin_dir: Option<PathBuf>,
     workspace: Option<PathBuf>,
@@ -70,6 +79,7 @@ struct PipelineCliOpts {
 fn parse_pipeline_args(args: &[String]) -> Result<PipelineCliOpts, String> {
     const VALUE_FLAGS: &[&str] = &[
         "--ir",
+        "--manifest",
         "--trust-floor",
         "--plugin-dir",
         "--workspace",
@@ -107,6 +117,7 @@ fn parse_pipeline_args(args: &[String]) -> Result<PipelineCliOpts, String> {
         };
         match flag.as_str() {
             "--ir" => opts.ir = Some(PathBuf::from(value)),
+            "--manifest" => opts.manifest = Some(PathBuf::from(value)),
             "--trust-floor" => opts.trust_floor = Some(PathBuf::from(value)),
             "--plugin-dir" => opts.plugin_dir = Some(PathBuf::from(value)),
             "--workspace" => opts.workspace = Some(PathBuf::from(value)),
@@ -122,9 +133,9 @@ fn parse_pipeline_args(args: &[String]) -> Result<PipelineCliOpts, String> {
 }
 
 const PIPELINE_HELP: &str = "Usage:
-  spawn-gate pipeline-plan --ir <pipeline.json> [--trust-floor <platform-floor.json>] \
+  spawn-gate pipeline-plan --ir <pipeline.json|gate.toml> | --manifest <gate.toml> [--trust-floor <platform-floor.json>] \
 [--workspace <dir>] [--changed-nul <changed.nul>] [--changed <changed.txt>]
-  spawn-gate pipeline-run --ir <pipeline.json> [--trust-floor <platform-floor.json>] \
+  spawn-gate pipeline-run --ir <pipeline.json|gate.toml> | --manifest <gate.toml> [--trust-floor <platform-floor.json>] \
 [--plugin-dir <dir>] [--workspace <dir>] [--changed-nul <changed.nul>] \
 [--changed <changed.txt>] [--baseline-metrics <baseline.json>] [--verdict-out <file>]
 
@@ -142,10 +153,13 @@ Exit codes: 0 passed; 1 trust/policy rejection; 2 usage/parse/setup error;
 3 verdict write failure; 6 cannot-judge/host fault (including the missing
 change-list pre-flight rejection under require_static_audit).";
 
-/// Load the platform trust floor: operator file or secure built-in defaults.
-fn load_platform_floor(path: Option<&Path>) -> Result<PlatformTrustFloor, String> {
+/// Load the platform trust floor: operator file or provided default.
+fn load_platform_floor_or(
+    path: Option<&Path>,
+    default_floor: PlatformTrustFloor,
+) -> Result<PlatformTrustFloor, String> {
     match path {
-        None => Ok(PlatformTrustFloor::secure_default()),
+        None => Ok(default_floor),
         Some(path) => {
             let text = std::fs::read_to_string(path)
                 .map_err(|err| format!("read trust-floor {}: {err}", path.display()))?;
@@ -159,26 +173,49 @@ fn load_platform_floor(path: Option<&Path>) -> Result<PlatformTrustFloor, String
     }
 }
 
-/// Resolve the IR file to an absolute path and parse it.
+/// Load the platform trust floor: operator file or secure built-in defaults.
+fn load_platform_floor(path: Option<&Path>) -> Result<PlatformTrustFloor, String> {
+    load_platform_floor_or(path, PlatformTrustFloor::secure_default())
+}
+
+fn is_toml_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+}
+
+/// Resolve the IR or TOML manifest file to an absolute path and parse/compile it.
 fn load_ir(opts: &PipelineCliOpts) -> Result<(GatePipelineIr, PathBuf), String> {
-    let ir_path = opts
-        .ir
-        .as_ref()
-        .ok_or_else(|| "missing required --ir <pipeline.json>".to_string())?;
-    let ir = parse_pipeline_ir_file(ir_path)?;
-    let absolute = std::fs::canonicalize(ir_path)
-        .map_err(|err| format!("canonicalize IR {}: {err}", ir_path.display()))?;
+    let (path, use_manifest) = match (opts.ir.as_ref(), opts.manifest.as_ref()) {
+        (Some(ir_path), Some(manifest_path)) => {
+            return Err(format!(
+                "only one of --ir ({}) and --manifest ({}) may be supplied",
+                ir_path.display(),
+                manifest_path.display()
+            ));
+        }
+        (None, Some(manifest_path)) => (manifest_path, true),
+        (Some(ir_path), None) => (ir_path, is_toml_path(ir_path)),
+        (None, None) => {
+            return Err(
+                "missing required --ir <pipeline.json> or --manifest <gate.toml>".to_string(),
+            );
+        }
+    };
+    let ir = if use_manifest {
+        compile_manifest_file(path, &ManifestCompileOptions::strict())?
+    } else {
+        parse_pipeline_ir_file(path)?
+    };
+    let absolute = std::fs::canonicalize(path)
+        .map_err(|err| format!("canonicalize IR {}: {err}", path.display()))?;
     Ok((ir, absolute))
 }
 
-/// Resolve the canonical workspace root.
-///
-/// Defaults to the process current working directory (never the IR file's
-/// parent). An explicit `--workspace` must exist and be a directory; it is
-/// canonicalized so confinement checks and sandbox binds use one spelling.
-fn resolve_workspace(opts: &PipelineCliOpts) -> Result<PathBuf, String> {
-    let raw = match &opts.workspace {
-        Some(dir) => dir.clone(),
+/// Resolve the canonical workspace root from an optional CLI flag.
+fn resolve_workspace_dir(workspace: Option<&Path>) -> Result<PathBuf, String> {
+    let raw = match workspace {
+        Some(dir) => dir.to_path_buf(),
         None => std::env::current_dir()
             .map_err(|err| format!("resolve current working directory: {err}"))?,
     };
@@ -191,6 +228,15 @@ fn resolve_workspace(opts: &PipelineCliOpts) -> Result<PathBuf, String> {
         ));
     }
     Ok(canonical)
+}
+
+/// Resolve the canonical workspace root.
+///
+/// Defaults to the process current working directory (never the IR file's
+/// parent). An explicit `--workspace` must exist and be a directory; it is
+/// canonicalized so confinement checks and sandbox binds use one spelling.
+fn resolve_workspace(opts: &PipelineCliOpts) -> Result<PathBuf, String> {
+    resolve_workspace_dir(opts.workspace.as_deref())
 }
 
 /// Load changed paths from exactly one of `--changed-nul` (strict NUL) or
@@ -476,6 +522,558 @@ pub fn cmd_pipeline_run(args: &[String]) -> ExitCode {
             verdict_path.display()
         );
         return ExitCode::from(3);
+    }
+
+    let code = match outcome.overall {
+        PipelineOverall::Passed => 0,
+        PipelineOverall::Rejected => 1,
+        PipelineOverall::CannotJudge => 6,
+    };
+    ExitCode::from(code)
+}
+
+// ---------------------------------------------------------------------------
+// Ergonomic `spawn-gate verify` subcommand
+// ---------------------------------------------------------------------------
+
+const VERIFY_HELP: &str = "Usage:
+  spawn-gate verify [--manifest <gate.toml>] [--profile <name>] \
+[--git-base <ref> | --changed <file> | --changed-nul <file> | --all] \
+[--workspace <dir>] [--plugin-dir <dir>] [--only <id1,id2>] \
+[--trust-floor <file>] [--baseline-metrics <file>] \
+[--verdict-out <file>] [--dry-run] [--json]
+
+  --manifest <file>  declarative TOML manifest (default: <workspace>/gate.toml)
+  --profile <name>   select a profile (default: manifest default_profile, or all)
+  --git-base <ref>   compute changed paths from git diff/untracked vs <ref>
+  --changed <file>   line-delimited changed paths
+  --changed-nul <f>  NUL-delimited changed paths (git -z)
+  --all              ignore when_changed globs and run all selected stages
+  --only <id1,id2>   run specific stage ids plus their transitive dependencies
+  --dry-run          print wave-by-wave execution plan without running stages
+  --json             emit structured JSON plan/outcome on stdout
+
+Exit codes: 0 passed; 1 rejected/failed; 2 usage/manifest/parse error;
+3 verdict write failure; 6 cannot-judge.";
+
+/// Mutually exclusive change-source selection for `spawn-gate verify`.
+#[derive(Debug, Default)]
+enum VerifyChangedSource {
+    #[default]
+    None,
+    GitBase(String),
+    ChangedFile(PathBuf),
+    ChangedNulFile(PathBuf),
+    All,
+}
+
+#[derive(Debug, Default)]
+struct VerifyCliOpts {
+    manifest: Option<PathBuf>,
+    profile: Option<String>,
+    changed_source: VerifyChangedSource,
+    workspace: Option<PathBuf>,
+    plugin_dir: Option<PathBuf>,
+    only: Vec<String>,
+    trust_floor: Option<PathBuf>,
+    baseline_metrics: Option<PathBuf>,
+    verdict_out: Option<PathBuf>,
+    dry_run: bool,
+    json: bool,
+}
+
+fn set_changed_source(
+    slot: &mut VerifyChangedSource,
+    next: VerifyChangedSource,
+) -> Result<(), String> {
+    if !matches!(slot, VerifyChangedSource::None) {
+        return Err(
+            "only one of --git-base, --changed, --changed-nul, or --all may be supplied"
+                .to_string(),
+        );
+    }
+    *slot = next;
+    Ok(())
+}
+
+fn parse_verify_args(args: &[String]) -> Result<VerifyCliOpts, String> {
+    const VALUE_FLAGS: &[&str] = &[
+        "--manifest",
+        "--profile",
+        "--git-base",
+        "--changed",
+        "--changed-nul",
+        "--workspace",
+        "--plugin-dir",
+        "--only",
+        "--trust-floor",
+        "--baseline-metrics",
+        "--verdict-out",
+    ];
+
+    let mut opts = VerifyCliOpts::default();
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let raw = args[idx].as_str();
+        let (flag, inline) = match raw.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (raw, None),
+        };
+        match flag {
+            "--help" | "-h" => return Err("__help__".to_string()),
+            "--all" | "--dry-run" | "--json" => {
+                if inline.is_some() {
+                    return Err(format!("{flag} does not take a value"));
+                }
+                match flag {
+                    "--all" => {
+                        set_changed_source(&mut opts.changed_source, VerifyChangedSource::All)?;
+                    }
+                    "--dry-run" => opts.dry_run = true,
+                    "--json" => opts.json = true,
+                    _ => unreachable!(),
+                }
+                idx += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if !VALUE_FLAGS.contains(&flag) {
+            return Err(format!("unknown verify flag `{flag}`"));
+        }
+        let value = if let Some(v) = inline {
+            v.to_string()
+        } else {
+            idx += 1;
+            args.get(idx)
+                .cloned()
+                .ok_or_else(|| format!("{flag} requires a value"))?
+        };
+        match flag {
+            "--manifest" => opts.manifest = Some(PathBuf::from(value)),
+            "--profile" => opts.profile = Some(value),
+            "--git-base" => {
+                set_changed_source(
+                    &mut opts.changed_source,
+                    VerifyChangedSource::GitBase(value),
+                )?;
+            }
+            "--changed" => {
+                set_changed_source(
+                    &mut opts.changed_source,
+                    VerifyChangedSource::ChangedFile(PathBuf::from(value)),
+                )?;
+            }
+            "--changed-nul" => {
+                set_changed_source(
+                    &mut opts.changed_source,
+                    VerifyChangedSource::ChangedNulFile(PathBuf::from(value)),
+                )?;
+            }
+            "--workspace" => opts.workspace = Some(PathBuf::from(value)),
+            "--plugin-dir" => opts.plugin_dir = Some(PathBuf::from(value)),
+            "--only" => {
+                if value.is_empty() {
+                    return Err("--only requires at least one stage id".to_string());
+                }
+                for item in value.split(',') {
+                    if item.is_empty() {
+                        return Err(format!("--only contains an empty stage id in `{value}`"));
+                    }
+                    opts.only.push(item.to_string());
+                }
+            }
+            "--trust-floor" => opts.trust_floor = Some(PathBuf::from(value)),
+            "--baseline-metrics" => opts.baseline_metrics = Some(PathBuf::from(value)),
+            "--verdict-out" => opts.verdict_out = Some(PathBuf::from(value)),
+            _ => unreachable!("VALUE_FLAGS gate above"),
+        }
+        idx += 1;
+    }
+    Ok(opts)
+}
+
+/// Collect sorted unique changed paths inside `workspace` relative to
+/// `git_base` (committed diff `<ref>...HEAD`, unstaged, staged, and untracked
+/// non-ignored files). Fails closed if `<ref>` is invalid or git fails.
+fn collect_git_changed_paths(workspace: &Path, git_base: &str) -> Result<Vec<String>, String> {
+    if git_base.is_empty()
+        || git_base.starts_with('-')
+        || git_base.contains('\0')
+        || git_base.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}')
+    {
+        return Err(format!("invalid --git-base ref `{git_base}`"));
+    }
+
+    let verify = Command::new("git")
+        .current_dir(workspace)
+        .args(["rev-parse", "--verify", "--quiet", git_base])
+        .output()
+        .map_err(|err| format!("failed to run git rev-parse: {err}"))?;
+    if !verify.status.success() {
+        return Err(format!(
+            "invalid --git-base ref `{git_base}` in {}",
+            workspace.display()
+        ));
+    }
+
+    let range = format!("{git_base}...HEAD");
+    let commands: [&[&str]; 4] = [
+        &["diff", "--name-only", "-z", &range, "--"],
+        &["diff", "--name-only", "-z", "--"],
+        &["diff", "--cached", "--name-only", "-z", "--"],
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    ];
+
+    let mut paths: BTreeSet<String> = BTreeSet::new();
+    for argv in commands {
+        let output = Command::new("git")
+            .current_dir(workspace)
+            .args(argv)
+            .output()
+            .map_err(|err| format!("failed to run git {}: {err}", argv.join(" ")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "git {} failed ({}): {}",
+                argv.join(" "),
+                output.status,
+                stderr.trim()
+            ));
+        }
+        for path in parse_changed_nul_bytes(&output.stdout)? {
+            paths.insert(path);
+        }
+    }
+    Ok(paths.into_iter().collect())
+}
+
+fn load_verify_changed(
+    source: &VerifyChangedSource,
+    workspace: &Path,
+) -> Result<(Vec<String>, bool), String> {
+    match source {
+        VerifyChangedSource::None | VerifyChangedSource::All => Ok((Vec::new(), false)),
+        VerifyChangedSource::GitBase(git_base) => {
+            Ok((collect_git_changed_paths(workspace, git_base)?, true))
+        }
+        VerifyChangedSource::ChangedFile(path) => Ok((load_changed_lines(Some(path))?, true)),
+        VerifyChangedSource::ChangedNulFile(path) => Ok((load_changed_nul(Some(path))?, true)),
+    }
+}
+
+fn print_verify_dry_run(plan: &PipelinePlan) {
+    let stage_by_id: BTreeMap<&str, &PlanStage> =
+        plan.stages.iter().map(|s| (s.id.as_str(), s)).collect();
+    let run_count = plan.stages.iter().filter(|s| s.would_run).count();
+    let skip_count = plan.stages.len().saturating_sub(run_count);
+    eprintln!(
+        "spawn-gate verify [dry-run]: pipeline `{}` ({} stages: {} run, {} skip; {} waves)",
+        plan.name,
+        plan.stages.len(),
+        run_count,
+        skip_count,
+        plan.waves.len()
+    );
+    for (wave_idx, wave) in plan.waves.iter().enumerate() {
+        eprintln!("wave {}:", wave_idx + 1);
+        for id in wave {
+            if let Some(stage) = stage_by_id.get(id.as_str()) {
+                let marker = if stage.would_run {
+                    "RUN             "
+                } else {
+                    "SKIP (unchanged)"
+                };
+                eprintln!(
+                    "  {marker}  {id}  [{}, {}s]  {}",
+                    stage.concurrency, stage.timeout_s, stage.action
+                );
+            }
+        }
+    }
+}
+
+fn tail_lines(text: &str, max_lines: usize) -> Vec<&str> {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].to_vec()
+}
+
+fn stage_detail(record: &StageRecord) -> String {
+    if let Some(reason) = &record.reason
+        && !reason.is_empty()
+    {
+        return reason.clone();
+    }
+    match record.exit_code {
+        Some(code) => format!("exit {code}"),
+        None => record.status.code().to_string(),
+    }
+}
+
+fn print_verify_ledger(ir: &GatePipelineIr, outcome: &PipelineRunOutcome) {
+    const FAILURE_TAIL_LINES: usize = 40;
+
+    let waves = compute_waves(ir);
+    let mut wave_of: BTreeMap<&str, usize> = BTreeMap::new();
+    for (idx, wave) in waves.iter().enumerate() {
+        for id in wave {
+            wave_of.insert(id.as_str(), idx + 1);
+        }
+    }
+
+    let status_w = outcome
+        .stages
+        .iter()
+        .map(|s| s.status.code().len())
+        .max()
+        .unwrap_or(6)
+        .max("status".len());
+    let stage_w = outcome
+        .stages
+        .iter()
+        .map(|s| s.id.len())
+        .max()
+        .unwrap_or(5)
+        .max("stage".len());
+
+    eprintln!(
+        "{:<status_w$} | {:<stage_w$} | {:>7} | {:>4} | detail",
+        "status", "stage", "wall_ms", "wave"
+    );
+    eprintln!(
+        "{:-<status_w$}-+-{:-<stage_w$}-+---------+------+----------------------------------------",
+        "", ""
+    );
+
+    for record in &outcome.stages {
+        let wave = wave_of.get(record.id.as_str()).copied().unwrap_or(0);
+        eprintln!(
+            "{:<status_w$} | {:<stage_w$} | {:>7} | {:>4} | {}",
+            record.status.code(),
+            record.id,
+            record.duration_ms,
+            wave,
+            stage_detail(record)
+        );
+    }
+
+    eprintln!(
+        "{:-<status_w$}-+-{:-<stage_w$}-+---------+------+----------------------------------------",
+        "", ""
+    );
+    eprintln!(
+        "overall: {} | accepted={} flaked={} rejected={} cannot_judge={} skipped={} | total wall_ms={}",
+        outcome.overall.code(),
+        outcome.counts.accepted,
+        outcome.counts.flaked,
+        outcome.counts.rejected + outcome.counts.main_red + outcome.counts.metric_regression,
+        outcome.counts.cannot_judge,
+        outcome.counts.skipped_unchanged + outcome.counts.skipped_dependency,
+        outcome.duration_ms
+    );
+
+    for record in &outcome.stages {
+        if !matches!(
+            record.status,
+            StageStatus::Rejected
+                | StageStatus::MainRed
+                | StageStatus::MetricRegression
+                | StageStatus::CannotJudge
+        ) {
+            continue;
+        }
+        eprintln!("\n--- {} ({}) ---", record.id, record.status.code());
+        if !record.stderr_preview.trim().is_empty() {
+            eprintln!("[stderr (last {FAILURE_TAIL_LINES} lines)]");
+            for line in tail_lines(&record.stderr_preview, FAILURE_TAIL_LINES) {
+                eprintln!("  {line}");
+            }
+        }
+        if !record.stdout_preview.trim().is_empty() {
+            eprintln!("[stdout (last {FAILURE_TAIL_LINES} lines)]");
+            for line in tail_lines(&record.stdout_preview, FAILURE_TAIL_LINES) {
+                eprintln!("  {line}");
+            }
+        }
+    }
+}
+
+/// `spawn-gate verify`: compile `gate.toml`, optionally compute changed paths
+/// from `--git-base`, and print a dry-run plan or execute the DAG with a crisp
+/// human-readable ledger on `stderr` (and optional `--json` on `stdout`).
+#[allow(clippy::too_many_lines)]
+pub fn cmd_verify(args: &[String]) -> ExitCode {
+    let opts = match parse_verify_args(args) {
+        Ok(opts) => opts,
+        Err(message) if message == "__help__" => {
+            println!("{VERIFY_HELP}");
+            return ExitCode::SUCCESS;
+        }
+        Err(message) => {
+            eprintln!("verify: {message}");
+            eprintln!("{VERIFY_HELP}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let workspace = match resolve_workspace_dir(opts.workspace.as_deref()) {
+        Ok(workspace) => workspace,
+        Err(message) => {
+            eprintln!("verify: {message}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let manifest_path = opts
+        .manifest
+        .clone()
+        .unwrap_or_else(|| workspace.join("gate.toml"));
+    let run_all = matches!(opts.changed_source, VerifyChangedSource::All);
+    let compile_opts =
+        ManifestCompileOptions::local_verify(opts.profile.as_deref(), &opts.only, run_all);
+    let ir = match compile_manifest_file(&manifest_path, &compile_opts) {
+        Ok(ir) => ir,
+        Err(message) => {
+            eprintln!("verify: {message}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let platform = match load_platform_floor_or(
+        opts.trust_floor.as_deref(),
+        PlatformTrustFloor::local_verify(),
+    ) {
+        Ok(floor) => floor,
+        Err(message) => {
+            eprintln!("verify: {message}");
+            return ExitCode::from(2);
+        }
+    };
+    let effective = match merge_trust_overlay(&platform, &ir.trust_floor) {
+        Ok(effective) => effective,
+        Err(violation) => {
+            eprintln!(
+                "verify: trust overlay rejected [{}]: {violation}",
+                violation.code()
+            );
+            return ExitCode::from(1);
+        }
+    };
+
+    let (changed, changed_provided) = match load_verify_changed(&opts.changed_source, &workspace) {
+        Ok(loaded) => loaded,
+        Err(message) => {
+            eprintln!("verify: {message}");
+            return ExitCode::from(2);
+        }
+    };
+
+    if opts.dry_run {
+        let plan = match build_plan(&ir, &effective.floor, &changed, changed_provided) {
+            Ok(plan) => plan,
+            Err(PreflightError::Trust(violation)) => {
+                eprintln!(
+                    "verify: trust floor rejected pipeline [{}]: {violation}",
+                    violation.code()
+                );
+                return ExitCode::from(1);
+            }
+            Err(err @ PreflightError::MissingChangedInput) => {
+                eprintln!("verify: {err}");
+                return ExitCode::from(6);
+            }
+        };
+        if opts.json {
+            match serde_json::to_string_pretty(&plan) {
+                Ok(json) => println!("{json}"),
+                Err(err) => {
+                    eprintln!("verify: failed to serialize plan: {err}");
+                    return ExitCode::from(2);
+                }
+            }
+        } else {
+            print_verify_dry_run(&plan);
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if let Err(preflight) = preflight_pipeline(&ir, &effective.floor, changed_provided) {
+        match preflight {
+            PreflightError::Trust(violation) => {
+                eprintln!(
+                    "verify: trust floor rejected pipeline [{}]: {violation}",
+                    violation.code()
+                );
+                return ExitCode::from(1);
+            }
+            PreflightError::MissingChangedInput => {
+                eprintln!("verify: {preflight}");
+                return ExitCode::from(6);
+            }
+        }
+    }
+
+    let baseline = match load_baseline_metrics(opts.baseline_metrics.as_deref()) {
+        Ok(baseline) => baseline,
+        Err(message) => {
+            eprintln!("verify: {message}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let registry = match &opts.plugin_dir {
+        Some(dir) => match PluginRegistry::load_from_dir(dir, &ir.plugins) {
+            Ok(registry) => registry,
+            Err(error) => {
+                eprintln!("verify: plugin registry rejected: {error}");
+                return ExitCode::from(registry_exit_code(&error));
+            }
+        },
+        None if ir.plugins.is_empty() => PluginRegistry::empty(),
+        None => {
+            eprintln!("verify: --plugin-dir <dir> is required when the manifest declares plugins");
+            return ExitCode::from(2);
+        }
+    };
+
+    let executor = SubprocessStageExecutor::new(resolve_bwrap_program(), resolve_host_home());
+    let outcome = run_pipeline(
+        &ir,
+        &effective.floor,
+        &registry,
+        &executor,
+        &changed,
+        changed_provided,
+        &baseline,
+        &workspace,
+    );
+
+    for finding in &outcome.floor_enforcement {
+        eprintln!("verify: floor enforcement: {finding}");
+    }
+    print_verify_ledger(&ir, &outcome);
+
+    if opts.json || opts.verdict_out.is_some() {
+        let json = match serde_json::to_string_pretty(&outcome) {
+            Ok(json) => json,
+            Err(err) => {
+                eprintln!("verify: failed to serialize outcome: {err}");
+                return ExitCode::from(2);
+            }
+        };
+        if opts.json {
+            println!("{json}");
+        }
+        if let Some(verdict_path) = &opts.verdict_out
+            && let Err(err) = write_verdict_atomic(verdict_path, &json)
+        {
+            eprintln!(
+                "verify: failed to write verdict-out {}: {err}",
+                verdict_path.display()
+            );
+            return ExitCode::from(3);
+        }
     }
 
     let code = match outcome.overall {

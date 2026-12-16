@@ -21,11 +21,13 @@ pub mod static_checks;
 pub mod verdict;
 
 pub use framework::{
-    AttemptRecord, GatePipelineIr, IrError, PipelineOverall, PipelinePlan, PipelineRunOutcome,
+    AttemptRecord, GatePipelineIr, IrError, MANIFEST_SCHEMA_V1, ManifestCompileOptions,
+    ManifestError, ManifestTrustMode, PipelineOverall, PipelinePlan, PipelineRunOutcome,
     PlatformTrustFloor, PluginError, PluginRegistry, StageExecRequest, StageExecResult,
     StageExecutor, StageRecord, StageStatus, SubprocessStageExecutor, TrustViolation, build_plan,
-    cmd_pipeline_plan, cmd_pipeline_run, glob_match, load_changed_lines, load_changed_nul,
-    merge_trust_overlay, parse_pipeline_ir, run_pipeline, validate_floor_contract,
+    cmd_pipeline_plan, cmd_pipeline_run, cmd_verify, compile_manifest, compile_manifest_file,
+    glob_match, load_changed_lines, load_changed_nul, merge_trust_overlay, parse_pipeline_ir,
+    run_pipeline, validate_floor_contract,
 };
 
 pub use cache::{BASE_CACHE_KEY_PREFIX, BaseCacheKey, BaseCacheKeyInputs};
