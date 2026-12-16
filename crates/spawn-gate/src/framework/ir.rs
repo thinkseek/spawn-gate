@@ -1297,7 +1297,7 @@ pub fn parse_pipeline_ir(json_text: &str) -> Result<GatePipelineIr, IrError> {
 }
 
 #[allow(clippy::too_many_lines)] // ordered validation passes mirror the IR contract sections
-fn validate_pipeline(ir: &GatePipelineIr) -> Result<(), IrError> {
+pub(crate) fn validate_pipeline(ir: &GatePipelineIr) -> Result<(), IrError> {
     if ir.schema_version != PIPELINE_SCHEMA_VERSION {
         return Err(IrError::SchemaVersion(ir.schema_version));
     }

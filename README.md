@@ -41,18 +41,21 @@ build, test, and release as a standalone workspace with **no dependency on
 ## Prebuilt binaries
 
 Every [GitHub Release](https://github.com/thinkseek/spawn-gate/releases) ships
-four **statically linked musl** Linux binaries plus one unified checksum file.
-The musl-static linkage means the assets do not depend on the host glibc and
-run on Debian 10 (glibc 2.28) and newer distributions alike — including the
-N252 verification host used during extraction:
+six binaries (four **statically linked musl** Linux binaries plus two native
+Apple Silicon macOS binaries) and one unified checksum file. The musl-static
+linkage means the Linux assets do not depend on the host glibc and run on
+Debian 10 (glibc 2.28) and newer distributions alike — including the N252
+verification host used during extraction:
 
-| Asset | Runner / target | ELF linkage |
+| Asset | Runner / target | Binary format |
 | --- | --- | --- |
-| `spawn-gate-linux-x86_64` | `ubuntu-24.04`, `x86_64-unknown-linux-musl` | static-pie, no `PT_INTERP` |
-| `spawn-check-linux-x86_64` | `ubuntu-24.04`, `x86_64-unknown-linux-musl` | static-pie, no `PT_INTERP` |
-| `spawn-gate-linux-aarch64` | `ubuntu-24.04-arm`, `aarch64-unknown-linux-musl` | statically linked |
-| `spawn-check-linux-aarch64` | `ubuntu-24.04-arm`, `aarch64-unknown-linux-musl` | statically linked |
-| `SHA256SUMS` | SHA--256 of all four binaries | |
+| `spawn-gate-linux-x86_64` | `ubuntu-24.04`, `x86_64-unknown-linux-musl` | static-pie ELF, no `PT_INTERP` |
+| `spawn-check-linux-x86_64` | `ubuntu-24.04`, `x86_64-unknown-linux-musl` | static-pie ELF, no `PT_INTERP` |
+| `spawn-gate-linux-aarch64` | `ubuntu-24.04-arm`, `aarch64-unknown-linux-musl` | statically linked ELF |
+| `spawn-check-linux-aarch64` | `ubuntu-24.04-arm`, `aarch64-unknown-linux-musl` | statically linked ELF |
+| `spawn-gate-darwin-arm64` | `macos-14`, `aarch64-apple-darwin` | Mach-O 64-bit arm64 |
+| `spawn-check-darwin-arm64` | `macos-14`, `aarch64-apple-darwin` | Mach-O 64-bit arm64 |
+| `SHA256SUMS` | SHA-256 of all six binaries | |
 
 Verify a download:
 
@@ -139,8 +142,33 @@ stable surface area carried over from the Spawn gate:
 | `load-sensitive-record` | Record a sensitive timing sample (scenario/runs/base/solo/commas). |
 | `run --spec <file\|-> [--verdict-out <path>]` | Execute a declarative `RunSpec`: static stage + sandboxed scenarios + verdict. |
 | `plan-sandbox <gate-build\|gate-scenario> <workdir> <host-home> [approved-toolchain-path...]` | Print the planned `bwrap` argv/execution plan as JSON for inspection. |
-| `pipeline-plan --ir <pipeline.json> [...]` | Parse/validate a gate pipeline IR and produce a deterministic plan. |
-| `pipeline-run --ir <pipeline.json> [...]` | Execute the pipeline with plugin registry, trust-floor validation and stage records. |
+| `pipeline-plan --ir <pipeline.json\|gate.toml> \| --manifest <gate.toml> [...]` | Parse/validate a gate pipeline IR or `gate.toml` manifest and produce a deterministic plan. |
+| `pipeline-run --ir <pipeline.json\|gate.toml> \| --manifest <gate.toml> [...]` | Execute the pipeline with plugin registry, trust-floor validation and stage records. |
+| `verify [--manifest <gate.toml>] [--profile <name>] [--git-base <ref> \| --changed <file> \| --changed-nul <file> \| --all] [--only <id1,id2>] [--dry-run] [--json]` | Ergonomic local/CI verification runner for `gate.toml` with git-diff change detection, wave-by-wave dry-run output, and a concise per-stage ledger. |
+
+### Declarative `gate.toml` & `spawn-gate verify`
+
+Projects can declare verification DAGs directly in `gate.toml` (`schema = "spawn.gate.v1"`), which compiles straight into the canonical `GatePipelineIr`:
+
+```toml
+schema = "spawn.gate.v1"
+pipeline = "my-repo"
+default_profile = "quick"
+
+[[stage]]
+id = "fmt"
+kind = "static_audit"
+cmd = ["cargo", "fmt", "--all", "--", "--check"]
+
+[[stage]]
+id = "clippy"
+kind = "build"
+depends_on = ["fmt"]
+when_changed = ["crates/**", "Cargo.toml"]
+cmd = ["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"]
+```
+
+Run `spawn-gate verify --git-base origin/main --dry-run` to preview waves and change-triggered skips, or `spawn-gate verify --git-base origin/main` to execute stages in parallel waves with a timing ledger on `stderr` (add `--json` for structured `PipelineRunOutcome` JSON on `stdout`). Strict `pipeline-plan` and `pipeline-run` also accept `--manifest <gate.toml>` (or auto-detect `.toml` via `--ir`) under `PlatformTrustFloor::secure_default()`.
 
 Exit codes for verdicts are part of the contract (`EXIT_OK`,
 `EXIT_BASE_DISAGREES`, `EXIT_HOST_FAULT`, `EXIT_NO_ROOM`, …) and are covered by

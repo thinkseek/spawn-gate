@@ -30,8 +30,9 @@ const USAGE: &str = "Usage:
   spawn-gate load-sensitive-record --scenario <n> --runs <s> --base <s> --solo-ms <n> --base-ms <comma-list>
   spawn-gate run --spec <file|-> [--verdict-out <path>]
   spawn-gate plan-sandbox <gate-build|gate-scenario> <workdir> <host-home> [approved-toolchain-path...]
-  spawn-gate pipeline-plan --ir <pipeline.json> [--trust-floor <platform-floor.json>] [--workspace <dir>] [--changed-nul <changed.nul>] [--changed <changed.txt>]
-  spawn-gate pipeline-run --ir <pipeline.json> [--trust-floor <platform-floor.json>] [--plugin-dir <dir>] [--workspace <dir>] [--changed-nul <changed.nul>] [--changed <changed.txt>] [--baseline-metrics <baseline.json>] [--verdict-out <file>]
+  spawn-gate pipeline-plan --ir <pipeline.json|gate.toml> | --manifest <gate.toml> [--trust-floor <platform-floor.json>] [--workspace <dir>] [--changed-nul <changed.nul>] [--changed <changed.txt>]
+  spawn-gate pipeline-run --ir <pipeline.json|gate.toml> | --manifest <gate.toml> [--trust-floor <platform-floor.json>] [--plugin-dir <dir>] [--workspace <dir>] [--changed-nul <changed.nul>] [--changed <changed.txt>] [--baseline-metrics <baseline.json>] [--verdict-out <file>]
+  spawn-gate verify [--manifest <gate.toml>] [--profile <name>] [--git-base <ref> | --changed <file> | --changed-nul <file> | --all] [--workspace <dir>] [--plugin-dir <dir>] [--only <id1,id2>] [--trust-floor <file>] [--baseline-metrics <file>] [--verdict-out <file>] [--dry-run] [--json]
 
 Run `spawn-gate --help` for this text. Unknown subcommands exit 2.";
 
@@ -51,6 +52,7 @@ fn main() -> ExitCode {
         Some("plan-sandbox") => cmd_plan_sandbox(&args[1..]),
         Some("pipeline-plan") => spawn_gate::framework::cmd_pipeline_plan(&args[1..]),
         Some("pipeline-run") => spawn_gate::framework::cmd_pipeline_run(&args[1..]),
+        Some("verify") => spawn_gate::framework::cmd_verify(&args[1..]),
         Some("--version" | "-V") => {
             println!("spawn-gate {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS

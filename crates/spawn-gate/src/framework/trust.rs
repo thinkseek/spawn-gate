@@ -207,6 +207,19 @@ impl PlatformTrustFloor {
         }
     }
 
+    /// Relaxed local-verification floor used exclusively by `spawn-gate verify`
+    /// when no explicit `--trust-floor` file is supplied.
+    #[must_use]
+    pub fn local_verify() -> Self {
+        Self {
+            protected_paths: Vec::new(),
+            min_sandbox: SandboxLevel::None,
+            require_static_audit: false,
+            forbid_empty_tests: false,
+            max_timeout_s: DEFAULT_MAX_TIMEOUT_S,
+        }
+    }
+
     /// Validate an operator-supplied platform floor (safe paths, positive
     /// bound).
     pub fn validate(&self) -> Result<(), TrustViolation> {
