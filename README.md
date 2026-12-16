@@ -41,21 +41,18 @@ build, test, and release as a standalone workspace with **no dependency on
 ## Prebuilt binaries
 
 Every [GitHub Release](https://github.com/thinkseek/spawn-gate/releases) ships
-six binaries (four **statically linked musl** Linux binaries plus two native
-Apple Silicon macOS binaries) and one unified checksum file. The musl-static
-linkage means the Linux assets do not depend on the host glibc and run on
-Debian 10 (glibc 2.28) and newer distributions alike — including the N252
-verification host used during extraction:
+four **statically linked musl** Linux binaries plus one unified checksum file.
+The musl-static linkage means the assets do not depend on the host glibc and
+run on Debian 10 (glibc 2.28) and newer distributions alike — including the
+N252 verification host used during extraction:
 
-| Asset | Runner / target | Binary format |
+| Asset | Runner / target | ELF linkage |
 | --- | --- | --- |
-| `spawn-gate-linux-x86_64` | `ubuntu-24.04`, `x86_64-unknown-linux-musl` | static-pie ELF, no `PT_INTERP` |
-| `spawn-check-linux-x86_64` | `ubuntu-24.04`, `x86_64-unknown-linux-musl` | static-pie ELF, no `PT_INTERP` |
-| `spawn-gate-linux-aarch64` | `ubuntu-24.04-arm`, `aarch64-unknown-linux-musl` | statically linked ELF |
-| `spawn-check-linux-aarch64` | `ubuntu-24.04-arm`, `aarch64-unknown-linux-musl` | statically linked ELF |
-| `spawn-gate-darwin-arm64` | `macos-14`, `aarch64-apple-darwin` | Mach-O 64-bit arm64 |
-| `spawn-check-darwin-arm64` | `macos-14`, `aarch64-apple-darwin` | Mach-O 64-bit arm64 |
-| `SHA256SUMS` | SHA-256 of all six binaries | |
+| `spawn-gate-linux-x86_64` | `ubuntu-24.04`, `x86_64-unknown-linux-musl` | static-pie, no `PT_INTERP` |
+| `spawn-check-linux-x86_64` | `ubuntu-24.04`, `x86_64-unknown-linux-musl` | static-pie, no `PT_INTERP` |
+| `spawn-gate-linux-aarch64` | `ubuntu-24.04-arm`, `aarch64-unknown-linux-musl` | statically linked |
+| `spawn-check-linux-aarch64` | `ubuntu-24.04-arm`, `aarch64-unknown-linux-musl` | statically linked |
+| `SHA256SUMS` | SHA-256 of all four binaries | |
 
 Verify a download:
 
