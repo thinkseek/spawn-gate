@@ -12,6 +12,7 @@ use std::path::Path;
 use serde::Deserialize;
 use thiserror::Error;
 
+use super::ab::{AbPolicyConfig, PairedAbConfig};
 use super::ir::{
     Concurrency, GatePipelineIr, IrError, MetricOp, PIPELINE_DOC_VERSION, PIPELINE_SCHEMA_VERSION,
     PluginDefIr, PolicyCombinatorIr, SandboxLevel, StageActionIr, StageDefIr, StageKind,
@@ -133,6 +134,8 @@ struct GateManifestDto {
     pipeline: String,
     default_profile: Option<String>,
     trust_floor: Option<TrustFloorManifestDto>,
+    /// Optional native declarative A/B policy configuration.
+    ab_policy: Option<AbPolicyConfig>,
     #[serde(default)]
     plugin: Vec<PluginDefIr>,
     #[serde(default)]
@@ -192,6 +195,8 @@ struct StageManifestDto {
     red_before_green: Option<bool>,
     metric_guard: Option<MetricGuardManifestDto>,
     quorum: Option<QuorumManifestDto>,
+    /// Optional paired A/B tuning configuration (benchmark `cmd` stages only).
+    paired_ab: Option<PairedAbConfig>,
 }
 
 // ---------------------------------------------------------------------------
@@ -265,6 +270,7 @@ pub fn compile_manifest(
         policies: BTreeMap::new(),
         stages,
         topo_order,
+        ab_policy: manifest.ab_policy,
     };
     validate_pipeline(&ir)?;
     Ok(ir)
@@ -397,6 +403,29 @@ fn compile_stage(
     run_all: bool,
 ) -> Result<StageDefIr, ManifestError> {
     let action = compile_stage_action(dto)?;
+    let kind = dto.kind.unwrap_or(StageKind::Scenario);
+    if let Some(paired) = &dto.paired_ab {
+        if kind != StageKind::Benchmark {
+            return Err(ManifestError::StageAction {
+                stage: dto.id.clone(),
+                detail: "`paired_ab` is only allowed on a stage with `kind = \"benchmark\"`"
+                    .to_string(),
+            });
+        }
+        if !matches!(action, StageActionIr::Command { .. }) {
+            return Err(ManifestError::StageAction {
+                stage: dto.id.clone(),
+                detail: "`paired_ab` requires a `cmd` argv action (not scenario/plugin/builtin)"
+                    .to_string(),
+            });
+        }
+        paired.validate().map_err(|detail| {
+            ManifestError::Ir(IrError::Field {
+                field: format!("stage `{}` paired_ab", dto.id),
+                detail,
+            })
+        })?;
+    }
     let mut policy = Vec::new();
     if let Some(max_retries) = dto.retry_on_flake {
         policy.push(PolicyCombinatorIr::RetryOnFlake { max_retries });
@@ -423,7 +452,7 @@ fn compile_stage(
 
     Ok(StageDefIr {
         id: dto.id.clone(),
-        kind: dto.kind.unwrap_or(StageKind::Scenario),
+        kind,
         depends_on: dto.depends_on.clone(),
         when_changed: if run_all {
             Vec::new()
@@ -437,6 +466,7 @@ fn compile_stage(
         env: dto.env.clone(),
         action,
         policy,
+        paired_ab: dto.paired_ab.clone(),
     })
 }
 

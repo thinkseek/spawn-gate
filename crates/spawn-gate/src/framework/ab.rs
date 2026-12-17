@@ -1,0 +1,1965 @@
+//! Native declarative A/B verification contract for `spawn-gate` v0.3.0.
+//!
+//! This module is the single canonical wire and execution contract for the
+//! three-class `ab_policy`, the hard production-LOC bloat guard, the paired
+//! interleaved Base-A vs Candidate-B benchmark, the monotonic stage-gradient
+//! ladder, and the GitHub Markdown scorecard.
+//!
+//! It is 100% additive and optional: when a manifest omits `[ab_policy]` (or
+//! `--git-base` is absent) the existing verify path is byte-for-byte unchanged.
+//!
+//! The closed ADTs mirror the frozen `spawn-core::stage_progress` wire shapes
+//! (internally tagged with `stage`/`delta`/`verdict`/`reason`/`policy`) so
+//! scorecards and JSON verdicts stay compatible with the wider Spawn gate
+//! ecosystem. Speedups are carried as integer basis points where `10_000 bps
+//! == 1.0x` (so `1.05x == 10_500 bps`).
+
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use super::dag::glob_match;
+
+// ---------------------------------------------------------------------------
+// Closed wire ADTs
+// ---------------------------------------------------------------------------
+
+/// Why a change is bound to paired or Meta A/B verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AbReason {
+    /// The change touches the verification/gate/health surface itself.
+    MetaVerificationSurface {},
+    /// A performance, latency, tuning or benchmark claim.
+    PerformanceOrTuningClaim {},
+    /// A policy/routing/scheduling or hot-path refactor.
+    PolicyOrHotPathRefactor {},
+    /// An explicit CLI override (`--ab-policy`).
+    ManualOverride {},
+}
+
+impl AbReason {
+    /// Stable snake_case wire label.
+    #[must_use]
+    pub const fn as_wire(self) -> &'static str {
+        match self {
+            Self::MetaVerificationSurface {} => "meta_verification_surface",
+            Self::PerformanceOrTuningClaim {} => "performance_or_tuning_claim",
+            Self::PolicyOrHotPathRefactor {} => "policy_or_hot_path_refactor",
+            Self::ManualOverride {} => "manual_override",
+        }
+    }
+
+    /// Human-readable scorecard label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::MetaVerificationSurface {} => "Meta verification surface",
+            Self::PerformanceOrTuningClaim {} => "Performance/tuning claim",
+            Self::PolicyOrHotPathRefactor {} => "Policy/hot-path refactor",
+            Self::ManualOverride {} => "Manual override",
+        }
+    }
+}
+
+/// The closed 3-class verification policy boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "policy", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AbPolicy {
+    /// Deterministic checks only; the paired benchmark fast-paths to skip.
+    DirectVerify {},
+    /// Paired Base-A vs Candidate-B evidence is required.
+    PairedAbRequired {
+        /// The signal mandating paired evidence.
+        reason: AbReason,
+    },
+    /// Verification-surface edit: frozen calibration + Meta-A/B, PR-only.
+    MetaAbLocked {
+        /// Always [`AbReason::MetaVerificationSurface`] for auto classification.
+        reason: AbReason,
+    },
+}
+
+impl AbPolicy {
+    /// Stable snake_case wire label for the policy variant.
+    #[must_use]
+    pub const fn as_wire(self) -> &'static str {
+        match self {
+            Self::DirectVerify {} => "direct_verify",
+            Self::PairedAbRequired { .. } => "paired_ab_required",
+            Self::MetaAbLocked { .. } => "meta_ab_locked",
+        }
+    }
+
+    /// Whether this policy requires paired benchmark evidence by default.
+    #[must_use]
+    pub const fn requires_paired(self) -> bool {
+        matches!(
+            self,
+            Self::PairedAbRequired { .. } | Self::MetaAbLocked { .. }
+        )
+    }
+}
+
+/// Paired-benchmark verdict with the speedup in basis points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "verdict", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AbBenchVerdict {
+    /// At/above the improved ratio (default `>= 1.05x`, `>= 10_500 bps`).
+    Improved {
+        /// Speedup in basis points (`1.05x == 10_500`).
+        speedup_bps: u32,
+    },
+    /// Inside the neutral plateau band (accepted; default `0.95x..1.05x`).
+    NeutralPlateau {
+        /// Speedup in basis points.
+        speedup_bps: u32,
+    },
+    /// Below the regress ratio (default `< 0.95x`, `< 9_500 bps`).
+    Regressed {
+        /// Speedup in basis points.
+        speedup_bps: u32,
+    },
+}
+
+impl AbBenchVerdict {
+    /// Classify a base/candidate median pair against configurable ratios.
+    ///
+    /// Returns `None` for non-finite/non-positive timings or an invalid ratio
+    /// configuration. Classification compares the rounded integer basis-point
+    /// speedup against the ratio-derived integer boundaries so the `1.05x`
+    /// and `0.95x` edges are exact.
+    #[must_use]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    pub fn classify(
+        base_ms: f64,
+        cand_ms: f64,
+        improved_ratio: f64,
+        regress_ratio: f64,
+    ) -> Option<Self> {
+        if !base_ms.is_finite()
+            || !cand_ms.is_finite()
+            || base_ms <= 0.0
+            || cand_ms <= 0.0
+            || !improved_ratio.is_finite()
+            || !regress_ratio.is_finite()
+            || improved_ratio <= 1.0
+            || regress_ratio <= 0.0
+            || regress_ratio > 1.0
+        {
+            return None;
+        }
+        let speedup = base_ms / cand_ms;
+        let bps = (speedup * 10_000.0).round();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let speedup_bps = bps.min(f64::from(u32::MAX)) as u32;
+        #[allow(clippy::cast_possible_truncation)]
+        let improved_bps = (improved_ratio * 10_000.0).round() as u32;
+        #[allow(clippy::cast_possible_truncation)]
+        let regress_bps = (regress_ratio * 10_000.0).round() as u32;
+        Some(if speedup_bps >= improved_bps {
+            Self::Improved { speedup_bps }
+        } else if speedup_bps >= regress_bps {
+            Self::NeutralPlateau { speedup_bps }
+        } else {
+            Self::Regressed { speedup_bps }
+        })
+    }
+
+    /// Stable snake_case wire label.
+    #[must_use]
+    pub const fn as_wire(self) -> &'static str {
+        match self {
+            Self::Improved { .. } => "improved",
+            Self::NeutralPlateau { .. } => "neutral_plateau",
+            Self::Regressed { .. } => "regressed",
+        }
+    }
+}
+
+/// Closed, strictly ordered gate stage reached by a candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "stage", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GateStage {
+    /// Commit/identity/trailer hygiene before any build (rank 10).
+    ContractHygiene {},
+    /// Static diff/LOC audit and structural checks (rank 20).
+    StaticAudit {},
+    /// Scoped compilation and clippy (rank 30).
+    Build {},
+    /// Black-box scenario execution (rank 50).
+    Scenario {},
+    /// Paired A/B benchmark measurement (rank 60).
+    Benchmark {},
+    /// Every stage passed (rank 100).
+    Accepted {},
+}
+
+impl GateStage {
+    /// Strictly increasing ladder rank (10, 20, 30, 50, 60, 100).
+    #[must_use]
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::ContractHygiene {} => 10,
+            Self::StaticAudit {} => 20,
+            Self::Build {} => 30,
+            Self::Scenario {} => 50,
+            Self::Benchmark {} => 60,
+            Self::Accepted {} => 100,
+        }
+    }
+
+    /// Stable snake_case wire label.
+    #[must_use]
+    pub const fn as_wire(self) -> &'static str {
+        match self {
+            Self::ContractHygiene {} => "contract_hygiene",
+            Self::StaticAudit {} => "static_audit",
+            Self::Build {} => "build",
+            Self::Scenario {} => "scenario",
+            Self::Benchmark {} => "benchmark",
+            Self::Accepted {} => "accepted",
+        }
+    }
+
+    /// Human scorecard label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ContractHygiene {} => "L1 ContractHygiene",
+            Self::StaticAudit {} => "L1.5 StaticAudit",
+            Self::Build {} => "L2 Build",
+            Self::Scenario {} => "L3 Scenario",
+            Self::Benchmark {} => "L4 Paired A/B Benchmark",
+            Self::Accepted {} => "Accepted",
+        }
+    }
+
+    /// Map a numeric rank back to its ladder stage (falls back to the nearest
+    /// lower rung for forward-compatible rank gaps).
+    #[must_use]
+    pub fn from_rank(rank: u8) -> Self {
+        match rank {
+            0..=10 => Self::ContractHygiene {},
+            11..=20 => Self::StaticAudit {},
+            21..=30 => Self::Build {},
+            31..=50 => Self::Scenario {},
+            51..=60 => Self::Benchmark {},
+            _ => Self::Accepted {},
+        }
+    }
+
+    /// Map a spawn-gate stage-kind wire string to the gradient rung.
+    #[must_use]
+    pub fn from_stage_kind(kind: &str) -> Self {
+        match kind {
+            "static_audit" => Self::StaticAudit {},
+            "build" => Self::Build {},
+            "benchmark" => Self::Benchmark {},
+            // `scenario`, `judge`, and any future execution kind sit at the
+            // scenario rung.
+            _ => Self::Scenario {},
+        }
+    }
+}
+
+/// Direction of progress relative to a previous gate round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "delta", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProgressDelta {
+    /// Later stage, or fewer failures at the same stage.
+    Advanced {},
+    /// Same stage and failure count.
+    Stalled {},
+    /// Earlier stage, or more failures at the same stage.
+    Regressed {},
+}
+
+impl ProgressDelta {
+    /// Stable snake_case wire label.
+    #[must_use]
+    pub const fn as_wire(self) -> &'static str {
+        match self {
+            Self::Advanced {} => "advanced",
+            Self::Stalled {} => "stalled",
+            Self::Regressed {} => "regressed",
+        }
+    }
+
+    /// Scorecard icon + label.
+    #[must_use]
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Advanced {} => "🟢 advanced",
+            Self::Stalled {} => "⚪ stalled",
+            Self::Regressed {} => "🔴 regressed",
+        }
+    }
+}
+
+/// Position on the gate ladder plus the number of blocking checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GateStageProgress {
+    /// Furthest stage reached.
+    pub reached: GateStage,
+    /// Ladder rank of [`Self::reached`] (kept explicit for flat scorecards).
+    pub rank: u8,
+    /// Number of failing/blocking checks at the reached stage.
+    pub failed_checks: usize,
+}
+
+impl GateStageProgress {
+    /// Build a progress position with the rank derived from the stage.
+    #[must_use]
+    pub fn new(reached: GateStage, failed_checks: usize) -> Self {
+        Self {
+            reached,
+            rank: reached.rank(),
+            failed_checks,
+        }
+    }
+
+    /// The fully accepted terminal position.
+    #[must_use]
+    pub const fn accepted() -> Self {
+        Self {
+            reached: GateStage::Accepted {},
+            rank: GateStage::Accepted {}.rank(),
+            failed_checks: 0,
+        }
+    }
+
+    /// Compare this round with `previous`: rank first, then failure count.
+    #[must_use]
+    pub fn compare(self, previous: Self) -> ProgressDelta {
+        if self.rank > previous.rank {
+            ProgressDelta::Advanced {}
+        } else if self.rank < previous.rank {
+            ProgressDelta::Regressed {}
+        } else if self.failed_checks < previous.failed_checks {
+            ProgressDelta::Advanced {}
+        } else if self.failed_checks > previous.failed_checks {
+            ProgressDelta::Regressed {}
+        } else {
+            ProgressDelta::Stalled {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Declarative configuration (`[ab_policy]` and `[[stage]].paired_ab`)
+// ---------------------------------------------------------------------------
+
+/// Project-wide A/B policy configuration from `[ab_policy]` in `gate.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AbPolicyConfig {
+    /// Globs whose touched paths lock the change to [`AbPolicy::MetaAbLocked`].
+    pub meta_paths: Vec<String>,
+    /// Globs whose touched paths require paired evidence (non-fix/docs).
+    pub paired_paths: Vec<String>,
+    /// Globs classifying changed paths as non-production (tests/docs/data).
+    pub non_prod_globs: Vec<String>,
+    /// Hard ceiling on net production LOC (`None` disables the guard).
+    pub max_prod_net_loc: Option<i64>,
+    /// Whether L1 commit-hygiene scanning is enabled.
+    pub check_commit_hygiene: bool,
+}
+
+/// Per-benchmark-stage paired A/B configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PairedAbConfig {
+    /// Measured interleaved rounds (default 5, range 1..=20).
+    #[serde(default = "default_runs")]
+    pub runs: u32,
+    /// Discarded warm-up rounds per side (default 1, range 0..=5).
+    #[serde(default = "default_warmup")]
+    pub warmup: u32,
+    /// Speedup ratio at/above which the verdict is `improved` (default 1.05).
+    #[serde(default = "default_improved_ratio")]
+    pub improved_ratio: f64,
+    /// Speedup ratio at/below which the verdict is `regressed` (default 0.95).
+    #[serde(default = "default_regress_ratio")]
+    pub regress_ratio: f64,
+    /// Fraction of end-to-end runtime this stage represents (Amdahl weight).
+    pub e2e_weight: Option<f64>,
+    /// Optional safe git ref used as Base A under `--reconcile-e2e`.
+    pub anchor: Option<String>,
+    /// Net prod-LOC ceiling above which a non-improved bench is low-ROI bloat.
+    pub max_unproven_prod_loc: Option<i64>,
+}
+
+fn default_runs() -> u32 {
+    5
+}
+fn default_warmup() -> u32 {
+    1
+}
+fn default_improved_ratio() -> f64 {
+    1.05
+}
+fn default_regress_ratio() -> f64 {
+    0.95
+}
+
+impl Default for PairedAbConfig {
+    fn default() -> Self {
+        Self {
+            runs: default_runs(),
+            warmup: default_warmup(),
+            improved_ratio: default_improved_ratio(),
+            regress_ratio: default_regress_ratio(),
+            e2e_weight: None,
+            anchor: None,
+            max_unproven_prod_loc: None,
+        }
+    }
+}
+
+impl PairedAbConfig {
+    /// Fail-closed semantic validation of every numeric/ref bound.
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=20).contains(&self.runs) {
+            return Err(format!("paired_ab.runs must be 1..=20 (got {})", self.runs));
+        }
+        if self.warmup > 5 {
+            return Err(format!(
+                "paired_ab.warmup must be 0..=5 (got {})",
+                self.warmup
+            ));
+        }
+        if !self.improved_ratio.is_finite() || self.improved_ratio <= 1.0 {
+            return Err(format!(
+                "paired_ab.improved_ratio must be finite and > 1.0 (got {})",
+                self.improved_ratio
+            ));
+        }
+        if !self.regress_ratio.is_finite() || self.regress_ratio <= 0.0 || self.regress_ratio > 1.0
+        {
+            return Err(format!(
+                "paired_ab.regress_ratio must be finite in (0, 1] (got {})",
+                self.regress_ratio
+            ));
+        }
+        if self.improved_ratio <= self.regress_ratio {
+            return Err(format!(
+                "paired_ab.improved_ratio ({}) must exceed regress_ratio ({})",
+                self.improved_ratio, self.regress_ratio
+            ));
+        }
+        if let Some(weight) = self.e2e_weight
+            && (!weight.is_finite() || !(0.0..=1.0).contains(&weight))
+        {
+            return Err(format!(
+                "paired_ab.e2e_weight must be finite in 0.0..=1.0 (got {weight})"
+            ));
+        }
+        if let Some(anchor) = &self.anchor {
+            validate_git_ref(anchor).map_err(|e| format!("paired_ab.anchor invalid: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+/// Validate a single safe git ref (no leading `-`, NUL or control bytes).
+pub fn validate_git_ref(ref_: &str) -> Result<(), String> {
+    if ref_.is_empty()
+        || ref_.starts_with('-')
+        || ref_.contains('\0')
+        || ref_.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}')
+    {
+        return Err(format!("invalid git ref `{ref_}`"));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Diff statistics, violations, hygiene
+// ---------------------------------------------------------------------------
+
+/// Production/test LOC split computed from `git diff --numstat <base>`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DiffStats {
+    /// Number of numstat file entries.
+    pub files_changed: usize,
+    /// Total added lines across all files.
+    pub insertions: u64,
+    /// Total deleted lines across all files.
+    pub deletions: u64,
+    /// `insertions - deletions` across all files.
+    pub net_loc: i64,
+    /// Net lines in production (non-`non_prod_globs`) files.
+    pub prod_net_loc: i64,
+    /// Net lines in non-production (`non_prod_globs`) files.
+    pub test_net_loc: i64,
+    /// Configured hard production-LOC ceiling (if any).
+    pub max_prod_net_loc: Option<i64>,
+    /// Whether the raw production net is within the configured ceiling.
+    pub bloat_ok: bool,
+}
+
+/// One structured gate violation rendered in the scorecard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AbViolation {
+    /// Ladder stage wire name (`contract_hygiene`/`static_audit`/`benchmark`).
+    pub stage: String,
+    /// Stable rule identifier.
+    pub rule: String,
+    /// Repo-relative path (empty for commit/global rules).
+    pub path: String,
+    /// Optional short commit SHA for commit-scoped rules.
+    pub commit: Option<String>,
+    /// Human-readable detail.
+    pub detail: String,
+}
+
+impl AbViolation {
+    pub(crate) fn new(
+        stage: &str,
+        rule: &str,
+        path: impl Into<String>,
+        detail: impl Into<String>,
+        commit: Option<String>,
+    ) -> Self {
+        Self {
+            stage: stage.to_string(),
+            rule: rule.to_string(),
+            path: path.into(),
+            commit,
+            detail: detail.into(),
+        }
+    }
+}
+
+/// Run a git command capturing output; spawn failures are hard errors.
+struct GitOutput {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+fn git_capture(workspace: &Path, args: &[&str]) -> Result<GitOutput, String> {
+    let output: Output = Command::new("git")
+        .current_dir(workspace)
+        .args(args)
+        .output()
+        .map_err(|err| format!("failed to run git {}: {err}", args.join(" ")))?;
+    Ok(GitOutput {
+        success: output.status.success(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
+}
+
+/// Resolve a ref to its full SHA (fail closed).
+pub fn resolve_ref_sha(workspace: &Path, ref_: &str) -> Result<String, String> {
+    validate_git_ref(ref_)?;
+    let out = git_capture(workspace, &["rev-parse", "--verify", "--quiet", ref_])?;
+    if !out.success {
+        return Err(format!(
+            "invalid git ref `{ref_}` in {}",
+            workspace.display()
+        ));
+    }
+    Ok(out.stdout.trim().to_string())
+}
+
+/// Compute the production/test LOC split via `git diff --numstat <git_base>`.
+#[allow(clippy::cast_possible_wrap)]
+pub fn compute_diff_stats(
+    workspace: &Path,
+    git_base: &str,
+    cfg: &AbPolicyConfig,
+) -> Result<DiffStats, String> {
+    validate_git_ref(git_base)?;
+    let out = git_capture(workspace, &["diff", "--numstat", git_base, "--"])?;
+    if !out.success {
+        return Err(format!(
+            "git diff --numstat {git_base} failed: {}",
+            out.stderr.trim()
+        ));
+    }
+
+    let mut files_changed = 0usize;
+    let mut insertions = 0u64;
+    let mut deletions = 0u64;
+    let mut prod_ins = 0u64;
+    let mut prod_del = 0u64;
+    let mut test_ins = 0u64;
+    let mut test_del = 0u64;
+
+    for line in out.stdout.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        files_changed += 1;
+        let (add_s, del_s, path) = (parts[0], parts[1], parts[2..].join("\t"));
+        // Binary / submodule numstat rows use `-` for both counts.
+        let (Ok(add), Ok(del)) = (add_s.parse::<u64>(), del_s.parse::<u64>()) else {
+            continue;
+        };
+        insertions += add;
+        deletions += del;
+        let non_prod = cfg
+            .non_prod_globs
+            .iter()
+            .any(|pattern| glob_match(pattern, &path));
+        if non_prod {
+            test_ins += add;
+            test_del += del;
+        } else {
+            prod_ins += add;
+            prod_del += del;
+        }
+    }
+
+    let net_loc = insertions as i64 - deletions as i64;
+    let prod_net_loc = prod_ins as i64 - prod_del as i64;
+    let test_net_loc = test_ins as i64 - test_del as i64;
+    let bloat_ok = cfg.max_prod_net_loc.is_none_or(|cap| prod_net_loc <= cap);
+
+    Ok(DiffStats {
+        files_changed,
+        insertions,
+        deletions,
+        net_loc,
+        prod_net_loc,
+        test_net_loc,
+        max_prod_net_loc: cfg.max_prod_net_loc,
+        bloat_ok,
+    })
+}
+
+/// Scan `git rev-list <git_base>..HEAD` for forbidden trailers/identities.
+pub fn check_commit_hygiene(workspace: &Path, git_base: &str) -> Vec<AbViolation> {
+    let mut violations = Vec::new();
+    let range = format!("{git_base}..HEAD");
+    let Ok(list) = git_capture(workspace, &["rev-list", &range]) else {
+        return violations;
+    };
+    if !list.success {
+        return violations;
+    }
+    for sha in list.stdout.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        let Ok(meta) = git_capture(workspace, &["log", "-1", "--format=%an%x1f%cn%x1f%B", sha])
+        else {
+            continue;
+        };
+        if !meta.success {
+            continue;
+        }
+        let mut fields = meta.stdout.split('\u{1f}');
+        let author = fields.next().unwrap_or("").trim();
+        let committer = fields.next().unwrap_or("").trim();
+        let body = fields.collect::<Vec<_>>().join("\u{1f}");
+        let identity = format!("{author} {committer}").to_lowercase();
+        if identity.contains("bytedance user") {
+            violations.push(AbViolation::new(
+                "contract_hygiene",
+                "commit-identity",
+                String::new(),
+                format!("forbidden author/committer `{author}`/`{committer}`"),
+                Some(sha.chars().take(12).collect()),
+            ));
+        }
+        let has_trailer = body.lines().any(|line| {
+            line.trim_start()
+                .to_ascii_lowercase()
+                .starts_with("co-authored-by:")
+        });
+        if has_trailer {
+            violations.push(AbViolation::new(
+                "contract_hygiene",
+                "commit-trailer",
+                String::new(),
+                "commit carries a forbidden Co-Authored-By trailer",
+                Some(sha.chars().take(12).collect()),
+            ));
+        }
+    }
+    violations
+}
+
+// ---------------------------------------------------------------------------
+// Policy classification
+// ---------------------------------------------------------------------------
+
+/// Lowercased subject carries a performance/tuning/benchmark claim.
+fn is_performance_subject(lower: &str) -> bool {
+    ["perf", "tune", "bench"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+        || [
+            "perf(",
+            "benchmark",
+            "speedup",
+            "latency",
+            "throughput",
+            "ab test",
+            "a/b",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+/// Whether a subject is explicitly exempt via a `fix(`/`docs(` scope.
+fn is_exempt_subject(lower: &str) -> bool {
+    lower.starts_with("fix(") || lower.starts_with("docs(")
+}
+
+/// Classify the verification policy with strict precedence.
+///
+/// Precedence: explicit override > meta-path globs > performance subjects >
+/// paired-path globs (non-fix/docs) > [`AbPolicy::DirectVerify`].
+pub fn classify_ab_policy(
+    cfg: &AbPolicyConfig,
+    commit_subjects: &[String],
+    changed_paths: &[String],
+    override_mode: Option<&str>,
+) -> Result<AbPolicy, String> {
+    if let Some(mode) = override_mode {
+        match mode {
+            "auto" => {}
+            "direct" => return Ok(AbPolicy::DirectVerify {}),
+            "paired" => {
+                return Ok(AbPolicy::PairedAbRequired {
+                    reason: AbReason::ManualOverride {},
+                });
+            }
+            "meta" => {
+                return Ok(AbPolicy::MetaAbLocked {
+                    reason: AbReason::ManualOverride {},
+                });
+            }
+            other => {
+                return Err(format!(
+                    "invalid --ab-policy `{other}` (expected auto|direct|paired|meta)"
+                ));
+            }
+        }
+    }
+
+    if changed_paths
+        .iter()
+        .any(|path| cfg.meta_paths.iter().any(|g| glob_match(g, path)))
+    {
+        return Ok(AbPolicy::MetaAbLocked {
+            reason: AbReason::MetaVerificationSurface {},
+        });
+    }
+
+    let lowered: Vec<String> = commit_subjects
+        .iter()
+        .map(|s| s.trim().to_lowercase())
+        .collect();
+
+    for subject in &lowered {
+        if !is_exempt_subject(subject) && is_performance_subject(subject) {
+            return Ok(AbPolicy::PairedAbRequired {
+                reason: AbReason::PerformanceOrTuningClaim {},
+            });
+        }
+    }
+
+    // An entirely fix(/docs(-prefixed commit set opts out of the path branch.
+    let all_exempt = !lowered.is_empty() && lowered.iter().all(|s| is_exempt_subject(s));
+    if !all_exempt
+        && changed_paths
+            .iter()
+            .any(|path| cfg.paired_paths.iter().any(|g| glob_match(g, path)))
+    {
+        return Ok(AbPolicy::PairedAbRequired {
+            reason: AbReason::PolicyOrHotPathRefactor {},
+        });
+    }
+
+    Ok(AbPolicy::DirectVerify {})
+}
+
+/// Collect commit subjects (`%s`) in `git_base..HEAD`.
+pub fn collect_commit_subjects(workspace: &Path, git_base: &str) -> Vec<String> {
+    git_capture(
+        workspace,
+        &["log", "--format=%s", &format!("{git_base}..HEAD")],
+    )
+    .map(|out| {
+        out.stdout
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// Statistics: median / IQR / Amdahl / ROI
+// ---------------------------------------------------------------------------
+
+/// Median of u64 samples (linear interpolation for even counts).
+#[must_use]
+#[allow(clippy::cast_precision_loss, clippy::manual_midpoint)]
+pub fn median_ms(samples: &[u64]) -> f64 {
+    let mut sorted: Vec<u64> = samples.to_vec();
+    sorted.sort_unstable();
+    let n = sorted.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n % 2 == 1 {
+        return sorted[n / 2] as f64;
+    }
+    let (lo, hi) = (sorted[n / 2 - 1] as f64, sorted[n / 2] as f64);
+    (lo + hi) / 2.0
+}
+
+/// Linear-interpolated percentile of sorted f64 values.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn percentile_sorted(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let pos = q * (sorted.len() - 1) as f64;
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    if lo == hi {
+        return sorted[lo];
+    }
+    let frac = pos - lo as f64;
+    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+}
+
+/// Interquartile range (Q3 - Q1) rounded to whole milliseconds.
+#[must_use]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+pub fn iqr_ms(samples: &[u64]) -> u64 {
+    let mut sorted: Vec<f64> = samples.iter().map(|&x| x as f64).collect();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let q1 = percentile_sorted(&sorted, 0.25);
+    let q3 = percentile_sorted(&sorted, 0.75);
+    (q3 - q1).max(0.0).round() as u64
+}
+
+/// Amdahl theoretical end-to-end speedup `1 / ((1 - w) + w / s)`.
+#[must_use]
+pub fn amdahl_e2e_speedup(weight: f64, speedup: f64) -> Option<f64> {
+    if !weight.is_finite()
+        || !(0.0..=1.0).contains(&weight)
+        || !speedup.is_finite()
+        || speedup <= 0.0
+    {
+        return None;
+    }
+    Some(1.0 / ((1.0 - weight) + weight / speedup))
+}
+
+/// Speedup gain over baseline per 100 net production LOC.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn gain_per_100_prod_loc(speedup: f64, prod_net_loc: i64) -> Option<f64> {
+    if prod_net_loc <= 0 || !speedup.is_finite() || speedup <= 0.0 {
+        return None;
+    }
+    let raw = (speedup - 1.0) * 100.0 / prod_net_loc as f64;
+    Some((raw * 10_000.0).round() / 10_000.0)
+}
+
+// ---------------------------------------------------------------------------
+// Paired A/B execution + RAII worktree
+// ---------------------------------------------------------------------------
+
+static WT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// RAII guard for the single detached base worktree.
+///
+/// On drop it runs `git worktree remove --force`, a best-effort
+/// `remove_dir_all`, then `git worktree prune`.
+struct WorktreeGuard {
+    workspace: PathBuf,
+    parent: PathBuf,
+    worktree: PathBuf,
+}
+
+impl WorktreeGuard {
+    fn create(workspace: &Path, base_ref: &str) -> Result<Self, String> {
+        let seq = WT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let parent =
+            std::env::temp_dir().join(format!("spawn-ab-wt-{}-{seq}-{nanos}", std::process::id()));
+        fs::create_dir_all(&parent)
+            .map_err(|e| format!("create worktree parent {}: {e}", parent.display()))?;
+        let worktree = parent.join("base");
+        let out = git_capture(
+            workspace,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                &worktree.display().to_string(),
+                base_ref,
+            ],
+        )?;
+        if !out.success {
+            let _ = fs::remove_dir_all(&parent);
+            return Err(format!(
+                "git worktree add failed for `{base_ref}`: {}",
+                out.stderr.trim()
+            ));
+        }
+        Ok(Self {
+            workspace: workspace.to_path_buf(),
+            parent,
+            worktree,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.worktree
+    }
+}
+
+impl Drop for WorktreeGuard {
+    fn drop(&mut self) {
+        let _ = Command::new("git")
+            .current_dir(&self.workspace)
+            .args([
+                "worktree",
+                "remove",
+                "--force",
+                &self.worktree.display().to_string(),
+            ])
+            .status();
+        let _ = fs::remove_dir_all(&self.worktree);
+        let _ = fs::remove_dir_all(&self.parent);
+        let _ = Command::new("git")
+            .current_dir(&self.workspace)
+            .args(["worktree", "prune"])
+            .status();
+    }
+}
+
+/// Outcome of one paired benchmark stage.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PairedAbResult {
+    /// Stage id.
+    pub stage_id: String,
+    /// Ref checked out for Base A (anchor when reconciling E2E, else git base).
+    pub base_ref: String,
+    /// Candidate ref label (`HEAD`).
+    pub candidate_ref: String,
+    /// Configured measured rounds.
+    pub runs: u32,
+    /// Configured warm-up rounds.
+    pub warmup: u32,
+    /// Base median wall time in milliseconds.
+    pub base_median_ms: f64,
+    /// Candidate median wall time in milliseconds.
+    pub cand_median_ms: f64,
+    /// Base interquartile range in milliseconds.
+    pub base_iqr_ms: u64,
+    /// Candidate interquartile range in milliseconds.
+    pub cand_iqr_ms: u64,
+    /// Base/candidate median speedup (1.0 == neutral).
+    pub speedup: f64,
+    /// Speedup in basis points (from the verdict when classifiable).
+    pub speedup_bps: u32,
+    /// Classified verdict (None when timings/command invalid).
+    pub verdict: Option<AbBenchVerdict>,
+    /// Effective improved ratio used.
+    pub improved_ratio: f64,
+    /// Effective regress ratio used.
+    pub regress_ratio: f64,
+    /// E2E weight when declared.
+    pub e2e_weight: Option<f64>,
+    /// Amdahl theoretical E2E speedup when weight present.
+    pub amdahl_e2e_speedup: Option<f64>,
+    /// Speedup gain per 100 net production LOC.
+    pub gain_per_100_prod_loc: Option<f64>,
+    /// Net production LOC used for the ROI check.
+    pub prod_net_loc: i64,
+    /// Per-stage unproven-LOC ceiling.
+    pub max_unproven_prod_loc: Option<i64>,
+    /// Whether this is a low-ROI bloat rejection.
+    pub low_roi_bloat: bool,
+    /// Whether any benchmark subprocess failed.
+    pub command_failed: bool,
+    /// Bounded detail for a command failure.
+    pub command_detail: Option<String>,
+    /// Raw Base A samples (ms).
+    pub base_samples_ms: Vec<u64>,
+    /// Raw Candidate B samples (ms).
+    pub cand_samples_ms: Vec<u64>,
+}
+
+/// Inputs to [`run_paired_ab_stage`].
+pub struct PairedAbRequest<'a> {
+    /// Canonical candidate workspace (Candidate B runs here).
+    pub workspace: &'a Path,
+    /// Benchmark stage id.
+    pub stage_id: &'a str,
+    /// Full argv list (NEVER a shell string).
+    pub cmd: &'a [String],
+    /// Paired configuration.
+    pub cfg: &'a PairedAbConfig,
+    /// Ref to check out for Base A.
+    pub base_ref: &'a str,
+    /// Human label for the base ref (anchor or git base).
+    pub base_ref_label: &'a str,
+    /// Candidate HEAD sha.
+    pub head_sha: &'a str,
+    /// Net production LOC for ROI math.
+    pub prod_net_loc: i64,
+    /// Classified policy (drives the low-ROI gate).
+    pub policy: AbPolicy,
+}
+
+/// One timed subprocess invocation.
+struct RunOutcome {
+    ms: u64,
+    ok: bool,
+    detail: String,
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn run_argv_once(argv: &[String], cwd: &Path) -> RunOutcome {
+    let started = Instant::now();
+    let result = Command::new(&argv[0])
+        .args(&argv[1..])
+        .current_dir(cwd)
+        .output();
+    let ms = started.elapsed().as_millis() as u64;
+    match result {
+        Ok(output) => {
+            let ok = output.status.success();
+            let detail = if ok {
+                String::new()
+            } else {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let tail: String = stderr
+                    .trim()
+                    .chars()
+                    .rev()
+                    .take(400)
+                    .collect::<Vec<_>>()
+                    .iter()
+                    .rev()
+                    .collect();
+                format!(
+                    "exit {:?}: {tail}{}",
+                    output.status.code(),
+                    if stdout.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " [stdout: {}]",
+                            stdout.trim().chars().take(200).collect::<String>()
+                        )
+                    }
+                )
+            };
+            RunOutcome { ms, ok, detail }
+        }
+        Err(err) => RunOutcome {
+            ms,
+            ok: false,
+            detail: format!("spawn failed: {err}"),
+        },
+    }
+}
+
+/// Run one benchmark stage as interleaved paired Base-A/Candidate-B rounds.
+#[allow(clippy::too_many_lines)]
+pub fn run_paired_ab_stage(req: &PairedAbRequest<'_>) -> Result<PairedAbResult, String> {
+    if req.cmd.is_empty() {
+        return Err(format!(
+            "paired benchmark `{}` has an empty cmd",
+            req.stage_id
+        ));
+    }
+    req.cfg.validate()?;
+
+    let guard = WorktreeGuard::create(req.workspace, req.base_ref)?;
+    let base_dir = guard.path().to_path_buf();
+    let cand_dir = req.workspace.to_path_buf();
+
+    let mut command_failed = false;
+    let mut command_detail: Option<String> = None;
+    let mut note_failure = |side: &str, outcome: &RunOutcome| {
+        if !outcome.ok {
+            command_failed = true;
+            let detail = format!("{side}: {}", outcome.detail);
+            command_detail = Some(match command_detail.take() {
+                Some(prev) => format!("{prev}; {detail}"),
+                None => detail,
+            });
+        }
+    };
+
+    // Discarded warm-up pairs.
+    for _ in 0..req.cfg.warmup {
+        let a = run_argv_once(req.cmd, &base_dir);
+        note_failure("base-warmup", &a);
+        let b = run_argv_once(req.cmd, &cand_dir);
+        note_failure("cand-warmup", &b);
+    }
+
+    let mut base_samples = Vec::with_capacity(req.cfg.runs as usize);
+    let mut cand_samples = Vec::with_capacity(req.cfg.runs as usize);
+    for round in 0..req.cfg.runs {
+        // Alternate which side leads to neutralize order/drift bias while the
+        // rounds remain strictly interleaved (A,B,A,B,... or B,A,B,A,...).
+        if round % 2 == 0 {
+            let a = run_argv_once(req.cmd, &base_dir);
+            note_failure("base", &a);
+            base_samples.push(a.ms);
+            let b = run_argv_once(req.cmd, &cand_dir);
+            note_failure("cand", &b);
+            cand_samples.push(b.ms);
+        } else {
+            let b = run_argv_once(req.cmd, &cand_dir);
+            note_failure("cand", &b);
+            cand_samples.push(b.ms);
+            let a = run_argv_once(req.cmd, &base_dir);
+            note_failure("base", &a);
+            base_samples.push(a.ms);
+        }
+    }
+
+    let base_median = median_ms(&base_samples);
+    let cand_median = median_ms(&cand_samples);
+    let speedup = if cand_median > 0.0 {
+        base_median / cand_median
+    } else {
+        0.0
+    };
+    let verdict = AbBenchVerdict::classify(
+        base_median,
+        cand_median,
+        req.cfg.improved_ratio,
+        req.cfg.regress_ratio,
+    );
+    let speedup_bps = verdict.map_or(0, |v| match v {
+        AbBenchVerdict::Improved { speedup_bps }
+        | AbBenchVerdict::NeutralPlateau { speedup_bps }
+        | AbBenchVerdict::Regressed { speedup_bps } => speedup_bps,
+    });
+    let amdahl = req
+        .cfg
+        .e2e_weight
+        .and_then(|w| amdahl_e2e_speedup(w, speedup));
+    let gain = gain_per_100_prod_loc(speedup, req.prod_net_loc);
+    let not_improved = verdict.is_none_or(|v| !matches!(v, AbBenchVerdict::Improved { .. }));
+    let low_roi_bloat = matches!(req.policy, AbPolicy::PairedAbRequired { .. })
+        && req
+            .cfg
+            .max_unproven_prod_loc
+            .is_some_and(|cap| req.prod_net_loc > cap)
+        && not_improved;
+
+    Ok(PairedAbResult {
+        stage_id: req.stage_id.to_string(),
+        base_ref: req.base_ref_label.to_string(),
+        candidate_ref: format!(
+            "HEAD@{}",
+            &req.head_sha.chars().take(10).collect::<String>()
+        ),
+        runs: req.cfg.runs,
+        warmup: req.cfg.warmup,
+        base_median_ms: base_median,
+        cand_median_ms: cand_median,
+        base_iqr_ms: iqr_ms(&base_samples),
+        cand_iqr_ms: iqr_ms(&cand_samples),
+        speedup,
+        speedup_bps,
+        verdict,
+        improved_ratio: req.cfg.improved_ratio,
+        regress_ratio: req.cfg.regress_ratio,
+        e2e_weight: req.cfg.e2e_weight,
+        amdahl_e2e_speedup: amdahl,
+        gain_per_100_prod_loc: gain,
+        prod_net_loc: req.prod_net_loc,
+        max_unproven_prod_loc: req.cfg.max_unproven_prod_loc,
+        low_roi_bloat,
+        command_failed,
+        command_detail,
+        base_samples_ms: base_samples,
+        cand_samples_ms: cand_samples,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Report + scorecard
+// ---------------------------------------------------------------------------
+
+/// One executed pipeline stage summarized for the scorecard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StageLine {
+    /// Stage id.
+    pub id: String,
+    /// Stage kind wire name.
+    pub kind: String,
+    /// Final status code.
+    pub status: String,
+    /// Wall time in milliseconds.
+    pub duration_ms: u64,
+}
+
+/// Amdahl projection for one weighted benchmark plus the chained theory value.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AmdahlSummary {
+    /// Per-stage E2E projections.
+    pub projections: Vec<AmdahlProjection>,
+    /// Product of per-stage theoretical E2E speedups (canonical chain metric).
+    pub chained_e2e_speedup: Option<f64>,
+}
+
+/// One stage's Amdahl projection.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AmdahlProjection {
+    /// Stage id.
+    pub stage_id: String,
+    /// E2E weight.
+    pub e2e_weight: f64,
+    /// Local base/candidate speedup.
+    pub local_speedup: f64,
+    /// Theoretical E2E speedup.
+    pub e2e_speedup: f64,
+}
+
+/// The complete A/B verification report attached to the verify JSON.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AbReport {
+    /// Report schema marker.
+    pub tool: &'static str,
+    /// Report schema version.
+    pub ab_version: u32,
+    /// UTC generation timestamp.
+    pub generated_at: String,
+    /// Base ref label.
+    pub base_ref: String,
+    /// Resolved base SHA.
+    pub base_sha: String,
+    /// Candidate HEAD SHA.
+    pub head_sha: String,
+    /// Overall A/B verdict (`accepted`/`rejected`).
+    pub ab_verdict: String,
+    /// Classified policy ADT.
+    pub ab_policy: AbPolicy,
+    /// Explicit override mode (`auto`/`direct`/`paired`/`meta`).
+    pub override_mode: Option<String>,
+    /// Diff LOC statistics.
+    pub diff_stats: DiffStats,
+    /// Structured violations.
+    pub violations: Vec<AbViolation>,
+    /// Current ladder position.
+    pub stage_progress: GateStageProgress,
+    /// Delta versus `--prev-verdict`.
+    pub progress_delta: Option<ProgressDelta>,
+    /// Amdahl summary when weighted benchmarks ran.
+    pub amdahl_summary: Option<AmdahlSummary>,
+    /// Paired benchmark results.
+    pub benchmarks: Vec<PairedAbResult>,
+    /// Benchmark stage ids skipped on the DirectVerify fast path.
+    pub skipped_benchmarks: Vec<String>,
+    /// Executed non-benchmark pipeline stages.
+    pub executed_stages: Vec<StageLine>,
+    /// Whether large-PR guard was bypassed.
+    pub allow_large_pr: bool,
+}
+
+/// Current UTC timestamp in the canonical `YYYY-MM-DDTHH:MM:SSZ` form.
+#[must_use]
+#[allow(clippy::cast_possible_wrap)]
+pub fn iso_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    // Days since 1970-01-01 → civil date (Howard Hinnant algorithm).
+    let days = (secs / 86_400) as i64;
+    let tod = secs % 86_400;
+    let (hour, min, sec) = (tod / 3600, (tod % 3600) / 60, tod % 60);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+/// Build the Amdahl summary from weighted benchmark results.
+#[must_use]
+pub fn build_amdahl_summary(benchmarks: &[PairedAbResult]) -> Option<AmdahlSummary> {
+    let projections: Vec<AmdahlProjection> = benchmarks
+        .iter()
+        .filter_map(|b| {
+            let weight = b.e2e_weight?;
+            let e2e = b.amdahl_e2e_speedup?;
+            Some(AmdahlProjection {
+                stage_id: b.stage_id.clone(),
+                e2e_weight: weight,
+                local_speedup: b.speedup,
+                e2e_speedup: e2e,
+            })
+        })
+        .collect();
+    if projections.is_empty() {
+        return None;
+    }
+    let chained = projections.iter().map(|p| p.e2e_speedup).product::<f64>();
+    Some(AmdahlSummary {
+        projections,
+        chained_e2e_speedup: Some((chained * 10_000.0).round() / 10_000.0),
+    })
+}
+
+/// Parse a previous verdict/scorecard file into a ladder position.
+///
+/// Accepts both the native shape (`stage_progress.reached` as an object with a
+/// `stage` tag) and the legacy flat shape (`reached` as a snake_case string).
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
+pub fn load_prev_progress(path: &Path) -> Option<GateStageProgress> {
+    let text = fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let sp = value.get("stage_progress").unwrap_or(&value);
+    let rank = sp.get("rank").and_then(serde_json::Value::as_u64)? as u8;
+    let failed_checks = sp
+        .get("failed_checks")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as usize;
+    let reached = match sp.get("reached") {
+        Some(serde_json::Value::String(s)) => GateStage::from_wire(s),
+        Some(obj @ serde_json::Value::Object(_)) => obj
+            .get("stage")
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(|| GateStage::from_rank(rank), GateStage::from_wire),
+        _ => GateStage::from_rank(rank),
+    };
+    Some(GateStageProgress {
+        reached,
+        rank: reached.rank(),
+        failed_checks,
+    })
+}
+
+impl GateStage {
+    /// Map a snake_case wire label to its stage.
+    #[must_use]
+    pub fn from_wire(wire: &str) -> Self {
+        match wire {
+            "contract_hygiene" => Self::ContractHygiene {},
+            "static_audit" => Self::StaticAudit {},
+            "build" => Self::Build {},
+            "scenario" => Self::Scenario {},
+            "benchmark" => Self::Benchmark {},
+            "accepted" => Self::Accepted {},
+            _ => Self::from_rank(0),
+        }
+    }
+}
+
+/// Escape pipe characters and newlines for a GFM table cell.
+fn cell(value: &str) -> String {
+    value
+        .replace('|', "\\|")
+        .replace('\n', " ")
+        .trim()
+        .chars()
+        .take(240)
+        .collect()
+}
+
+fn gfm_table(headers: &[&str], rows: &[Vec<String>]) -> String {
+    let mut out = Vec::with_capacity(rows.len() + 2);
+    out.push(format!("| {} |", headers.join(" | ")));
+    out.push(format!("|{}", "---|".repeat(headers.len())));
+    for row in rows {
+        let cells: Vec<String> = row.iter().map(|c| cell(c)).collect();
+        out.push(format!("| {} |", cells.join(" | ")));
+    }
+    out.join("\n")
+}
+
+fn verdict_badge(accepted: bool) -> &'static str {
+    if accepted {
+        "✅ **ACCEPTED**"
+    } else {
+        "❌ **REJECTED**"
+    }
+}
+
+fn stage_icon(report: &AbReport, stage: GateStage) -> &'static str {
+    let cur = report.stage_progress.rank;
+    let rank = stage.rank();
+    let accepted_stage = GateStage::Accepted {};
+    if report.ab_verdict == "accepted" && stage == accepted_stage {
+        return "✅";
+    }
+    if rank < cur || (report.ab_verdict == "accepted" && rank <= cur) {
+        "✅ pass"
+    } else if rank == cur && report.ab_verdict == "rejected" {
+        "❌ fail"
+    } else if rank == cur {
+        "✅ current"
+    } else {
+        "⏭️ skip"
+    }
+}
+
+/// Render the GitHub Markdown scorecard (always begins with the marker).
+#[allow(clippy::too_many_lines)]
+#[must_use]
+pub fn render_markdown_scorecard(report: &AbReport) -> String {
+    let accepted = report.ab_verdict == "accepted";
+    let mut l: Vec<String> = vec![
+        "<!-- spawn-ab-pr-gate -->".to_string(),
+        String::new(),
+        format!("# Spawn A/B PR Gate — {}", verdict_badge(accepted)),
+        String::new(),
+        format!(
+            "- **Base A:** `{}` @ `{}`",
+            report.base_ref,
+            report.base_sha.chars().take(10).collect::<String>()
+        ),
+        format!(
+            "- **Candidate B:** `HEAD` @ `{}` + working tree",
+            report.head_sha.chars().take(10).collect::<String>()
+        ),
+    ];
+
+    // Verification policy.
+    let reason = match report.ab_policy {
+        AbPolicy::DirectVerify {} => None,
+        AbPolicy::PairedAbRequired { reason } | AbPolicy::MetaAbLocked { reason } => Some(reason),
+    };
+    let reason_suffix = match reason {
+        Some(reason) => format!(" (`{}`)", reason.as_wire()),
+        None => String::new(),
+    };
+    let override_suffix = match &report.override_mode {
+        Some(mode) if mode != "auto" => format!(" · override `{mode}`"),
+        _ => String::new(),
+    };
+    l.push(format!(
+        "- **Verification Policy:** `{}`{reason_suffix}{override_suffix}",
+        report.ab_policy.as_wire()
+    ));
+    match report.ab_policy {
+        AbPolicy::DirectVerify {} => {
+            l.push(
+                "- > DirectVerify — paired A/B benchmark not required (deterministic checks only)."
+                    .to_string(),
+            );
+        }
+        AbPolicy::PairedAbRequired { .. } => {
+            if report.benchmarks.is_empty() {
+                l.push("- > Paired A/B required — provide interleaved Base A vs Candidate B evidence (>=1.05x improved or 0.95–1.05x neutral plateau).".to_string());
+            }
+        }
+        AbPolicy::MetaAbLocked { .. } => {
+            l.push("- > MetaAB locked: frozen calibration conservation + Meta-A/B; verification surface changes are PR-only and never self-merge.".to_string());
+        }
+    }
+
+    if let Some(delta) = report.progress_delta {
+        l.push(format!(
+            "- **Progress delta vs previous round:** {}",
+            delta.badge()
+        ));
+    }
+    l.push(String::new());
+
+    // Stage gradient ladder.
+    l.push("## Stage Gradient Ladder".to_string());
+    l.push(String::new());
+    let ladder = [
+        GateStage::ContractHygiene {},
+        GateStage::StaticAudit {},
+        GateStage::Build {},
+        GateStage::Scenario {},
+        GateStage::Benchmark {},
+        GateStage::Accepted {},
+    ];
+    let rows: Vec<Vec<String>> = ladder
+        .iter()
+        .map(|stage| {
+            vec![
+                stage.label().to_string(),
+                stage.rank().to_string(),
+                stage_icon(report, *stage).to_string(),
+            ]
+        })
+        .collect();
+    l.push(gfm_table(&["Stage", "Rank", "Status"], &rows));
+    l.push(String::new());
+
+    // Base A vs Candidate B summary.
+    let s = &report.diff_stats;
+    let cap = s
+        .max_prod_net_loc
+        .map_or_else(|| "—".to_string(), |c| c.to_string());
+    let executed = if report.executed_stages.is_empty() {
+        "—".to_string()
+    } else {
+        report
+            .executed_stages
+            .iter()
+            .map(|st| format!("`{}`:{}", st.id, st.status))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let summary_rows = vec![
+        vec![
+            "Files / +insert / -delete".to_string(),
+            "—".to_string(),
+            format!("{} / +{} / -{}", s.files_changed, s.insertions, s.deletions),
+        ],
+        vec![
+            "Net LOC".to_string(),
+            "—".to_string(),
+            s.net_loc.to_string(),
+        ],
+        vec![
+            "Production net LOC".to_string(),
+            "—".to_string(),
+            format!("{} (cap {})", s.prod_net_loc, cap),
+        ],
+        vec![
+            "Test/non-prod net LOC".to_string(),
+            "—".to_string(),
+            s.test_net_loc.to_string(),
+        ],
+        vec!["Executed stages".to_string(), "—".to_string(), executed],
+        vec![
+            "Skipped paired benchmarks".to_string(),
+            "—".to_string(),
+            if report.skipped_benchmarks.is_empty() {
+                "none".to_string()
+            } else {
+                report.skipped_benchmarks.join(", ")
+            },
+        ],
+    ];
+    l.push("## Base (A) vs Candidate (B)".to_string());
+    l.push(String::new());
+    l.push(gfm_table(
+        &["Signal", "Base A", "Candidate B"],
+        &summary_rows,
+    ));
+    l.push(String::new());
+
+    // Paired benchmark + Amdahl table.
+    if !report.benchmarks.is_empty() {
+        l.push("## Paired A/B Benchmark".to_string());
+        l.push(String::new());
+        let rows: Vec<Vec<String>> = report
+            .benchmarks
+            .iter()
+            .map(|b| {
+                let verdict = b
+                    .verdict
+                    .map_or_else(|| "ERROR".to_string(), |v| v.as_wire().to_uppercase());
+                let amdahl = b
+                    .amdahl_e2e_speedup
+                    .map_or_else(|| "—".to_string(), |x| format!("{x:.4}x"));
+                let gain = b
+                    .gain_per_100_prod_loc
+                    .map_or_else(|| "—".to_string(), |x| format!("{x:.4}"));
+                vec![
+                    format!("`{}`", b.stage_id),
+                    format!("{:.1} ms (IQR {})", b.base_median_ms, b.base_iqr_ms),
+                    format!("{:.1} ms (IQR {})", b.cand_median_ms, b.cand_iqr_ms),
+                    format!("{:.3}x ({})", b.speedup, b.speedup_bps),
+                    amdahl,
+                    gain,
+                    verdict,
+                ]
+            })
+            .collect();
+        l.push(gfm_table(
+            &[
+                "Stage",
+                "Base A median",
+                "Candidate B median",
+                "Speedup (bps)",
+                "Amdahl E2E",
+                "Gain/100 prod LOC",
+                "Verdict",
+            ],
+            &rows,
+        ));
+        l.push(String::new());
+        if let Some(summary) = &report.amdahl_summary
+            && let Some(chain) = summary.chained_e2e_speedup
+        {
+            l.push(format!(
+                "- **Amdahl theoretical chained E2E speedup:** {chain:.4}x"
+            ));
+            l.push(String::new());
+        }
+    }
+
+    // Violations.
+    if !report.violations.is_empty() {
+        l.push("## Structured Violations".to_string());
+        l.push(String::new());
+        let rows: Vec<Vec<String>> = report
+            .violations
+            .iter()
+            .map(|v| {
+                vec![
+                    v.stage.clone(),
+                    format!("`{}`", v.rule),
+                    v.path.clone(),
+                    v.detail.clone(),
+                ]
+            })
+            .collect();
+        l.push(gfm_table(&["Stage", "Rule", "Path", "Detail"], &rows));
+        l.push(String::new());
+    }
+
+    l.join("\n").trim_end().to_string() + "\n"
+}
+
+// ---------------------------------------------------------------------------
+// JSON merge + atomic write
+// ---------------------------------------------------------------------------
+
+/// Insert the A/B report fields into the verify JSON object at top level.
+pub fn merge_report_into_json(value: &mut serde_json::Value, report: &AbReport) {
+    let Some(map) = value.as_object_mut() else {
+        return;
+    };
+    map.insert(
+        "ab_verdict".to_string(),
+        serde_json::json!(report.ab_verdict),
+    );
+    map.insert(
+        "ab_policy".to_string(),
+        serde_json::to_value(report.ab_policy).unwrap_or(serde_json::Value::Null),
+    );
+    if let Some(mode) = &report.override_mode {
+        map.insert("ab_policy_override".to_string(), serde_json::json!(mode));
+    }
+    map.insert(
+        "diff_stats".to_string(),
+        serde_json::to_value(&report.diff_stats).unwrap_or(serde_json::Value::Null),
+    );
+    map.insert(
+        "violations".to_string(),
+        serde_json::to_value(&report.violations).unwrap_or(serde_json::Value::Null),
+    );
+    map.insert(
+        "stage_progress".to_string(),
+        serde_json::to_value(report.stage_progress).unwrap_or(serde_json::Value::Null),
+    );
+    map.insert(
+        "progress_delta".to_string(),
+        match report.progress_delta {
+            Some(delta) => serde_json::Value::String(delta.as_wire().to_string()),
+            None => serde_json::Value::Null,
+        },
+    );
+    map.insert(
+        "amdahl_summary".to_string(),
+        serde_json::to_value(&report.amdahl_summary).unwrap_or(serde_json::Value::Null),
+    );
+    map.insert(
+        "benchmarks".to_string(),
+        serde_json::to_value(&report.benchmarks).unwrap_or(serde_json::Value::Null),
+    );
+    map.insert(
+        "skipped_benchmarks".to_string(),
+        serde_json::to_value(&report.skipped_benchmarks).unwrap_or(serde_json::Value::Null),
+    );
+}
+
+/// Minimal rejected verify scaffold used when AB preflight stops before the
+/// pipeline runs (so `--json`/`--verdict-out` remain well-formed verdicts).
+#[must_use]
+pub fn rejected_scaffold(name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "schema_version": 1,
+        "kind": "spawn_gate_pipeline_run",
+        "name": name,
+        "version": 1,
+        "overall": "rejected",
+        "counts": {
+            "total": 0, "accepted": 0, "flaked": 0, "rejected": 0,
+            "main_red": 0, "metric_regression": 0, "cannot_judge": 0,
+            "skipped_unchanged": 0, "skipped_dependency": 0
+        },
+        "stages": [],
+        "metrics": [],
+        "topo_order": [],
+        "floor_enforcement": [],
+        "duration_ms": 0
+    })
+}
+
+/// Atomically write UTF-8 text (temp file + rename + fsync).
+pub fn write_text_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("scorecard");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp = dir.join(format!(".{file_name}.tmp-{}-{nanos}", std::process::id()));
+    {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Unit calibration (deterministic math / classification / wire conservation)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::de::DeserializeOwned;
+    use serde_json::json;
+
+    fn deny_bogus<T: Serialize + DeserializeOwned>(value: T) {
+        let mut v = serde_json::to_value(value).unwrap();
+        v.as_object_mut().unwrap().insert("bogus".into(), json!(1));
+        assert!(serde_json::from_value::<T>(v).is_err());
+    }
+
+    #[test]
+    fn verdict_boundaries_match_bps_contract() {
+        use AbBenchVerdict::*;
+        assert_eq!(
+            AbBenchVerdict::classify(105.0, 100.0, 1.05, 0.95),
+            Some(Improved { speedup_bps: 10500 })
+        );
+        assert_eq!(
+            AbBenchVerdict::classify(100.0, 100.0, 1.05, 0.95),
+            Some(NeutralPlateau { speedup_bps: 10000 })
+        );
+        assert_eq!(
+            AbBenchVerdict::classify(95.0, 100.0, 1.05, 0.95),
+            Some(NeutralPlateau { speedup_bps: 9500 })
+        );
+        assert_eq!(
+            AbBenchVerdict::classify(94.0, 100.0, 1.05, 0.95),
+            Some(Regressed { speedup_bps: 9400 })
+        );
+        for (base, cand) in [
+            (f64::NAN, 1.0),
+            (1.0, f64::INFINITY),
+            (0.0, 1.0),
+            (1.0, 0.0),
+            (-1.0, 1.0),
+            (1.0, -2.0),
+        ] {
+            assert_eq!(AbBenchVerdict::classify(base, cand, 1.05, 0.95), None);
+        }
+    }
+
+    #[test]
+    fn custom_ratios_are_honoured() {
+        // 1.20 improved threshold; 0.80 regress threshold.
+        let v = AbBenchVerdict::classify(1.25, 1.0, 1.20, 0.80);
+        assert!(matches!(
+            v,
+            Some(AbBenchVerdict::Improved { speedup_bps: 12500 })
+        ));
+        let v = AbBenchVerdict::classify(0.90, 1.0, 1.20, 0.80);
+        assert!(matches!(
+            v,
+            Some(AbBenchVerdict::NeutralPlateau { speedup_bps: 9000 })
+        ));
+        let v = AbBenchVerdict::classify(0.70, 1.0, 1.20, 0.80);
+        assert!(matches!(
+            v,
+            Some(AbBenchVerdict::Regressed { speedup_bps: 7000 })
+        ));
+    }
+
+    #[test]
+    fn stage_ranks_and_delta_cells() {
+        assert_eq!(GateStage::ContractHygiene {}.rank(), 10);
+        assert_eq!(GateStage::StaticAudit {}.rank(), 20);
+        assert_eq!(GateStage::Build {}.rank(), 30);
+        assert_eq!(GateStage::Scenario {}.rank(), 50);
+        assert_eq!(GateStage::Benchmark {}.rank(), 60);
+        assert_eq!(GateStage::Accepted {}.rank(), 100);
+        let p = |stage: GateStage, n: usize| GateStageProgress::new(stage, n);
+        assert_eq!(
+            p(GateStage::Build {}, 0).compare(p(GateStage::ContractHygiene {}, 0)),
+            ProgressDelta::Advanced {}
+        );
+        assert_eq!(
+            p(GateStage::ContractHygiene {}, 0).compare(p(GateStage::Build {}, 0)),
+            ProgressDelta::Regressed {}
+        );
+        assert_eq!(
+            p(GateStage::Build {}, 1).compare(p(GateStage::Build {}, 2)),
+            ProgressDelta::Advanced {}
+        );
+        assert_eq!(
+            p(GateStage::Build {}, 2).compare(p(GateStage::Build {}, 1)),
+            ProgressDelta::Regressed {}
+        );
+        assert_eq!(
+            p(GateStage::Build {}, 1).compare(p(GateStage::Build {}, 1)),
+            ProgressDelta::Stalled {}
+        );
+    }
+
+    #[test]
+    fn amdahl_formula_and_gain() {
+        let am = amdahl_e2e_speedup(0.5, 2.0).expect("finite");
+        assert!((am - 1.333_333_333).abs() < 1e-6);
+        assert!((amdahl_e2e_speedup(1.0, 2.0).unwrap() - 2.0).abs() < 1e-9);
+        assert!((amdahl_e2e_speedup(0.0, 2.0).unwrap() - 1.0).abs() < 1e-9);
+        assert_eq!(amdahl_e2e_speedup(1.5, 2.0), None);
+        // 2x speedup over 200 prod LOC => (2-1)*100/200 = 0.5 gain per 100 LOC.
+        assert_eq!(gain_per_100_prod_loc(2.0, 200), Some(0.5));
+        assert_eq!(gain_per_100_prod_loc(2.0, 0), None);
+    }
+
+    #[test]
+    fn policy_precedence_and_overrides() {
+        let cfg = AbPolicyConfig {
+            meta_paths: vec!["gate.toml".into(), "framework/ab.rs".into()],
+            paired_paths: vec!["crates/hot/**".into()],
+            ..AbPolicyConfig::default()
+        };
+        assert_eq!(
+            classify_ab_policy(&cfg, &["feat: x".into()], &["gate.toml".into()], None).unwrap(),
+            AbPolicy::MetaAbLocked {
+                reason: AbReason::MetaVerificationSurface {}
+            }
+        );
+        assert_eq!(
+            classify_ab_policy(&cfg, &["perf: faster".into()], &["src/a.rs".into()], None).unwrap(),
+            AbPolicy::PairedAbRequired {
+                reason: AbReason::PerformanceOrTuningClaim {}
+            }
+        );
+        assert_eq!(
+            classify_ab_policy(&cfg, &["fix(perf): x".into()], &["src/a.rs".into()], None).unwrap(),
+            AbPolicy::DirectVerify {}
+        );
+        assert_eq!(
+            classify_ab_policy(&cfg, &["rework".into()], &["crates/hot/x.rs".into()], None)
+                .unwrap(),
+            AbPolicy::PairedAbRequired {
+                reason: AbReason::PolicyOrHotPathRefactor {}
+            }
+        );
+        assert_eq!(
+            classify_ab_policy(
+                &cfg,
+                &["fix(hot): oob".into()],
+                &["crates/hot/x.rs".into()],
+                None
+            )
+            .unwrap(),
+            AbPolicy::DirectVerify {}
+        );
+        assert_eq!(
+            classify_ab_policy(&cfg, &["feat: w".into()], &["src/x.rs".into()], None).unwrap(),
+            AbPolicy::DirectVerify {}
+        );
+        assert_eq!(
+            classify_ab_policy(&cfg, &[], &[], Some("meta")).unwrap(),
+            AbPolicy::MetaAbLocked {
+                reason: AbReason::ManualOverride {}
+            }
+        );
+        assert!(classify_ab_policy(&cfg, &[], &[], Some("bogus")).is_err());
+    }
+
+    #[test]
+    fn wire_tags_and_deny_unknown() {
+        assert_eq!(
+            serde_json::to_value(AbPolicy::DirectVerify {}).unwrap(),
+            json!({"policy":"direct_verify"})
+        );
+        assert_eq!(
+            serde_json::to_value(AbPolicy::PairedAbRequired {
+                reason: AbReason::PerformanceOrTuningClaim {}
+            })
+            .unwrap(),
+            json!({"policy":"paired_ab_required","reason":{"reason":"performance_or_tuning_claim"}})
+        );
+        deny_bogus(AbPolicy::DirectVerify {});
+        deny_bogus(GateStage::Benchmark {});
+        deny_bogus(ProgressDelta::Advanced {});
+        deny_bogus(AbBenchVerdict::Improved { speedup_bps: 10500 });
+    }
+
+    #[test]
+    fn paired_config_defaults_and_validation() {
+        let cfg = PairedAbConfig::default();
+        assert_eq!(cfg.runs, 5);
+        assert_eq!(cfg.warmup, 1);
+        assert!((cfg.improved_ratio - 1.05).abs() < 1e-12);
+        assert!((cfg.regress_ratio - 0.95).abs() < 1e-12);
+        assert!(cfg.validate().is_ok());
+        let bad = PairedAbConfig {
+            runs: 0,
+            ..PairedAbConfig::default()
+        };
+        assert!(bad.validate().is_err());
+        let bad = PairedAbConfig {
+            anchor: Some("-x".into()),
+            ..PairedAbConfig::default()
+        };
+        assert!(bad.validate().is_err());
+        let ok = PairedAbConfig {
+            anchor: Some("perf-anchor".into()),
+            ..PairedAbConfig::default()
+        };
+        assert!(ok.validate().is_ok());
+    }
+}

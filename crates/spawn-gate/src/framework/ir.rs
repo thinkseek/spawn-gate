@@ -20,6 +20,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use super::ab::{AbPolicyConfig, PairedAbConfig};
+
 /// The only accepted pipeline schema version.
 pub const PIPELINE_SCHEMA_VERSION: u64 = 1;
 
@@ -504,6 +506,9 @@ pub struct StageDefIr {
     pub action: StageActionIr,
     /// Inline policy combinators evaluated for this stage.
     pub policy: Vec<PolicyCombinatorIr>,
+    /// Optional native paired A/B configuration (benchmark `cmd` stages only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_ab: Option<PairedAbConfig>,
 }
 
 /// The complete validated Gate Pipeline IR v1 document.
@@ -526,6 +531,9 @@ pub struct GatePipelineIr {
     pub stages: Vec<StageDefIr>,
     /// Canonical topological stage order.
     pub topo_order: Vec<String>,
+    /// Optional declarative A/B verification policy (`[ab_policy]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ab_policy: Option<AbPolicyConfig>,
 }
 
 // ---------------------------------------------------------------------------

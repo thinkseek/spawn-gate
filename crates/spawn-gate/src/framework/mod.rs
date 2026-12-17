@@ -15,12 +15,23 @@
 //! library code; only this facade touches the process environment and the
 //! filesystem boundary.
 
+pub mod ab;
 pub mod dag;
 pub mod ir;
 pub mod manifest;
 pub mod plugin;
 pub mod policy;
 pub mod trust;
+
+pub use ab::{
+    AbBenchVerdict, AbPolicy, AbPolicyConfig, AbReason, AbReport, AbViolation, AmdahlProjection,
+    AmdahlSummary, DiffStats, GateStage, GateStageProgress, PairedAbConfig, PairedAbRequest,
+    PairedAbResult, ProgressDelta, StageLine, build_amdahl_summary, check_commit_hygiene,
+    classify_ab_policy, collect_commit_subjects, compute_diff_stats, gain_per_100_prod_loc,
+    iso_now, load_prev_progress, median_ms, merge_report_into_json, rejected_scaffold,
+    render_markdown_scorecard, resolve_ref_sha, run_paired_ab_stage, validate_git_ref,
+    write_text_atomic,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -541,7 +552,9 @@ const VERIFY_HELP: &str = "Usage:
 [--git-base <ref> | --changed <file> | --changed-nul <file> | --all] \
 [--workspace <dir>] [--plugin-dir <dir>] [--only <id1,id2>] \
 [--trust-floor <file>] [--baseline-metrics <file>] \
-[--verdict-out <file>] [--dry-run] [--json]
+[--verdict-out <file>] [--md-out <file>] [--prev-verdict <file>] \
+[--ab-policy <auto|direct|paired|meta>] [--allow-large-pr] \
+[--reconcile-e2e] [--dry-run] [--json]
 
   --manifest <file>  declarative TOML manifest (default: <workspace>/gate.toml)
   --profile <name>   select a profile (default: manifest default_profile, or all)
@@ -552,6 +565,11 @@ const VERIFY_HELP: &str = "Usage:
   --only <id1,id2>   run specific stage ids plus their transitive dependencies
   --dry-run          print wave-by-wave execution plan without running stages
   --json             emit structured JSON plan/outcome on stdout
+  --md-out <file>    write the GitHub Markdown A/B scorecard atomically (even on reject)
+  --prev-verdict <f> prior verify/scorecard JSON for the progress delta
+  --ab-policy <m>    override auto classification (auto|direct|paired|meta)
+  --allow-large-pr   bypass the hard prod-LOC bloat ceiling
+  --reconcile-e2e    use each benchmark's `anchor` ref as Base A for E2E reconcile
 
 Exit codes: 0 passed; 1 rejected/failed; 2 usage/manifest/parse error;
 3 verdict write failure; 6 cannot-judge.";
@@ -568,6 +586,7 @@ enum VerifyChangedSource {
 }
 
 #[derive(Debug, Default)]
+#[allow(clippy::struct_excessive_bools)]
 struct VerifyCliOpts {
     manifest: Option<PathBuf>,
     profile: Option<String>,
@@ -578,6 +597,11 @@ struct VerifyCliOpts {
     trust_floor: Option<PathBuf>,
     baseline_metrics: Option<PathBuf>,
     verdict_out: Option<PathBuf>,
+    md_out: Option<PathBuf>,
+    prev_verdict: Option<PathBuf>,
+    ab_policy: Option<String>,
+    allow_large_pr: bool,
+    reconcile_e2e: bool,
     dry_run: bool,
     json: bool,
 }
@@ -596,6 +620,7 @@ fn set_changed_source(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_verify_args(args: &[String]) -> Result<VerifyCliOpts, String> {
     const VALUE_FLAGS: &[&str] = &[
         "--manifest",
@@ -609,6 +634,9 @@ fn parse_verify_args(args: &[String]) -> Result<VerifyCliOpts, String> {
         "--trust-floor",
         "--baseline-metrics",
         "--verdict-out",
+        "--md-out",
+        "--prev-verdict",
+        "--ab-policy",
     ];
 
     let mut opts = VerifyCliOpts::default();
@@ -621,7 +649,7 @@ fn parse_verify_args(args: &[String]) -> Result<VerifyCliOpts, String> {
         };
         match flag {
             "--help" | "-h" => return Err("__help__".to_string()),
-            "--all" | "--dry-run" | "--json" => {
+            "--all" | "--dry-run" | "--json" | "--allow-large-pr" | "--reconcile-e2e" => {
                 if inline.is_some() {
                     return Err(format!("{flag} does not take a value"));
                 }
@@ -631,6 +659,8 @@ fn parse_verify_args(args: &[String]) -> Result<VerifyCliOpts, String> {
                     }
                     "--dry-run" => opts.dry_run = true,
                     "--json" => opts.json = true,
+                    "--allow-large-pr" => opts.allow_large_pr = true,
+                    "--reconcile-e2e" => opts.reconcile_e2e = true,
                     _ => unreachable!(),
                 }
                 idx += 1;
@@ -686,6 +716,16 @@ fn parse_verify_args(args: &[String]) -> Result<VerifyCliOpts, String> {
             "--trust-floor" => opts.trust_floor = Some(PathBuf::from(value)),
             "--baseline-metrics" => opts.baseline_metrics = Some(PathBuf::from(value)),
             "--verdict-out" => opts.verdict_out = Some(PathBuf::from(value)),
+            "--md-out" => opts.md_out = Some(PathBuf::from(value)),
+            "--prev-verdict" => opts.prev_verdict = Some(PathBuf::from(value)),
+            "--ab-policy" => {
+                if !matches!(value.as_str(), "auto" | "direct" | "paired" | "meta") {
+                    return Err(format!(
+                        "--ab-policy must be one of auto|direct|paired|meta (got `{value}`)"
+                    ));
+                }
+                opts.ab_policy = Some(value);
+            }
             _ => unreachable!("VALUE_FLAGS gate above"),
         }
         idx += 1;
@@ -899,6 +939,348 @@ fn print_verify_ledger(ir: &GatePipelineIr, outcome: &PipelineRunOutcome) {
     }
 }
 
+/// Emit the A/B Markdown scorecard (always, even on rejection) plus the
+/// merged JSON / verdict-out when requested.
+fn emit_ab_outputs(
+    opts: &VerifyCliOpts,
+    report: &AbReport,
+    outcome: Option<&PipelineRunOutcome>,
+    name: &str,
+) -> Result<(), String> {
+    if let Some(md_path) = &opts.md_out {
+        let markdown = render_markdown_scorecard(report);
+        write_text_atomic(md_path, &markdown)
+            .map_err(|err| format!("write --md-out {}: {err}", md_path.display()))?;
+    }
+    if opts.json || opts.verdict_out.is_some() {
+        let mut value = match outcome {
+            Some(outcome) => {
+                serde_json::to_value(outcome).map_err(|err| format!("serialize outcome: {err}"))?
+            }
+            None => rejected_scaffold(name),
+        };
+        merge_report_into_json(&mut value, report);
+        let json = serde_json::to_string_pretty(&value)
+            .map_err(|err| format!("serialize A/B report: {err}"))?;
+        if opts.json {
+            println!("{json}");
+        }
+        if let Some(verdict_path) = &opts.verdict_out
+            && let Err(err) = write_verdict_atomic(verdict_path, &json)
+        {
+            return Err(format!(
+                "write --verdict-out {}: {err}",
+                verdict_path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Build the canonical [`AbReport`] from the gathered A/B state.
+#[allow(clippy::too_many_arguments)]
+fn build_ab_report(
+    opts: &VerifyCliOpts,
+    base_ref: &str,
+    base_sha: &str,
+    head_sha: &str,
+    policy: AbPolicy,
+    stats: DiffStats,
+    violations: Vec<AbViolation>,
+    progress: GateStageProgress,
+    benchmarks: Vec<PairedAbResult>,
+    skipped_benchmarks: Vec<String>,
+    executed_stages: Vec<StageLine>,
+) -> AbReport {
+    let delta = opts
+        .prev_verdict
+        .as_deref()
+        .and_then(load_prev_progress)
+        .map(|prev| progress.compare(prev));
+    let amdahl_summary = build_amdahl_summary(&benchmarks);
+    let rejected = progress.rank < GateStage::Accepted {}.rank();
+    AbReport {
+        tool: "spawn-gate-ab",
+        ab_version: 1,
+        generated_at: iso_now(),
+        base_ref: base_ref.to_string(),
+        base_sha: base_sha.to_string(),
+        head_sha: head_sha.to_string(),
+        ab_verdict: if rejected { "rejected" } else { "accepted" }.to_string(),
+        ab_policy: policy,
+        override_mode: opts.ab_policy.clone(),
+        diff_stats: stats,
+        violations,
+        stage_progress: progress,
+        progress_delta: delta,
+        amdahl_summary,
+        benchmarks,
+        skipped_benchmarks,
+        executed_stages,
+        allow_large_pr: opts.allow_large_pr,
+    }
+}
+
+/// State gathered by the A/B preflight and consumed after the DAG run.
+struct AbCtx {
+    base: String,
+    base_sha: String,
+    head_sha: String,
+    policy: AbPolicy,
+    stats: DiffStats,
+}
+
+/// Whether a stage record represents a hard verification failure.
+fn is_failed_stage(record: &StageRecord) -> bool {
+    matches!(
+        record.status,
+        StageStatus::Rejected
+            | StageStatus::MainRed
+            | StageStatus::MetricRegression
+            | StageStatus::CannotJudge
+    )
+}
+
+/// Map the first failed pipeline stage to its gradient rung and count the bad
+/// stage records (rejected / main-red / metric-regression / cannot-judge).
+fn pipeline_failure_progress(outcome: &PipelineRunOutcome) -> GateStageProgress {
+    let failed = outcome.stages.iter().filter(|s| is_failed_stage(s)).count();
+    let stage = outcome
+        .stages
+        .iter()
+        .find(|s| is_failed_stage(s))
+        .map_or(GateStage::Scenario {}, |s| {
+            GateStage::from_stage_kind(&s.kind)
+        });
+    GateStageProgress::new(stage, failed.max(1))
+}
+
+/// Convert failed pipeline stage records into structured A/B violations.
+fn pipeline_violations(outcome: &PipelineRunOutcome) -> Vec<AbViolation> {
+    outcome
+        .stages
+        .iter()
+        .filter(|s| is_failed_stage(s))
+        .map(|s| {
+            let detail = s
+                .reason
+                .clone()
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| format!("stage status {}", s.status.code()));
+            AbViolation::new(
+                GateStage::from_stage_kind(&s.kind).as_wire(),
+                "pipeline-stage-failed",
+                s.id.clone(),
+                detail,
+                None,
+            )
+        })
+        .collect()
+}
+
+/// Run the interleaved paired benchmarks, merge pipeline + A/B failures into
+/// the scorecard/JSON, and map the final exit code.
+#[allow(clippy::too_many_lines)]
+fn run_ab_phase(
+    opts: &VerifyCliOpts,
+    workspace: &Path,
+    full_ir: &GatePipelineIr,
+    ctx: &AbCtx,
+    outcome: &PipelineRunOutcome,
+    managed_ids: &BTreeSet<String>,
+) -> ExitCode {
+    // Explicit user intent (`--only`, `--reconcile-e2e`, or `--all`) forces the
+    // paired benchmark even on the DirectVerify fast path. `--all` is mutually
+    // exclusive with `--git-base` at parse time but is honored for completeness.
+    let force_bench = !opts.only.is_empty()
+        || opts.reconcile_e2e
+        || matches!(opts.changed_source, VerifyChangedSource::All);
+
+    let mut benchmarks: Vec<PairedAbResult> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    let mut bench_violations: Vec<AbViolation> = Vec::new();
+
+    for stage in &full_ir.stages {
+        let Some(paired) = &stage.paired_ab else {
+            continue;
+        };
+        if !managed_ids.contains(&stage.id) {
+            // Kept in the ordinary DAG because an external stage depends on it.
+            continue;
+        }
+        let should_run = ctx.policy.requires_paired() || force_bench;
+        if !should_run {
+            skipped.push(stage.id.clone());
+            eprintln!(
+                "verify: A/B DirectVerify fast path: skipping paired benchmark `{}`",
+                stage.id
+            );
+            continue;
+        }
+        let StageActionIr::Command { argv } = &stage.action else {
+            bench_violations.push(AbViolation::new(
+                "benchmark",
+                "bench-action-invalid",
+                stage.id.clone(),
+                "paired_ab requires a cmd action",
+                None,
+            ));
+            continue;
+        };
+
+        let (base_ref, base_label) = if opts.reconcile_e2e {
+            let anchor = paired.anchor.clone().unwrap_or_else(|| ctx.base.clone());
+            (anchor.clone(), anchor)
+        } else {
+            (ctx.base.clone(), ctx.base.clone())
+        };
+        let request = PairedAbRequest {
+            workspace,
+            stage_id: &stage.id,
+            cmd: argv,
+            cfg: paired,
+            base_ref: &base_ref,
+            base_ref_label: &base_label,
+            head_sha: &ctx.head_sha,
+            prod_net_loc: ctx.stats.prod_net_loc,
+            policy: ctx.policy,
+        };
+        match run_paired_ab_stage(&request) {
+            Ok(result) => {
+                if result.command_failed {
+                    bench_violations.push(AbViolation::new(
+                        "benchmark",
+                        "bench-command-failed",
+                        stage.id.clone(),
+                        result
+                            .command_detail
+                            .clone()
+                            .unwrap_or_else(|| "benchmark command failed".to_string()),
+                        None,
+                    ));
+                }
+                if let Some(AbBenchVerdict::Regressed { speedup_bps }) = result.verdict {
+                    bench_violations.push(AbViolation::new(
+                        "benchmark",
+                        "bench-regression",
+                        stage.id.clone(),
+                        format!(
+                            "speedup {:.3}x ({speedup_bps} bps) below regress ratio {:.2}",
+                            result.speedup, paired.regress_ratio
+                        ),
+                        None,
+                    ));
+                }
+                if result.low_roi_bloat {
+                    bench_violations.push(AbViolation::new(
+                        "benchmark",
+                        "low-roi-bloat",
+                        stage.id.clone(),
+                        format!(
+                            "paired policy with {} net prod LOC > {} and verdict not improved",
+                            result.prod_net_loc,
+                            result
+                                .max_unproven_prod_loc
+                                .map_or_else(|| "?".to_string(), |cap| cap.to_string())
+                        ),
+                        None,
+                    ));
+                }
+                eprintln!(
+                    "verify: paired A/B `{}`: base {:.1}ms vs cand {:.1}ms -> {:.3}x {:?}",
+                    stage.id,
+                    result.base_median_ms,
+                    result.cand_median_ms,
+                    result.speedup,
+                    result.verdict
+                );
+                benchmarks.push(result);
+            }
+            Err(message) => {
+                eprintln!("verify: paired A/B `{}` failed: {message}", stage.id);
+                bench_violations.push(AbViolation::new(
+                    "benchmark",
+                    "bench-infra-error",
+                    stage.id.clone(),
+                    message,
+                    None,
+                ));
+            }
+        }
+    }
+
+    let mut violations = pipeline_violations(outcome);
+    violations.extend(bench_violations);
+    let bench_rejected = violations.iter().any(|v| v.stage == "benchmark");
+
+    let pipeline_progress = pipeline_failure_progress(outcome);
+    let progress = if outcome.overall == PipelineOverall::Rejected {
+        let mut progress = pipeline_progress;
+        if bench_rejected {
+            let bench_count = violations.iter().filter(|v| v.stage == "benchmark").count();
+            let bench_progress = GateStageProgress::new(GateStage::Benchmark {}, bench_count);
+            if bench_progress.rank < progress.rank {
+                progress = bench_progress;
+            }
+        }
+        progress
+    } else if bench_rejected {
+        let bench_count = violations.iter().filter(|v| v.stage == "benchmark").count();
+        GateStageProgress::new(GateStage::Benchmark {}, bench_count)
+    } else if outcome.overall == PipelineOverall::CannotJudge {
+        pipeline_progress
+    } else {
+        GateStageProgress::accepted()
+    };
+
+    let executed_stages: Vec<StageLine> = outcome
+        .stages
+        .iter()
+        .map(|record| StageLine {
+            id: record.id.clone(),
+            kind: record.kind.clone(),
+            status: record.status.code().to_string(),
+            duration_ms: record.duration_ms,
+        })
+        .collect();
+
+    let report = build_ab_report(
+        opts,
+        &ctx.base,
+        &ctx.base_sha,
+        &ctx.head_sha,
+        ctx.policy,
+        ctx.stats.clone(),
+        violations,
+        progress,
+        benchmarks,
+        skipped,
+        executed_stages,
+    );
+
+    if let Err(message) = emit_ab_outputs(opts, &report, Some(outcome), &full_ir.name) {
+        eprintln!("verify: {message}");
+        return ExitCode::from(3);
+    }
+
+    eprintln!(
+        "verify: A/B {} reached={} rank={} failed_checks={} delta={:?}",
+        report.ab_verdict,
+        report.stage_progress.reached.as_wire(),
+        report.stage_progress.rank,
+        report.stage_progress.failed_checks,
+        report.progress_delta.map(ProgressDelta::as_wire)
+    );
+
+    if outcome.overall == PipelineOverall::Rejected || bench_rejected {
+        ExitCode::from(1)
+    } else if outcome.overall == PipelineOverall::CannotJudge {
+        ExitCode::from(6)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 /// `spawn-gate verify`: compile `gate.toml`, optionally compute changed paths
 /// from `--git-base`, and print a dry-run plan or execute the DAG with a crisp
 /// human-readable ledger on `stderr` (and optional `--json` on `stdout`).
@@ -998,7 +1380,155 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    if let Err(preflight) = preflight_pipeline(&ir, &effective.floor, changed_provided) {
+    // --- Native A/B verification (additive; requires [ab_policy] + --git-base) ---
+    let ab_base = match &opts.changed_source {
+        VerifyChangedSource::GitBase(base) => Some(base.clone()),
+        _ => None,
+    };
+    let ab_active = ir.ab_policy.is_some() && ab_base.is_some();
+    let mut ab_ctx: Option<AbCtx> = None;
+    // Paired-benchmark stages removed from the ordinary DAG (driven by the
+    // interleaved paired runner instead).
+    let mut ab_managed_ids: BTreeSet<String> = BTreeSet::new();
+
+    if ab_active {
+        let cfg = ir.ab_policy.clone().expect("ab_active implies Some");
+        let base = ab_base.as_deref().expect("ab_active implies a base ref");
+        let override_mode = opts.ab_policy.as_deref().filter(|mode| *mode != "auto");
+
+        let base_sha = match resolve_ref_sha(&workspace, base) {
+            Ok(sha) => sha,
+            Err(message) => {
+                eprintln!("verify: {message}");
+                return ExitCode::from(2);
+            }
+        };
+        let head_sha = resolve_ref_sha(&workspace, "HEAD").unwrap_or_default();
+        let subjects = collect_commit_subjects(&workspace, base);
+        let policy = match classify_ab_policy(&cfg, &subjects, &changed, override_mode) {
+            Ok(policy) => policy,
+            Err(message) => {
+                eprintln!("verify: {message}");
+                return ExitCode::from(2);
+            }
+        };
+        let stats = match compute_diff_stats(&workspace, base, &cfg) {
+            Ok(stats) => stats,
+            Err(message) => {
+                eprintln!("verify: {message}");
+                return ExitCode::from(2);
+            }
+        };
+
+        // L1 commit hygiene (rank 10) hard stop.
+        let hygiene = if cfg.check_commit_hygiene {
+            check_commit_hygiene(&workspace, base)
+        } else {
+            Vec::new()
+        };
+        if !hygiene.is_empty() {
+            let progress = GateStageProgress::new(GateStage::ContractHygiene {}, hygiene.len());
+            let report = build_ab_report(
+                &opts,
+                base,
+                &base_sha,
+                &head_sha,
+                policy,
+                stats,
+                hygiene,
+                progress,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            );
+            if let Err(message) = emit_ab_outputs(&opts, &report, None, &ir.name) {
+                eprintln!("verify: {message}");
+                return ExitCode::from(3);
+            }
+            eprintln!(
+                "verify: A/B rejected at contract_hygiene ({} violation(s))",
+                progress.failed_checks
+            );
+            return ExitCode::from(1);
+        }
+
+        // L1.5 hard production-LOC bloat guard (rank 20).
+        if let Some(cap) = cfg.max_prod_net_loc
+            && !opts.allow_large_pr
+            && stats.prod_net_loc > cap
+        {
+            let violation = AbViolation::new(
+                "static_audit",
+                "prod-bloat-exceeded",
+                String::new(),
+                format!(
+                    "prod_net_loc={} exceeds max_prod_net_loc={cap} (non-prod globs excluded; \
+                     --allow-large-pr authorizes a large PR)",
+                    stats.prod_net_loc
+                ),
+                None,
+            );
+            let progress = GateStageProgress::new(GateStage::StaticAudit {}, 1);
+            let report = build_ab_report(
+                &opts,
+                base,
+                &base_sha,
+                &head_sha,
+                policy,
+                stats,
+                vec![violation],
+                progress,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            );
+            if let Err(message) = emit_ab_outputs(&opts, &report, None, &ir.name) {
+                eprintln!("verify: {message}");
+                return ExitCode::from(3);
+            }
+            eprintln!("verify: A/B rejected at static_audit (prod LOC bloat)");
+            return ExitCode::from(1);
+        }
+
+        // A paired-benchmark stage is safe to move off the ordinary DAG only
+        // when no retained (non-managed) stage depends on it.
+        for stage in &ir.stages {
+            if stage.paired_ab.is_none() {
+                continue;
+            }
+            let has_external_dependent = ir
+                .stages
+                .iter()
+                .any(|other| other.paired_ab.is_none() && other.depends_on.contains(&stage.id));
+            if !has_external_dependent {
+                ab_managed_ids.insert(stage.id.clone());
+            }
+        }
+
+        ab_ctx = Some(AbCtx {
+            base: base.to_string(),
+            base_sha,
+            head_sha,
+            policy,
+            stats,
+        });
+    }
+
+    // Ordinary DAG IR with A/B-managed benchmark stages removed.
+    let pipeline_ir = if ab_active && !ab_managed_ids.is_empty() {
+        let mut filtered = ir.clone();
+        filtered
+            .stages
+            .retain(|stage| !ab_managed_ids.contains(&stage.id));
+        filtered
+            .topo_order
+            .retain(|id| !ab_managed_ids.contains(id));
+        filtered
+    } else {
+        ir.clone()
+    };
+
+    if let Err(preflight) = preflight_pipeline(&pipeline_ir, &effective.floor, changed_provided) {
         match preflight {
             PreflightError::Trust(violation) => {
                 eprintln!(
@@ -1039,7 +1569,7 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
 
     let executor = SubprocessStageExecutor::new(resolve_bwrap_program(), resolve_host_home());
     let outcome = run_pipeline(
-        &ir,
+        &pipeline_ir,
         &effective.floor,
         &registry,
         &executor,
@@ -1052,7 +1582,11 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
     for finding in &outcome.floor_enforcement {
         eprintln!("verify: floor enforcement: {finding}");
     }
-    print_verify_ledger(&ir, &outcome);
+    print_verify_ledger(&pipeline_ir, &outcome);
+
+    if let Some(ctx) = ab_ctx {
+        return run_ab_phase(&opts, &workspace, &ir, &ctx, &outcome, &ab_managed_ids);
+    }
 
     if opts.json || opts.verdict_out.is_some() {
         let json = match serde_json::to_string_pretty(&outcome) {

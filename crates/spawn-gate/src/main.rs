@@ -32,7 +32,7 @@ const USAGE: &str = "Usage:
   spawn-gate plan-sandbox <gate-build|gate-scenario> <workdir> <host-home> [approved-toolchain-path...]
   spawn-gate pipeline-plan --ir <pipeline.json|gate.toml> | --manifest <gate.toml> [--trust-floor <platform-floor.json>] [--workspace <dir>] [--changed-nul <changed.nul>] [--changed <changed.txt>]
   spawn-gate pipeline-run --ir <pipeline.json|gate.toml> | --manifest <gate.toml> [--trust-floor <platform-floor.json>] [--plugin-dir <dir>] [--workspace <dir>] [--changed-nul <changed.nul>] [--changed <changed.txt>] [--baseline-metrics <baseline.json>] [--verdict-out <file>]
-  spawn-gate verify [--manifest <gate.toml>] [--profile <name>] [--git-base <ref> | --changed <file> | --changed-nul <file> | --all] [--workspace <dir>] [--plugin-dir <dir>] [--only <id1,id2>] [--trust-floor <file>] [--baseline-metrics <file>] [--verdict-out <file>] [--dry-run] [--json]
+  spawn-gate verify [--manifest <gate.toml>] [--profile <name>] [--git-base <ref> | --changed <file> | --changed-nul <file> | --all] [--workspace <dir>] [--plugin-dir <dir>] [--only <id1,id2>] [--trust-floor <file>] [--baseline-metrics <file>] [--verdict-out <file>] [--md-out <file>] [--prev-verdict <file>] [--ab-policy <auto|direct|paired|meta>] [--allow-large-pr] [--reconcile-e2e] [--dry-run] [--json]
 
 Run `spawn-gate --help` for this text. Unknown subcommands exit 2.";
 
