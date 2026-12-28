@@ -27,6 +27,25 @@ fn require_utf8_path<'a>(path: &'a Path, field: &str) -> Result<&'a str, Sandbox
     })
 }
 
+/// Validate the sandbox profile name before embedding it in the Firecracker
+/// config path (`/tmp/<name>.vm.json`). Rejects empty names, path separators,
+/// NUL bytes, `..` traversal, and leading dots (SG-5).
+fn validate_profile_name(name: &str) -> Result<(), SandboxError> {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.contains("..")
+        || name.starts_with('.')
+    {
+        return Err(SandboxError::BackendValidation(format!(
+            "microVM profile name `{name}` is invalid: must be non-empty, contain no \
+             `/`, `\\`, or NUL bytes, no `..` traversal, and no leading `.`"
+        )));
+    }
+    Ok(())
+}
+
 /// Supported hypervisor engines for [`MicroVmBackend`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -115,6 +134,7 @@ impl MicroVmBackend {
         profile: &SandboxProfile,
     ) -> Result<FirecrackerConfigBundle, SandboxError> {
         self.validate_config()?;
+        validate_profile_name(&profile.name)?;
         profile.env.validate()?;
         if let Some(workdir) = &profile.workdir {
             let _ = normalize_abs_path(workdir)?;

@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path as StdPath, PathBuf};
 
-use proc_macro2::TokenStream;
+use proc_macro2::{TokenStream, TokenTree};
 use syn::__private::quote::ToTokens;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
@@ -19,6 +19,44 @@ use syn::{
 };
 
 use crate::{CheckKind, Diagnostic, Severity};
+
+/// Strip a leading raw-identifier prefix (`r#std` -> `std`).
+fn normalize_ident(raw: &str) -> String {
+    raw.strip_prefix("r#").unwrap_or(raw).to_string()
+}
+
+/// Normalized spelling of a `syn`/`proc_macro2` identifier.
+fn ident_name(ident: &proc_macro2::Ident) -> String {
+    normalize_ident(&ident.to_string())
+}
+
+/// Whether `path` is an unqualified single-segment identifier named `name`,
+/// ignoring any raw-identifier prefix (`r#cfg` matches `cfg`).
+fn path_is_named(path: &Path, name: &str) -> bool {
+    path.leading_colon.is_none()
+        && path.segments.len() == 1
+        && path
+            .segments
+            .iter()
+            .next()
+            .is_some_and(|segment| ident_name(&segment.ident) == name)
+}
+
+/// Whether an attribute's path is the unqualified identifier `name`.
+fn attr_path_is(attr: &Attribute, name: &str) -> bool {
+    path_is_named(attr.path(), name)
+}
+
+/// Whether a `syn::Meta` path's last segment is named `name` (raw-aware).
+fn meta_path_last_is(path: &Path, name: &str) -> bool {
+    path.segments
+        .last()
+        .is_some_and(|segment| ident_name(&segment.ident) == name)
+}
+
+/// Limit for recursive macro token-stream scanning (both token-tree group
+/// nesting and nested `macro_rules!` RHS bodies).
+const MAX_MACRO_SCAN_DEPTH: usize = 32;
 
 /// Audit a `spawn-core` source file to ensure production code avoids host IO
 /// (filesystem, child processes, standard-library networking, env vars, `SystemTime::now`,
@@ -364,9 +402,8 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
                 _ => None,
             })
             .collect();
-        self.prescan_scope_uses(&uses);
-        // R5 P2-6: direct item declarations shadow same-named outer aliases.
-        self.prescan_item_shadows(node.items.iter());
+        let items: Vec<&'ast syn::Item> = node.items.iter().collect();
+        self.prescan_scope(&uses, &items);
         visit::visit_file(self, node);
     }
 
@@ -389,9 +426,8 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
                 .collect();
             // R4 P2-4: fixed-point prescan makes intra-module chained aliases
             // order-independent as well.
-            self.prescan_scope_uses(&uses);
-            // R5 P2-6: module-local item names shadow imported aliases.
-            self.prescan_item_shadows(items.iter());
+            let item_refs: Vec<&'ast syn::Item> = items.iter().collect();
+            self.prescan_scope(&uses, &item_refs);
         }
         visit::visit_item_mod(self, node);
         self.aliases = parent_aliases;
@@ -419,11 +455,7 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
                 _ => None,
             })
             .collect();
-        self.prescan_scope_uses(&uses);
-        // R5 P2-6: direct local item declarations (`mod`, `fn`, `struct`,
-        // `enum`, `type`, ...) shadow any same-named std alias cloned from
-        // the enclosing scope.
-        let direct_items: Vec<&syn::Item> = node
+        let direct_items: Vec<&'ast syn::Item> = node
             .stmts
             .iter()
             .filter_map(|stmt| match stmt {
@@ -431,7 +463,7 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
                 _ => None,
             })
             .collect();
-        self.prescan_item_shadows(direct_items.iter().copied());
+        self.prescan_scope(&uses, &direct_items);
         visit::visit_block(self, node);
         self.aliases = parent_aliases;
     }
@@ -469,30 +501,64 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
         }
         visit::visit_expr_path(self, node);
     }
+
+    fn visit_type_path(&mut self, node: &'ast syn::TypePath) {
+        if let Some(forbidden) = self.resolve_forbidden_path(&node.path) {
+            let start = node.path.span().start();
+            self.diagnostics.push(Diagnostic::new(
+                self.path,
+                start.line,
+                start.column + 1,
+                Severity::Error,
+                CheckKind::ImpureCoreIo,
+                format!("disallowed host IO/clock path `{forbidden}` in pure core module"),
+            ));
+        }
+        visit::visit_type_path(self, node);
+    }
+
+    fn visit_item_extern_crate(&mut self, node: &'ast syn::ItemExternCrate) {
+        self.register_extern_crate(node);
+        visit::visit_item_extern_crate(self, node);
+    }
+
+    fn visit_item_macro(&mut self, node: &'ast syn::ItemMacro) {
+        if has_cfg_test(&node.attrs) {
+            return;
+        }
+        // `macro_rules! name { ... }` definitions carry the rule name in
+        // `ItemMacro.ident`; inspect only their RHS bodies after each `=>`.
+        // Other item macro invocations are opaque to syn and get the full
+        // bounded token-stream scan.
+        if node.ident.is_some() {
+            self.scan_macro_rules_rhs(&node.mac.tokens, 0);
+        } else {
+            self.scan_macro_token_stream(&node.mac.tokens, 0);
+        }
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        // Expression/statement macro invocations (`assert!`, `format!`,
+        // `vec!`, ...) are opaque to syn, so inspect the full token stream
+        // recursively with a bounded depth.
+        self.scan_macro_token_stream(&node.tokens, 0);
+        visit::visit_macro(self, node);
+    }
 }
 
-impl<'ast> PurityVisitor<'_> {
-    /// Order-independent fixed-point prescan of the DIRECT `use` items of one
-    /// scope (file root, inline module body, or block). Each round applies
-    /// bind-only walks (`emit = false`); a chained alias whose root binding is
-    /// declared later in source order resolves once the earlier link has been
-    /// bound in a previous round. Convergence is detected by comparing the
-    /// alias map before/after a full round; the 32-round cap bounds work on
-    /// pathological chains (ordinary fixtures and real crates converge in
-    /// 2–3 rounds).
-    fn prescan_scope_uses(&mut self, uses: &[&'ast ItemUse]) {
+impl PurityVisitor<'_> {
+    /// Order-independent fixed-point prescan of the DIRECT items of one scope
+    /// (file root, inline module body, or block): `use` declarations,
+    /// `extern crate` aliases, `type` aliases, and local item shadows. Each
+    /// round applies bind-only walks (`emit = false`); a chained alias whose
+    /// root binding is declared later in source order resolves once the
+    /// earlier link has been bound in a previous round. Convergence is
+    /// detected by comparing the alias map before/after a full round; the
+    /// 32-round cap bounds work on pathological chains.
+    fn prescan_scope(&mut self, uses: &[&ItemUse], items: &[&syn::Item]) {
         for _ in 0..32 {
             let snapshot = self.aliases.clone();
             for use_item in uses {
-                // Codex High R9 P2-3: a use whose attributes are provably
-                // inactive in the production model (`#[cfg(test)]`,
-                // `#[cfg(any())]`, a `cfg_attr(all(), cfg(any()))`
-                // composition whose nested gate is provably false) contributes
-                // no bindings to the fixed point. May-active uses bind their
-                // `std` roots (`bind_std = true` here); a non-`std` local
-                // import may erase an outer alias only when it is
-                // MUST-active (an unknown/conditional predicate must not
-                // shadow a definite outer `std` alias).
                 let may_active = use_attrs_may_be_active_in_production(&use_item.attrs);
                 if !may_active {
                     continue;
@@ -500,33 +566,170 @@ impl<'ast> PurityVisitor<'_> {
                 let must_active = use_attrs_must_be_active_in_production(&use_item.attrs);
                 self.register_use_tree(&use_item.tree, &[], false, true, must_active);
             }
+            for item in items {
+                match item {
+                    syn::Item::Use(_) => {}
+                    syn::Item::Type(type_item) => self.register_type_alias(type_item),
+                    syn::Item::ExternCrate(extern_item) => {
+                        self.register_extern_crate(extern_item);
+                    }
+                    other => {
+                        // R5 P2-6: direct item declarations shadow same-named
+                        // outer aliases; cfg-gated items only shadow in their
+                        // gated configuration and are skipped.
+                        if item_has_cfg_attrs(other) {
+                            continue;
+                        }
+                        if let Some(name) = item_bound_ident(other) {
+                            self.aliases.remove(&normalize_ident(&name));
+                        }
+                    }
+                }
+            }
             if self.aliases == snapshot {
                 break;
             }
         }
     }
 
-    /// Remove alias bindings for every name declared by the given direct
-    /// scope items. A local item with the same name as an outer `std` alias
-    /// shadows it for the whole scope (items are visible throughout their
-    /// enclosing block/module), so path resolution must not keep resolving
-    /// that name to the host standard library (Codex High R5 P2-6).
-    ///
-    /// Codex High R6 P2-6: items carrying a `#[cfg(...)]` / `#[cfg_attr(...)]`
-    /// gate are skipped: the shadow only exists in the gated configuration
-    /// (e.g. `#[cfg(test)] mod host {}` inside a test-only block), and the
-    /// audit models the production tree where the outer alias remains live.
-    fn prescan_item_shadows<'b, I>(&mut self, items: I)
-    where
-        I: IntoIterator<Item = &'b syn::Item>,
-    {
-        for item in items {
-            if item_has_cfg_attrs(item) {
+    /// Register a `type Alias = Path;` binding so later `Alias::now()` paths
+    /// resolve through the alias to the canonical `std` path (SC-3).
+    fn register_type_alias(&mut self, node: &syn::ItemType) {
+        let attrs = &node.attrs;
+        if !use_attrs_may_be_active_in_production(attrs) {
+            return;
+        }
+        let must_active = use_attrs_must_be_active_in_production(attrs);
+        let local = ident_name(&node.ident);
+        let segments = type_path_segments(&node.ty);
+        if let Some(segments) = segments {
+            let canonicals = self.canonicalize_segments_all(&segments);
+            let std_canonicals: Vec<Vec<String>> = canonicals
+                .into_iter()
+                .filter(|canonical| canonical.first().is_some_and(|first| first == "std"))
+                .collect();
+            if !std_canonicals.is_empty() {
+                self.bind_alias_prefixes_all(&local, std_canonicals, true, must_active);
+            } else if must_active {
+                self.aliases.remove(&local);
+            }
+        } else if must_active {
+            self.aliases.remove(&local);
+        }
+    }
+
+    /// Register an `extern crate std as alias;` binding (SC-3), erasing stale
+    /// aliases for a MUST-active non-`std` extern crate.
+    fn register_extern_crate(&mut self, node: &syn::ItemExternCrate) {
+        let attrs = &node.attrs;
+        if !use_attrs_may_be_active_in_production(attrs) {
+            return;
+        }
+        let must_active = use_attrs_must_be_active_in_production(attrs);
+        let crate_name = ident_name(&node.ident);
+        let bound_name = node
+            .rename
+            .as_ref()
+            .map_or_else(|| crate_name.clone(), |(_, rename)| ident_name(rename));
+        if crate_name == "std" {
+            self.bind_alias_prefixes_all(
+                &bound_name,
+                vec![vec!["std".to_string()]],
+                true,
+                must_active,
+            );
+        } else if must_active {
+            self.aliases.remove(&bound_name);
+        }
+    }
+
+    /// Recursively scan a macro invocation token stream for forbidden paths.
+    /// Recursion depth is bounded by [`MAX_MACRO_SCAN_DEPTH`].
+    fn scan_macro_token_stream(&mut self, stream: &TokenStream, depth: usize) {
+        if depth > MAX_MACRO_SCAN_DEPTH {
+            return;
+        }
+        let tokens: Vec<TokenTree> = stream.clone().into_iter().collect();
+        let mut idx = 0usize;
+        while idx < tokens.len() {
+            match &tokens[idx] {
+                TokenTree::Group(group) => {
+                    self.scan_macro_token_stream(&group.stream(), depth + 1);
+                    idx += 1;
+                }
+                TokenTree::Ident(ident) => {
+                    let span = ident.span();
+                    let mut segments = vec![normalize_ident(&ident.to_string())];
+                    let mut next = idx + 1;
+                    while next + 2 < tokens.len()
+                        && is_double_colon(&tokens[next], &tokens[next + 1])
+                    {
+                        if let TokenTree::Ident(segment_ident) = &tokens[next + 2] {
+                            segments.push(normalize_ident(&segment_ident.to_string()));
+                            next += 3;
+                        } else {
+                            break;
+                        }
+                    }
+                    let canonical = self.canonicalize_segments_all(&segments);
+                    if let Some(forbidden) = canonical
+                        .iter()
+                        .find_map(|segs| forbidden_path_segments(segs))
+                    {
+                        let start = span.start();
+                        self.diagnostics.push(Diagnostic::new(
+                            self.path,
+                            start.line,
+                            start.column + 1,
+                            Severity::Error,
+                            CheckKind::ImpureCoreIo,
+                            format!(
+                                "disallowed host IO/clock path `{forbidden}` in pure core module"
+                            ),
+                        ));
+                    }
+                    idx = next;
+                }
+                _ => idx += 1,
+            }
+        }
+    }
+
+    /// Scan only the RHS token trees following `=>` in a `macro_rules!`
+    /// definition, recursively (SC-1).
+    fn scan_macro_rules_rhs(&mut self, stream: &TokenStream, depth: usize) {
+        if depth > MAX_MACRO_SCAN_DEPTH {
+            return;
+        }
+        let tokens: Vec<TokenTree> = stream.clone().into_iter().collect();
+        let mut idx = 0usize;
+        let mut on_rhs = false;
+        while idx < tokens.len() {
+            if idx + 1 < tokens.len()
+                && is_punct(&tokens[idx], '=')
+                && is_punct(&tokens[idx + 1], '>')
+            {
+                on_rhs = true;
+                idx += 2;
                 continue;
             }
-            if let Some(name) = item_bound_ident(item) {
-                self.aliases.remove(&name);
+            if on_rhs {
+                match &tokens[idx] {
+                    TokenTree::Punct(punct) if punct.as_char() == ';' => {
+                        on_rhs = false;
+                    }
+                    TokenTree::Group(group) => {
+                        self.scan_macro_token_stream(&group.stream(), depth + 1);
+                    }
+                    other => {
+                        // RHS tokens are normally a single delimited group;
+                        // scan a bare ident/path defensively as well.
+                        let single: TokenStream = std::iter::once(other.clone()).collect();
+                        self.scan_macro_token_stream(&single, depth + 1);
+                    }
+                }
             }
+            idx += 1;
         }
     }
 
@@ -555,15 +758,15 @@ impl<'ast> PurityVisitor<'_> {
         match tree {
             UseTree::Path(path) => {
                 let mut next = prefix.to_vec();
-                next.push(path.ident.to_string());
+                next.push(ident_name(&path.ident));
                 self.register_use_tree(&path.tree, &next, emit, bind_std, allow_erase);
             }
             UseTree::Name(name) => {
                 let mut canonical = prefix.to_vec();
-                canonical.push(name.ident.to_string());
+                canonical.push(ident_name(&name.ident));
                 self.bind_use_leaf(
                     &canonical,
-                    &name.ident.to_string(),
+                    &ident_name(&name.ident),
                     tree,
                     emit,
                     bind_std,
@@ -572,10 +775,10 @@ impl<'ast> PurityVisitor<'_> {
             }
             UseTree::Rename(rename) => {
                 let mut canonical = prefix.to_vec();
-                canonical.push(rename.ident.to_string());
+                canonical.push(ident_name(&rename.ident));
                 self.bind_use_leaf(
                     &canonical,
-                    &rename.rename.to_string(),
+                    &ident_name(&rename.rename),
                     tree,
                     emit,
                     bind_std,
@@ -635,14 +838,18 @@ impl<'ast> PurityVisitor<'_> {
     /// (or its set is empty), the raw segments are returned as the sole
     /// expansion.
     fn canonicalize_segments_all(&self, segments: &[String]) -> Vec<Vec<String>> {
+        let segments: Vec<String> = segments
+            .iter()
+            .map(|segment| normalize_ident(segment))
+            .collect();
         let Some(first) = segments.first() else {
             return vec![Vec::new()];
         };
         let Some(prefixes) = self.aliases.get(first) else {
-            return vec![segments.to_vec()];
+            return vec![segments.clone()];
         };
         if prefixes.is_empty() {
-            return vec![segments.to_vec()];
+            return vec![segments.clone()];
         }
         let rest = &segments[1..];
         prefixes
@@ -686,17 +893,24 @@ impl<'ast> PurityVisitor<'_> {
         if !bind_std {
             return;
         }
+        let local_name = normalize_ident(local_name);
         let std_canonicals: BTreeSet<Vec<String>> = canonicals
             .into_iter()
+            .map(|canonical| {
+                canonical
+                    .into_iter()
+                    .map(|segment| normalize_ident(&segment))
+                    .collect::<Vec<String>>()
+            })
             .filter(|canonical| canonical.first().is_some_and(|first| first == "std"))
             .collect();
         if std_canonicals.is_empty() {
             return;
         }
         if must_active {
-            self.aliases.insert(local_name.to_string(), std_canonicals);
+            self.aliases.insert(local_name, std_canonicals);
         } else {
-            let entry = self.aliases.entry(local_name.to_string()).or_default();
+            let entry = self.aliases.entry(local_name).or_default();
             for canonical in std_canonicals {
                 entry.insert(canonical);
             }
@@ -738,17 +952,17 @@ impl<'ast> PurityVisitor<'_> {
         // (`use crate::portable::host::{self};` -> `host`, NOT the literal
         // `self`). The erase arm must remove `aliases[bound_name]` so a
         // block-local grouped `self` import shadows an outer same-named alias.
-        let bound_name = match leaf {
-            UseTree::Rename(rename) => rename.rename.to_string(),
+        let bound_name = normalize_ident(&match leaf {
+            UseTree::Rename(rename) => ident_name(&rename.rename),
             _ if raw_canonical
                 .last()
-                .is_some_and(|segment| segment == "self")
+                .is_some_and(|segment| normalize_ident(segment) == "self")
                 && raw_canonical.len() >= 2 =>
             {
-                raw_canonical[raw_canonical.len() - 2].clone()
+                normalize_ident(&raw_canonical[raw_canonical.len() - 2])
             }
-            _ => local_name.to_string(),
-        };
+            _ => normalize_ident(local_name),
+        });
 
         // Codex High R11 F5: normalize EVERY canonical expansion by stripping a
         // trailing literal `self`. A grouped `self` leaf re-binds the PARENT
@@ -765,7 +979,10 @@ impl<'ast> PurityVisitor<'_> {
         let effective_canonicals: Vec<Vec<String>> = canonicals
             .iter()
             .map(|c| {
-                if c.len() >= 2 && c.last().is_some_and(|segment| segment == "self") {
+                if c.len() >= 2
+                    && c.last()
+                        .is_some_and(|segment| normalize_ident(segment) == "self")
+                {
                     c[..c.len() - 1].to_vec()
                 } else {
                     c.clone()
@@ -861,7 +1078,7 @@ impl<'ast> PurityVisitor<'_> {
         let segments: Vec<String> = path
             .segments
             .iter()
-            .map(|segment| segment.ident.to_string())
+            .map(|segment| ident_name(&segment.ident))
             .collect();
         self.canonicalize_segments_all(&segments)
             .iter()
@@ -871,10 +1088,12 @@ impl<'ast> PurityVisitor<'_> {
 
 fn has_cfg_test(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attr| {
-        if attr.path().is_ident("cfg")
+        if attr_path_is(attr, "cfg")
             && let syn::Meta::List(list) = &attr.meta
         {
-            return list.tokens.to_string().trim() == "test";
+            let pred = list.tokens.to_string();
+            let pred = pred.trim();
+            return normalize_ident(pred) == "test";
         }
         false
     })
@@ -885,7 +1104,7 @@ fn has_cfg_test(attrs: &[Attribute]) -> bool {
 fn attrs_have_cfg_gate(attrs: &[Attribute]) -> bool {
     attrs
         .iter()
-        .any(|attr| attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr"))
+        .any(|attr| attr_path_is(attr, "cfg") || attr_path_is(attr, "cfg_attr"))
 }
 
 /// Codex High R9 P2-3: three-valued evaluation of a production `cfg`
@@ -1018,10 +1237,7 @@ fn cfg_attr_predicate_value(list: &syn::MetaList) -> Option<bool> {
 /// Whether a `syn::MetaList`'s path last segment is `name` (e.g. `cfg`,
 /// `cfg_attr`, `allow`).
 fn meta_list_is(list: &syn::MetaList, name: &str) -> bool {
-    list.path
-        .segments
-        .last()
-        .is_some_and(|segment| segment.ident == name)
+    meta_path_last_is(&list.path, name)
 }
 
 /// Evaluate a nested `cfg`/`cfg_attr` PAYLOAD meta (one entry of a
@@ -1081,9 +1297,9 @@ fn direct_cfg_predicate_value(attr: &Attribute) -> Option<bool> {
 /// forbidden `std` imports are still bound and audited.
 fn use_attrs_may_be_active_in_production(attrs: &[Attribute]) -> bool {
     attrs.iter().all(|attr| {
-        if attr.path().is_ident("cfg") {
+        if attr_path_is(attr, "cfg") {
             direct_cfg_predicate_value(attr) != Some(false)
-        } else if attr.path().is_ident("cfg_attr") {
+        } else if attr_path_is(attr, "cfg_attr") {
             match &attr.meta {
                 syn::Meta::List(list) => cfg_attr_list_may_be_active(list),
                 _ => true,
@@ -1135,9 +1351,9 @@ fn cfg_attr_list_must_be_active(list: &syn::MetaList) -> bool {
 /// This is the gate for a non-`std` local `use` erasing an outer `std` alias.
 fn use_attrs_must_be_active_in_production(attrs: &[Attribute]) -> bool {
     attrs.iter().all(|attr| {
-        if attr.path().is_ident("cfg") {
+        if attr_path_is(attr, "cfg") {
             direct_cfg_predicate_value(attr) == Some(true)
-        } else if attr.path().is_ident("cfg_attr") {
+        } else if attr_path_is(attr, "cfg_attr") {
             match &attr.meta {
                 syn::Meta::List(list) => cfg_attr_list_must_be_active(list),
                 _ => true,
@@ -1195,6 +1411,10 @@ fn forbidden_std_sub(ident: &str) -> Option<String> {
 }
 
 fn forbidden_path_segments(segments: &[String]) -> Option<String> {
+    let segments: Vec<String> = segments
+        .iter()
+        .map(|segment| normalize_ident(segment))
+        .collect();
     if segments.len() >= 2
         && segments[0] == "std"
         && let Some(found) = forbidden_std_sub(&segments[1])
@@ -1208,6 +1428,34 @@ fn forbidden_path_segments(segments: &[String]) -> Option<String> {
         return Some("Instant::now".to_string());
     }
     None
+}
+
+/// Extract normalized path segments from a type alias RHS when it is a plain
+/// path (possibly parenthesized). Type-position aliases such as
+/// `type S = std::time::SystemTime;` feed the alias map so `S::now()` resolves
+/// to the canonical `std::time::SystemTime::now` route (SC-3).
+fn type_path_segments(ty: &syn::Type) -> Option<Vec<String>> {
+    match ty {
+        syn::Type::Path(type_path) if type_path.qself.is_none() => Some(
+            type_path
+                .path
+                .segments
+                .iter()
+                .map(|segment| ident_name(&segment.ident))
+                .collect(),
+        ),
+        syn::Type::Paren(paren) => type_path_segments(&paren.elem),
+        syn::Type::Group(group) => type_path_segments(&group.elem),
+        _ => None,
+    }
+}
+
+fn is_punct(tree: &TokenTree, expected: char) -> bool {
+    matches!(tree, TokenTree::Punct(punct) if punct.as_char() == expected)
+}
+
+fn is_double_colon(first: &TokenTree, second: &TokenTree) -> bool {
+    is_punct(first, ':') && is_punct(second, ':')
 }
 
 /// Flag functions that compare commit-like identifiers directly (`==` / `!=`)
@@ -1995,6 +2243,105 @@ mod r12_invariants_tests {
             diags.is_empty(),
             "the crate portable host self-import must erase/no-bind std and \
              produce no purity diagnostic: {diags:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod audit47_invariants_tests {
+    use super::*;
+    use std::fmt::Write as _;
+
+    fn diags(src: &str) -> Vec<Diagnostic> {
+        audit_core_purity("crates/spawn-core/src/audit47.rs", src)
+            .into_iter()
+            .filter(|d| d.kind == CheckKind::ImpureCoreIo)
+            .collect()
+    }
+
+    #[test]
+    fn sc1_macro_token_streams_are_inspected() {
+        let src = r#"
+fn a() { assert!(std::fs::metadata("x").is_ok()); }
+fn b() { let _ = format!("{}", std::env::var("X").unwrap()); }
+fn c() { let _ = vec![std::time::Instant::now()]; }
+macro_rules! wrap {
+    ($x:expr) => { let _ = std::process::Command::new($x); };
+}
+"#;
+        let found = diags(src);
+        assert!(
+            found.len() >= 4,
+            "macro token streams must be audited: {found:?}"
+        );
+        for needle in [
+            "`std::fs`",
+            "`std::env`",
+            "`Instant::now`",
+            "`std::process`",
+        ] {
+            assert!(
+                found.iter().any(|d| d.message.contains(needle)),
+                "missing {needle} in {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sc2_raw_identifier_paths_and_aliases_are_normalized() {
+        let src = r#"
+fn a() { let _ = r#std::fs::metadata("x"); }
+use r#std as s;
+fn b() { let _ = s::fs::read("x"); }
+fn c() {
+    use r#std::fs as r#fs;
+    let _ = r#fs::read("x");
+}
+"#;
+        let found = diags(src);
+        assert!(
+            found.iter().any(|d| d.message.contains("`std::fs`")),
+            "raw std path/alias must be caught: {found:?}"
+        );
+        assert!(
+            found.len() >= 2,
+            "raw extern/import paths must be caught: {found:?}"
+        );
+    }
+
+    #[test]
+    fn sc3_type_paths_extern_crate_and_type_aliases_are_audited() {
+        let src = r#"
+fn type_path(_f: std::fs::File) {}
+extern crate std as ext;
+fn extern_use() { let _ = ext::fs::metadata("x"); }
+type S = std::time::SystemTime;
+fn alias_use() { let _ = S::now(); }
+type I = std::time::Instant;
+fn alias_instant() { let _ = I::now(); }
+"#;
+        let found = diags(src);
+        for needle in ["`std::fs`", "`SystemTime::now`", "`Instant::now`"] {
+            assert!(
+                found.iter().any(|d| d.message.contains(needle)),
+                "missing {needle} in {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sc8_span_slicing_scales_linearly_on_large_sources() {
+        let mut src = String::new();
+        for i in 0..4000 {
+            let _ = writeln!(src, "fn f{i}() {{ let _ = {i}; }}");
+        }
+        let started = std::time::Instant::now();
+        let found = audit_core_purity("crates/spawn-core/src/large.rs", &src);
+        assert!(found.is_empty(), "pure synthetic file: {found:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "large-source audit took {:?}",
+            started.elapsed()
         );
     }
 }

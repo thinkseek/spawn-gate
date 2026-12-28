@@ -25,6 +25,7 @@
 //! [`BwrapBackend`] profile planner.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read, Write};
@@ -362,7 +363,12 @@ impl ScenarioSnapshotVault {
             &source.sha256[..16]
         );
         let (snapshot_path, dev, ino) =
-            seal_file_exclusive(&self.root, &file_name, &source.bytes, 0o500)?;
+            match try_seal_file_exclusive(&self.root, &file_name, &source.bytes, 0o500)? {
+                ExclusiveSeal::Created(sealed) => sealed,
+                ExclusiveSeal::AlreadyExists => {
+                    reuse_racing_sealed_snapshot(&self.root, &file_name, &source.bytes, 0o500)?
+                }
+            };
         let sh_flags = parse_posix_sh_shebang(&source.bytes);
         let sealed = SealedScript {
             snapshot_path,
@@ -954,17 +960,24 @@ pub fn sha256_confined_rel(root: &Path, rel: &str) -> Result<String, String> {
     Ok(digest)
 }
 
-/// Write sealed bytes exclusively (`create_new`, initial mode `0600`) inside
-/// the `0700` snapshot root, then `fchmod` the open handle to the locked
-/// mode (`0o500` executable / `0o400` read-only script). Returns the
-/// snapshot path and the sealed inode's `(dev, ino)` from the open handle's
-/// `fstat`, which is the identity the pre-launch re-verification compares.
-fn seal_file_exclusive(
+/// Outcome of an exclusive `create_new` snapshot seal attempt.
+enum ExclusiveSeal {
+    /// This caller created and locked the snapshot.
+    Created((PathBuf, u64, u64)),
+    /// Another caller won the `create_new` race; the caller should verify
+    /// and reuse the existing sealed snapshot.
+    AlreadyExists,
+}
+
+/// Attempt to write sealed bytes exclusively (`create_new`, initial mode
+/// `0600`) inside the `0700` snapshot root, then `fchmod` the open handle to
+/// the locked mode (`0o500` executable / `0o400` read-only script).
+fn try_seal_file_exclusive(
     dir: &Path,
     file_name: &str,
     bytes: &[u8],
     locked_mode: u32,
-) -> Result<(PathBuf, u64, u64), PluginError> {
+) -> Result<ExclusiveSeal, PluginError> {
     let dst = dir.join(file_name);
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -973,12 +986,18 @@ fn seal_file_exclusive(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options
-        .open(&dst)
-        .map_err(|err| PluginError::SnapshotWrite {
-            name: file_name.to_string(),
-            detail: format!("exclusive create sealed snapshot {}: {err}", dst.display()),
-        })?;
+    let mut file = match options.open(&dst) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Ok(ExclusiveSeal::AlreadyExists);
+        }
+        Err(err) => {
+            return Err(PluginError::SnapshotWrite {
+                name: file_name.to_string(),
+                detail: format!("exclusive create sealed snapshot {}: {err}", dst.display()),
+            });
+        }
+    };
     file.write_all(bytes)
         .map_err(|err| PluginError::SnapshotWrite {
             name: file_name.to_string(),
@@ -999,11 +1018,155 @@ fn seal_file_exclusive(
             name: file_name.to_string(),
             detail: format!("fstat sealed snapshot {}: {err}", dst.display()),
         })?;
-        Ok((dst, sealed_meta.dev(), sealed_meta.ino()))
+        Ok(ExclusiveSeal::Created((
+            dst,
+            sealed_meta.dev(),
+            sealed_meta.ino(),
+        )))
     }
     #[cfg(not(unix))]
     {
-        Ok((dst, 0, 0))
+        let _ = file;
+        Ok(ExclusiveSeal::Created((dst, 0, 0)))
+    }
+}
+
+/// Write sealed bytes exclusively, returning an error if the snapshot already
+/// exists (plugin registry path).
+fn seal_file_exclusive(
+    dir: &Path,
+    file_name: &str,
+    bytes: &[u8],
+    locked_mode: u32,
+) -> Result<(PathBuf, u64, u64), PluginError> {
+    match try_seal_file_exclusive(dir, file_name, bytes, locked_mode)? {
+        ExclusiveSeal::Created(result) => Ok(result),
+        ExclusiveSeal::AlreadyExists => Err(PluginError::SnapshotWrite {
+            name: file_name.to_string(),
+            detail: format!(
+                "exclusive create sealed snapshot {}: file already exists",
+                dir.join(file_name).display()
+            ),
+        }),
+    }
+}
+
+/// Verify and reuse a sealed snapshot created concurrently by another caller
+/// after an `AlreadyExists` race. Waits briefly for a winner that has created
+/// the file but not yet finished writing/chmod'ing it, then confirms the
+/// bytes, locked mode, and `(dev, ino)` identity before returning them.
+fn reuse_racing_sealed_snapshot(
+    dir: &Path,
+    file_name: &str,
+    expected_bytes: &[u8],
+    locked_mode: u32,
+) -> Result<(PathBuf, u64, u64), PluginError> {
+    let dst = dir.join(file_name);
+    for _ in 0..200u32 {
+        match verify_existing_sealed_snapshot(&dst, expected_bytes, locked_mode)? {
+            Some(ready) => return Ok(ready),
+            None => std::thread::sleep(Duration::from_millis(2)),
+        }
+    }
+    Err(PluginError::SnapshotWrite {
+        name: file_name.to_string(),
+        detail: format!(
+            "existing sealed snapshot {} did not become complete within the retry window",
+            dst.display()
+        ),
+    })
+}
+
+/// Inspect an existing sealed snapshot. Returns `Ok(None)` while another
+/// writer is still populating it, `Ok(Some(...))` once it matches the
+/// expected bytes/mode, and an error for any non-regular path or content
+/// mismatch (fail closed).
+fn verify_existing_sealed_snapshot(
+    path: &Path,
+    expected_bytes: &[u8],
+    locked_mode: u32,
+) -> Result<Option<(PathBuf, u64, u64)>, PluginError> {
+    let name = path.display().to_string();
+    let pre = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(PluginError::SnapshotWrite {
+                name: name.clone(),
+                detail: format!("lstat existing sealed snapshot: {err}"),
+            });
+        }
+    };
+    if !pre.file_type().is_file() {
+        return Err(PluginError::SnapshotWrite {
+            name: name.clone(),
+            detail: "existing sealed snapshot is not a regular file".to_string(),
+        });
+    }
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(PluginError::SnapshotWrite {
+                name: name.clone(),
+                detail: format!("open existing sealed snapshot: {err}"),
+            });
+        }
+    };
+    let meta = file.metadata().map_err(|err| PluginError::SnapshotWrite {
+        name: name.clone(),
+        detail: format!("fstat existing sealed snapshot: {err}"),
+    })?;
+    if !meta.is_file() {
+        return Err(PluginError::SnapshotWrite {
+            name: name.clone(),
+            detail: "existing sealed snapshot handle is not a regular file".to_string(),
+        });
+    }
+    let expected_len = expected_bytes.len() as u64;
+    if meta.len() < expected_len {
+        // Winner is still writing (or a truncated file); retry briefly.
+        return Ok(None);
+    }
+    if meta.len() > expected_len {
+        return Err(PluginError::SnapshotWrite {
+            name: name.clone(),
+            detail: format!(
+                "existing sealed snapshot length {} does not match expected {expected_len}",
+                meta.len()
+            ),
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o777 != locked_mode {
+            // Winner may not have fchmod'ed yet.
+            return Ok(None);
+        }
+    }
+    let mut bytes = Vec::with_capacity(expected_bytes.len());
+    (&mut file)
+        .take(expected_len + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| PluginError::SnapshotWrite {
+            name: name.clone(),
+            detail: format!("read existing sealed snapshot: {err}"),
+        })?;
+    if bytes != expected_bytes {
+        return Err(PluginError::SnapshotWrite {
+            name: name.clone(),
+            detail: "existing sealed snapshot content does not match expected bytes".to_string(),
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(Some((path.to_path_buf(), meta.dev(), meta.ino())))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(Some((path.to_path_buf(), 0, 0)))
     }
 }
 
@@ -1533,12 +1696,29 @@ impl SubprocessStageExecutor {
         let mut command = Command::new(&request.argv[0]);
         command.args(&request.argv[1..]);
         command.current_dir(&request.work_dir);
-        // Inherit the operator environment (PATH/HOME needed by shebangs and
-        // `env`), then apply the stage's explicit overrides and attempt
-        // markers.
         command.stdin(Stdio::null());
         command.stdout(Stdio::piped());
         command.stderr(Stdio::piped());
+        // GT-6: scrub inherited operator environment. Only a minimal
+        // non-secret allowlist (PATH/HOME/TMPDIR/LC_ALL) is forwarded, then
+        // the stage's explicit request.env overrides/attempt markers win.
+        command.env_clear();
+        let path_value = std::env::var_os("PATH")
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| OsString::from("/usr/local/bin:/usr/bin:/bin"));
+        command.env("PATH", path_value);
+        let home = std::env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| request.work_dir.clone().into_os_string());
+        command.env("HOME", home);
+        let tmpdir = std::env::var_os("TMPDIR")
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| std::env::temp_dir().into_os_string());
+        command.env("TMPDIR", tmpdir);
+        let lc_all = std::env::var_os("LC_ALL")
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| OsString::from("C"));
+        command.env("LC_ALL", lc_all);
         for (key, value) in &request.env {
             command.env(key, value);
         }
@@ -1637,6 +1817,7 @@ impl SubprocessStageExecutor {
             systemd_run_program: PathBuf::from("systemd-run"),
             systemd_scope: false,
             systemd_user_env: BTreeMap::new(),
+            keyctl_program: None,
         };
         let plan = backend
             .plan(&profile)
@@ -2793,6 +2974,113 @@ mod tests {
         let root = vault.root().to_path_buf();
         drop(vault);
         assert!(!root.exists(), "vault root cleaned on Drop");
+        let _ = fs::remove_dir_all(&ws);
+    }
+}
+
+#[cfg(test)]
+mod audit47_plugin_tests {
+    use super::*;
+
+    fn audit47_temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "spawn-gate-audit47-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn gt6_run_direct_scrubs_operator_env_to_minimal_allowlist() {
+        let dir = audit47_temp_dir("gt6-env");
+        let executor =
+            SubprocessStageExecutor::new(PathBuf::from("bwrap"), PathBuf::from("/home/tiger"));
+        let mut env = BTreeMap::new();
+        env.insert("SPAWN_AUDIT47_TEST".to_string(), "yes".to_string());
+        let request = StageExecRequest {
+            argv: vec!["/usr/bin/env".to_string()],
+            work_dir: dir.clone(),
+            env,
+            timeout_s: 5,
+            sandbox: SandboxLevel::None,
+            ro_binds: Vec::new(),
+            pre_spawn_verify: None,
+        };
+        let result = executor.execute(&request).expect("direct stage executes");
+        assert_eq!(result.exit_code, 0, "stderr={}", result.stderr);
+        let allowed = ["PATH", "HOME", "TMPDIR", "LC_ALL", "SPAWN_AUDIT47_TEST"];
+        for line in result.stdout.lines() {
+            let key = line.split_once('=').map_or("", |(k, _)| k);
+            assert!(
+                allowed.contains(&key),
+                "unexpected inherited env key `{key}` leaked to direct stage: {}",
+                result.stdout
+            );
+        }
+        assert!(
+            result.stdout.contains("SPAWN_AUDIT47_TEST=yes"),
+            "request.env must be applied: {}",
+            result.stdout
+        );
+        assert!(
+            result.stdout.lines().any(|l| l.starts_with("PATH=")),
+            "minimal PATH must be present: {}",
+            result.stdout
+        );
+        assert!(
+            result.stdout.lines().any(|l| l.starts_with("TMPDIR=")),
+            "minimal TMPDIR must be present: {}",
+            result.stdout
+        );
+        assert!(
+            result.stdout.lines().any(|l| l.starts_with("LC_ALL=")),
+            "minimal LC_ALL must be present: {}",
+            result.stdout
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gt9_scenario_vault_handles_concurrent_already_exists_race() {
+        use std::os::unix::fs::PermissionsExt;
+        let ws = audit47_temp_dir("gt9-race");
+        let scripts = ws.join("scripts");
+        fs::create_dir_all(&scripts).expect("scripts dir");
+        let script = scripts.join("race.sh");
+        fs::write(&script, b"#!/bin/sh\necho race\n").expect("write script");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod script");
+
+        let vault = Arc::new(ScenarioSnapshotVault::new().expect("vault root"));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let vault = Arc::clone(&vault);
+            let ws = ws.clone();
+            handles.push(thread::spawn(move || {
+                vault
+                    .seal_scenario(&ws, "scripts/race.sh")
+                    .expect("concurrent seal succeeds")
+            }));
+        }
+        let sealed: Vec<SealedScript> = handles
+            .into_iter()
+            .map(|h| h.join().expect("thread joins"))
+            .collect();
+        for item in &sealed {
+            assert_eq!(item.snapshot_path, sealed[0].snapshot_path);
+            assert_eq!(item.dev, sealed[0].dev);
+            assert_eq!(item.ino, sealed[0].ino);
+            assert_eq!(item.sha256, sealed[0].sha256);
+        }
+        {
+            let cache = vault.sealed.lock().expect("cache lock");
+            assert_eq!(cache.len(), 1, "one dedup entry for the raced seal");
+        }
+        drop(vault);
         let _ = fs::remove_dir_all(&ws);
     }
 }

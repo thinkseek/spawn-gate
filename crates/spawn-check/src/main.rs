@@ -4,7 +4,9 @@
 #![warn(missing_docs)]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt::Write as _;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -56,8 +58,12 @@ fn main() -> ExitCode {
 }
 
 fn parse_ranges(spec: &str) -> Result<Vec<(usize, usize)>, String> {
+    let parts: Vec<&str> = spec.split([',', ' ']).filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return Err("--touched range list must not be empty".to_string());
+    }
     let mut ranges = Vec::new();
-    for part in spec.split([',', ' ']).filter(|s| !s.is_empty()) {
+    for part in parts {
         let Some((s_raw, e_raw)) = part.split_once('-') else {
             return Err(format!("invalid range `{part}`, expected <start>-<end>"));
         };
@@ -67,9 +73,77 @@ fn parse_ranges(spec: &str) -> Result<Vec<(usize, usize)>, String> {
         let end = e_raw
             .parse::<usize>()
             .map_err(|_| format!("invalid end line `{e_raw}`"))?;
+        if start > end {
+            return Err(format!(
+                "invalid range `{part}`: start line {start} is greater than end line {end}"
+            ));
+        }
         ranges.push((start, end));
     }
     Ok(ranges)
+}
+
+/// Escape control bytes (C0/DEL/C1, including ESC/ANSI sequences) in paths
+/// before writing them to the terminal (SC-11).
+fn escape_control_bytes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if ch.is_control() {
+            let _ = write!(out, "\\u{{{:x}}}", ch as u32);
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Maximum source/manifest size accepted by the direct CLI audit commands.
+/// Reads are bounded so a huge or unusual input cannot exhaust memory (SC-14).
+const MAX_AUDIT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Read a regular file for auditing: reject symlinks and FIFOs/special files
+/// via `symlink_metadata` BEFORE opening (so a FIFO can never block), enforce
+/// a byte cap, and read at most limit+1 bytes through the opened handle.
+fn read_regular_file_bounded(path: &str) -> Result<String, String> {
+    let shown = escape_control_bytes(path);
+    let meta = fs::symlink_metadata(path).map_err(|err| format!("cannot read {shown}: {err}"))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing symlink `{shown}`: audit inputs must be regular files"
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "refusing non-regular file `{shown}`: audit inputs must be regular files"
+        ));
+    }
+    if meta.len() > MAX_AUDIT_FILE_BYTES {
+        return Err(format!(
+            "refusing `{shown}`: file size {} exceeds limit {} bytes",
+            meta.len(),
+            MAX_AUDIT_FILE_BYTES
+        ));
+    }
+    let file = fs::File::open(path).map_err(|err| format!("cannot read {shown}: {err}"))?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|err| format!("cannot read {shown}: {err}"))?;
+    if !opened_meta.is_file() {
+        return Err(format!(
+            "refusing non-regular file `{shown}` after open: audit inputs must be regular files"
+        ));
+    }
+    let mut bytes = Vec::new();
+    let mut handle = file.take(MAX_AUDIT_FILE_BYTES + 1);
+    handle
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("cannot read {shown}: {err}"))?;
+    if bytes.len() as u64 > MAX_AUDIT_FILE_BYTES {
+        return Err(format!(
+            "refusing `{shown}`: file exceeds limit {MAX_AUDIT_FILE_BYTES} bytes"
+        ));
+    }
+    String::from_utf8(bytes).map_err(|err| format!("cannot read {shown}: {err}"))
 }
 
 fn print_diagnostics(diags: &[Diagnostic]) -> bool {
@@ -77,7 +151,11 @@ fn print_diagnostics(diags: &[Diagnostic]) -> bool {
     for diag in diags {
         eprintln!(
             "{}:{}:{}: {:?}: {}",
-            diag.path, diag.line, diag.column, diag.kind, diag.message
+            escape_control_bytes(&diag.path),
+            diag.line,
+            diag.column,
+            diag.kind,
+            diag.message
         );
         if diag.severity == Severity::Error {
             has_error = true;
@@ -116,9 +194,12 @@ fn cmd_audit_tests(args: &[String]) -> ExitCode {
 
     let mut failed = false;
     for path in files {
-        let Ok(src) = fs::read_to_string(path) else {
-            eprintln!("cannot read {path}");
-            return ExitCode::from(2);
+        let src = match read_regular_file_bounded(path) {
+            Ok(src) => src,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::from(2);
+            }
         };
         let diags = match touched.as_deref() {
             Some(ranges) => audit_rust_tests_in_ranges(path, &src, ranges),
@@ -180,9 +261,12 @@ fn cmd_audit_lints(args: &[String]) -> ExitCode {
     }
     let mut failed = false;
     for path in &files {
-        let Ok(src) = fs::read_to_string(path) else {
-            eprintln!("cannot read {path}");
-            return ExitCode::from(2);
+        let src = match read_regular_file_bounded(path) {
+            Ok(src) => src,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::from(2);
+            }
         };
         let diags = if let Some(explicit) = mode {
             audit_rust_lints(path, &src, explicit)
@@ -1274,7 +1358,7 @@ fn cmd_audit_core(args: &[String]) -> ExitCode {
     let roots: Vec<PathBuf> = args.iter().map(PathBuf::from).collect();
     for raw in &roots {
         if let Err(err) = collect_rust_files_strict(raw, &mut files) {
-            eprintln!("spawn-check audit-core: {err}");
+            eprintln!("spawn-check audit-core: {}", escape_control_bytes(&err));
             return ExitCode::from(2);
         }
     }
@@ -1290,7 +1374,10 @@ fn cmd_audit_core(args: &[String]) -> ExitCode {
             continue;
         }
         let Ok(src) = fs::read_to_string(path) else {
-            eprintln!("cannot read {}", path.display());
+            eprintln!(
+                "cannot read {}",
+                escape_control_bytes(&path.to_string_lossy())
+            );
             return ExitCode::from(2);
         };
         // R4 P2-5 reconciliation: the strict walker/cfg exclusion is the fix;
@@ -1324,9 +1411,12 @@ fn cmd_audit_manifests(args: &[String]) -> ExitCode {
     }
     let mut failed = false;
     for path in args {
-        let Ok(src) = fs::read_to_string(path) else {
-            eprintln!("cannot read {path}");
-            return ExitCode::from(2);
+        let src = match read_regular_file_bounded(path) {
+            Ok(src) => src,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::from(2);
+            }
         };
         let mut diags = audit_cargo_manifest(path, &src, true);
 
@@ -1496,7 +1586,10 @@ fn reject_non_regular_modes(records: &[RawDiffRecord]) -> bool {
             println!(
                 "move-check: FAIL {}: non-regular git mode {} -> {} (status {}); \
                  symlinks and submodules are never read as Rust source",
-                record.path, record.src_mode, record.dst_mode, record.status
+                escape_control_bytes(&record.path),
+                record.src_mode,
+                record.dst_mode,
+                record.status
             );
             return true;
         }
@@ -1534,7 +1627,9 @@ fn change_gate_violation(
             && !allowed.iter().any(|path| path == changed)
         {
             println!(
-                "move-check: FAIL {changed}: only {source}, new .rs files, and --allow paths may change"
+                "move-check: FAIL {}: only {}, new .rs files, and --allow paths may change",
+                escape_control_bytes(changed),
+                escape_control_bytes(source)
             );
             return true;
         }
@@ -1762,7 +1857,7 @@ fn cmd_move_check(args: &[String]) -> ExitCode {
     let opts = match parse_move_check_args(args) {
         Ok(opts) => opts,
         Err(msg) => {
-            eprintln!("{msg}");
+            eprintln!("{}", escape_control_bytes(&msg));
             return ExitCode::from(2);
         }
     };
@@ -1775,7 +1870,7 @@ fn cmd_move_check(args: &[String]) -> ExitCode {
     let git_bin = match trusted_git::resolve_trusted_git(Path::new(repo)) {
         Ok(bin) => bin,
         Err(err) => {
-            eprintln!("move-check: {err}");
+            eprintln!("move-check: {}", escape_control_bytes(&err));
             return ExitCode::from(2);
         }
     };
@@ -1784,7 +1879,7 @@ fn cmd_move_check(args: &[String]) -> ExitCode {
     let (base_commit, head_commit) = match resolve_pinned_commits(&git_bin, repo, base, head) {
         Ok(commits) => commits,
         Err(err) => {
-            eprintln!("move-check: {err}");
+            eprintln!("move-check: {}", escape_control_bytes(&err));
             return ExitCode::from(2);
         }
     };
@@ -1792,7 +1887,7 @@ fn cmd_move_check(args: &[String]) -> ExitCode {
     let records = match fetch_raw_diff_records(&git_bin, repo, &base_commit, &head_commit) {
         Ok(records) => records,
         Err(err) => {
-            eprintln!("move-check: {err}");
+            eprintln!("move-check: {}", escape_control_bytes(&err));
             return ExitCode::from(2);
         }
     };
@@ -1816,13 +1911,13 @@ fn cmd_move_check(args: &[String]) -> ExitCode {
         Ok(messages) => {
             if !messages.is_empty() {
                 for message in messages {
-                    println!("move-check: FAIL {message}");
+                    println!("move-check: FAIL {}", escape_control_bytes(&message));
                 }
                 return ExitCode::from(1);
             }
         }
         Err(err) => {
-            eprintln!("move-check: {err}");
+            eprintln!("move-check: {}", escape_control_bytes(&err));
             return ExitCode::from(2);
         }
     }
@@ -1837,7 +1932,7 @@ fn cmd_move_check(args: &[String]) -> ExitCode {
     ) {
         Ok(sources) => sources,
         Err(err) => {
-            eprintln!("move-check: {err}");
+            eprintln!("move-check: {}", escape_control_bytes(&err));
             return ExitCode::from(2);
         }
     };
@@ -1856,7 +1951,7 @@ fn cmd_move_check(args: &[String]) -> ExitCode {
     let head_context = match load_head_tree_context(&git_bin, repo, &head_commit) {
         Ok(context) => context,
         Err(err) => {
-            eprintln!("move-check: {err}");
+            eprintln!("move-check: {}", escape_control_bytes(&err));
             return ExitCode::from(2);
         }
     };
@@ -1915,19 +2010,26 @@ fn fetch_raw_diff_records(
 /// report, returning the process exit code (`0` pass, `1` policy violation).
 fn emit_move_report(report: &MoveCheckReport, source: &str, added_count: usize) -> ExitCode {
     for flag in &report.flags {
-        println!("move-check: look: {}: {}", flag.location, flag.message);
+        println!(
+            "move-check: look: {}: {}",
+            escape_control_bytes(&flag.location),
+            escape_control_bytes(&flag.message)
+        );
     }
     if report.ok {
         println!(
             "move-check: pass: {} tokens moved from {} into {} new file(s)",
-            report.moved_items, source, added_count
+            report.moved_items,
+            escape_control_bytes(source),
+            added_count
         );
         ExitCode::SUCCESS
     } else {
         for violation in &report.violations {
             println!(
                 "move-check: FAIL {}: {}",
-                violation.location, violation.message
+                escape_control_bytes(&violation.location),
+                escape_control_bytes(&violation.message)
             );
         }
         ExitCode::from(1)

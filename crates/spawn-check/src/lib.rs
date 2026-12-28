@@ -12,7 +12,7 @@ pub mod lints;
 pub mod move_check;
 pub mod tests_audit;
 
-use proc_macro2::{LineColumn, Span};
+use proc_macro2::Span;
 use serde::{Deserialize, Serialize};
 
 pub use invariants::{
@@ -41,48 +41,16 @@ pub(crate) fn slice_span(source: &str, span: Span) -> Option<&str> {
 
 /// Return the inclusive-start / exclusive-end byte offsets of a span in `source`.
 ///
-/// With `span-locations`, a token span's end column is the column immediately
-/// after its last character, so the returned range is the exact token byte range.
+/// `proc_macro2::Span::byte_range` (the `span-locations` feature, enabled by
+/// this crate) exposes the exact byte offsets directly, so span slicing is
+/// O(1) instead of rescanning the source from the beginning for every call.
 pub(crate) fn span_byte_range(source: &str, span: Span) -> Option<(usize, usize)> {
-    let start = line_col_to_byte(source, span.start())?;
-    let end = line_col_to_byte(source, span.end())?;
-    Some((start, end))
-}
-
-/// Map a 1-based line / 0-based column [`LineColumn`] to a byte offset.
-fn line_col_to_byte(source: &str, lc: LineColumn) -> Option<usize> {
-    if lc.line == 0 {
-        return None;
+    let range = span.byte_range();
+    if range.start <= range.end && range.end <= source.len() {
+        Some((range.start, range.end))
+    } else {
+        None
     }
-    let mut cur_line = 1usize;
-    let mut line_start = 0usize;
-    if lc.line > 1 {
-        for (idx, ch) in source.char_indices() {
-            if ch == '\n' {
-                cur_line += 1;
-                if cur_line == lc.line {
-                    line_start = idx + 1;
-                    break;
-                }
-            }
-        }
-        if cur_line != lc.line {
-            return None;
-        }
-    }
-    let rest = &source[line_start..];
-    let mut col_chars = 0usize;
-    for (rel_byte, ch) in rest.char_indices() {
-        if col_chars == lc.column {
-            return Some(line_start + rel_byte);
-        }
-        if ch == '\n' {
-            break;
-        }
-        col_chars += 1;
-    }
-    (col_chars == lc.column)
-        .then_some(line_start + rest.len().min(rest.find('\n').unwrap_or(rest.len())))
 }
 
 /// Severity of a static check finding.

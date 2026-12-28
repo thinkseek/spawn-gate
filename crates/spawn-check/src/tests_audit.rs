@@ -229,12 +229,34 @@ impl TestFileVisitor<'_> {
     }
 }
 
+/// Normalize a single path segment identifier by stripping the raw-identifier
+/// prefix (`r#test` -> `test`).
+fn normalized_ident(ident: &syn::Ident) -> String {
+    let raw = ident.to_string();
+    raw.strip_prefix("r#").unwrap_or(&raw).to_string()
+}
+
+/// Whether `path` is a single segment naming `expected`, ignoring any `r#`
+/// raw-identifier prefix.
+fn path_is_named(path: &syn::Path, expected: &str) -> bool {
+    path.segments.len() == 1
+        && path
+            .segments
+            .first()
+            .is_some_and(|seg| normalized_ident(&seg.ident) == expected)
+}
+
 /// True when a path names the test attribute in any spelling: bare `test`,
 /// or a qualified path whose final segment is `test`
-/// (`core::prelude::v1::test`, `std::test`).
+/// (`core::prelude::v1::test`, `std::test`), including raw-identifier
+/// spellings such as `r#test`.
 fn path_is_test_attr(path: &syn::Path) -> bool {
-    path.is_ident("test")
-        || (path.segments.len() > 1 && path.segments.last().is_some_and(|seg| seg.ident == "test"))
+    path_is_named(path, "test")
+        || (path.segments.len() > 1
+            && path
+                .segments
+                .last()
+                .is_some_and(|seg| normalized_ident(&seg.ident) == "test"))
 }
 
 /// Inspect one payload meta of a `#[cfg_attr(cond, ...)]` attribute. A
@@ -253,7 +275,7 @@ fn meta_payload_is_test(meta: &Meta) -> bool {
             if path_is_test_attr(&list.path) {
                 return true;
             }
-            if !list.path.is_ident("cfg_attr") {
+            if !path_is_named(&list.path, "cfg_attr") {
                 return false;
             }
             let Ok(entries) = parse_meta_entries(&list.tokens) else {
@@ -276,7 +298,7 @@ fn is_test_attr(attr: &Attribute) -> bool {
     // the test attribute inside the conditional payload. The cfg condition
     // itself (e.g. `cfg_attr(test, ...)`) is never mistaken for the test
     // attribute because only payload arguments after the condition are read.
-    if attr.path().is_ident("cfg_attr")
+    if path_is_named(attr.path(), "cfg_attr")
         && let Meta::List(list) = &attr.meta
     {
         let Ok(entries) = parse_meta_entries(&list.tokens) else {
@@ -294,7 +316,7 @@ fn has_test_attr(attrs: &[Attribute]) -> bool {
 fn has_should_panic_attr(attrs: &[Attribute]) -> bool {
     attrs
         .iter()
-        .any(|attr| attr.path().is_ident("should_panic"))
+        .any(|attr| path_is_named(attr.path(), "should_panic"))
 }
 
 fn is_noop_stmt(stmt: &Stmt) -> bool {
@@ -1878,6 +1900,29 @@ fn r14_p2_5_wild_assert() {
             kind_count(&diags, CheckKind::TautologicalAssertion),
             1,
             "wildcard-wrapped tautological assert must still be flagged: {diags:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod audit47_test_attr_tests {
+    use super::*;
+
+    #[test]
+    fn sc5_raw_test_and_should_panic_attrs_are_recognized() {
+        let empty = audit_rust_tests("x.rs", "#[r#test]\nfn t() {}\n");
+        assert!(
+            empty.iter().any(|d| d.kind == CheckKind::EmptyTestBody),
+            "raw #[r#test] must be audited: {empty:?}"
+        );
+
+        let panicking = audit_rust_tests(
+            "x.rs",
+            "#[r#test]\n#[r#should_panic]\nfn t() { let x = 1; }\n",
+        );
+        assert!(
+            !panicking.iter().any(|d| d.kind == CheckKind::NoAssertions),
+            "raw #[r#should_panic] must suppress NoAssertions: {panicking:?}"
         );
     }
 }

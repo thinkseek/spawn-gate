@@ -150,7 +150,7 @@ fn objective_basic_matches_live_shell_hash() {
 
     assert_hash_stdout(
         &out,
-        "ec15f34fc3442518079ec334a8f5fe709679493cb29a65982ec4299da3e577ae",
+        "e730757ce26e0d988833cc9dddb0c2601e29ed73c3a120a2271c96409a79c475",
     );
 }
 
@@ -180,7 +180,7 @@ fn objective_alone_with_deps_matches_live_shell_hash() {
 
     assert_hash_stdout(
         &out,
-        "8711964eac0f9d52713476b4ca3af2b8f7f8dd8dd7599bb8c21b010e2ca7bcb9",
+        "80e36f3d104d8388f02e1f943db9eacfb7825492b50bdb241a6c4a65b052f9c6",
     );
 }
 
@@ -210,7 +210,7 @@ fn objective_dash_base_commit_matches_live_shell_hash() {
 
     assert_hash_stdout(
         &out,
-        "440ba2dd06ac569d3071c5753ec949c08bdbb6f2690bdbbc8d1aacce7f3edc1f",
+        "284800b473d0ed565a55ca2010e72cf8134506b50e31282500c9fce2d7426def",
     );
 }
 
@@ -235,7 +235,7 @@ fn listing_basic_matches_live_shell_hash() {
 
     assert_hash_stdout(
         &out,
-        "cc1331f8106f90986fa33dd4e1f02fb151c468f0ebe5e2b8511ca46feec2ad5a",
+        "d6a8a193f6c8b5c81d16e914a8f3e780b18e44da4eeb87b9c95ff03689f0a5e3",
     );
 }
 
@@ -257,7 +257,7 @@ fn listing_no_lock_matches_live_shell_hash() {
 
     assert_hash_stdout(
         &out,
-        "13a638640d8e65b489d6a125767f2b027d80e897ada2b3d547b9caabb0512f27",
+        "bcc809c89a8bdeaca2cf7ad366243338a528a05d2266292d70a5e991dc779548",
     );
 }
 
