@@ -646,13 +646,14 @@ fn cmd_audit_touched(args: &[String]) -> ExitCode {
     };
     let touched_path = parsed.touched_path.as_path();
     let candidate_root = parsed.candidate_root.as_path();
-    let bytes = match fs::read(touched_path) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            eprintln!("cannot read touched file {}: {err}", touched_path.display());
-            return ExitCode::from(2);
-        }
-    };
+    let bytes =
+        match spawn_gate::static_checks::read_protocol_file_bounded(touched_path, "touched file") {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::from(2);
+            }
+        };
     let format = parsed.format.unwrap_or_else(|| {
         if looks_like_unified_diff(&bytes) {
             TouchedInputFormat::Diff

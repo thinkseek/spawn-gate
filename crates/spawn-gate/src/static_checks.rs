@@ -30,6 +30,101 @@ use crate::protected::{ProtectedRules, check_protected_and_build};
 /// reader bound).
 const MAX_AUDIT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Open a protocol/lint input with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` so a
+/// symlink, FIFO, or device planted at the path can neither redirect the read
+/// nor block it. Returns the verified regular-file handle.
+#[cfg(unix)]
+fn open_protocol_file_nofollow(path: &Path, label: &str) -> Result<File, String> {
+    use rustix::fs::{Mode, OFlags};
+    let owned = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|err| {
+        if err == rustix::io::Errno::LOOP {
+            format!(
+                "cannot read {label} `{}`: is a symlink; symlinks are not followed",
+                path.display()
+            )
+        } else {
+            format!(
+                "cannot read {label} `{}`: open failed: {err}",
+                path.display()
+            )
+        }
+    })?;
+    Ok(File::from(owned))
+}
+
+#[cfg(not(unix))]
+fn open_protocol_file_nofollow(path: &Path, label: &str) -> Result<File, String> {
+    OpenOptions::new().read(true).open(path).map_err(|err| {
+        format!(
+            "cannot read {label} `{}`: open failed: {err}",
+            path.display()
+        )
+    })
+}
+
+/// Read one protocol or lint input (`audit-touched`, `--touched-diff`,
+/// `--touched-rust`, lint config, and `.rs` lint walk) through the shared
+/// bounded no-follow reader: the descriptor is opened with
+/// `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, `fstat` must report a regular file
+/// (symlinks, FIFOs, devices, sockets, and directories are rejected), and at
+/// most `MAX_AUDIT_FILE_BYTES` bytes may be read.
+pub fn read_protocol_file_bounded(path: &Path, label: &str) -> Result<Vec<u8>, String> {
+    let file = open_protocol_file_nofollow(path, label)?;
+    let meta = file.metadata().map_err(|err| {
+        format!(
+            "cannot read {label} `{}`: cannot fstat opened file: {err}",
+            path.display()
+        )
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "cannot read {label} `{}`: not a regular file (FIFO/device/socket/directory rejected)",
+            path.display()
+        ));
+    }
+    if meta.len() > MAX_AUDIT_FILE_BYTES {
+        return Err(format!(
+            "cannot read {label} `{}`: {} bytes, exceeding the {MAX_AUDIT_FILE_BYTES} byte audit bound",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let capacity = usize::try_from(meta.len())
+        .unwrap_or(0)
+        .min(usize::try_from(MAX_AUDIT_FILE_BYTES).unwrap_or(0));
+    let mut bytes = Vec::with_capacity(capacity);
+    let mut handle = file.take(MAX_AUDIT_FILE_BYTES + 1);
+    handle.read_to_end(&mut bytes).map_err(|err| {
+        format!(
+            "cannot read {label} `{}`: cannot read bytes: {err}",
+            path.display()
+        )
+    })?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_AUDIT_FILE_BYTES {
+        return Err(format!(
+            "cannot read {label} `{}`: exceeds the {MAX_AUDIT_FILE_BYTES} byte audit bound",
+            path.display()
+        ));
+    }
+    Ok(bytes)
+}
+
+/// UTF-8 wrapper over [`read_protocol_file_bounded`].
+pub fn read_protocol_utf8_bounded(path: &Path, label: &str) -> Result<String, String> {
+    let bytes = read_protocol_file_bounded(path, label)?;
+    String::from_utf8(bytes).map_err(|err| {
+        format!(
+            "cannot read {label} `{}`: not valid UTF-8: {err}",
+            path.display()
+        )
+    })
+}
+
 /// Which stage of static checks to execute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StaticCheckStage {
@@ -149,9 +244,7 @@ pub fn run_static_checks(
             return Ok(Some(rej));
         }
         if let Some(diff_path) = input.touched_diff_path {
-            let bytes = fs::read(diff_path).map_err(|err| {
-                format!("cannot read touched-diff `{}`: {err}", diff_path.display())
-            })?;
+            let bytes = read_protocol_file_bounded(diff_path, "touched-diff")?;
             let entries = parse_touched_diff(&bytes)?;
             if let Some(rej) = audit_touched_entries(candidate_dir, &entries)? {
                 return Ok(Some(rej));
@@ -695,8 +788,7 @@ fn collect_clippy_lines(root: &Path) -> Result<Vec<String>, String> {
     let mut lines = Vec::new();
     for rel in collect_files_named(root, &["clippy.toml", ".clippy.toml"])? {
         let full = root.join(rel.strip_prefix("./").unwrap_or(&rel));
-        let content = fs::read_to_string(&full)
-            .map_err(|err| format!("cannot read `{}`: {err}", full.display()))?;
+        let content = read_protocol_utf8_bounded(&full, "clippy.toml")?;
         for raw_line in content.lines() {
             lines.push(format!("{rel}: {raw_line}"));
         }
@@ -738,16 +830,16 @@ fn is_pure_workspace_inheritance(cfg: &ManifestLintConfig) -> bool {
 
 /// Collect every gate-relevant inner lint attribute in `.rs` files AND in
 /// non-`.rs` module files reached through `#[path = "..."] mod ...;`
-/// declarations. A crate-level relaxation cannot be hidden in a `.inc` /
-/// generated module excluded from the `.rs` walk.
+/// declarations or literal `include!("...")` edges. A crate-level relaxation
+/// cannot be hidden in a `.inc` / generated module excluded from the `.rs`
+/// walk.
 fn collect_crate_lints(root: &Path) -> Result<BTreeSet<String>, String> {
     let mut set = BTreeSet::new();
     let mut visited: BTreeSet<String> = BTreeSet::new();
     let mut queue: VecDeque<(String, String)> = VecDeque::new();
     for rel in collect_rs_files(root)? {
         let full = root.join(rel.strip_prefix("./").unwrap_or(&rel));
-        let content = fs::read_to_string(&full)
-            .map_err(|err| format!("cannot read `{}`: {err}", full.display()))?;
+        let content = read_protocol_utf8_bounded(&full, "Rust source")?;
         if visited.insert(rel.clone()) {
             queue.push_back((rel, content));
         }
@@ -756,9 +848,29 @@ fn collect_crate_lints(root: &Path) -> Result<BTreeSet<String>, String> {
         extract_crate_lints_into(&rel, &content, &mut set);
         for target in extract_path_module_targets(&content)? {
             let target_rel = resolve_path_attribute_target(&rel, &target)?;
-            if visited.insert(target_rel.clone())
-                && let Some(target_content) = read_path_module_target(root, &target_rel)?
-            {
+            if visited.contains(&target_rel) {
+                continue;
+            }
+            match read_path_module_target(root, &target_rel)? {
+                Some(target_content) => {
+                    visited.insert(target_rel.clone());
+                    queue.push_back((target_rel, target_content));
+                }
+                None if target.cfg_gated => {}
+                None => {
+                    return Err(format!(
+                        "#[path] module target `{target_rel}` declared in `{rel}` is missing"
+                    ));
+                }
+            }
+        }
+        for include in extract_include_targets(&content)? {
+            let target_rel = resolve_include_target(&rel, &include)?;
+            if visited.contains(&target_rel) {
+                continue;
+            }
+            if let Some(target_content) = read_path_module_target(root, &target_rel)? {
+                visited.insert(target_rel.clone());
                 queue.push_back((target_rel, target_content));
             }
         }
@@ -766,37 +878,112 @@ fn collect_crate_lints(root: &Path) -> Result<BTreeSet<String>, String> {
     Ok(set)
 }
 
-/// Return the decoded `#[path = "..."]` attribute value when `attr_inner` (the
-/// contents between the outer attribute brackets) is exactly a `path` key
-/// with a string literal. Other attributes return `Ok(None)`.
-fn parse_path_attribute(attr_inner: &str) -> Result<Option<String>, String> {
-    let bytes = attr_inner.as_bytes();
-    let mut pos = skip_trivia(bytes, 0);
-    if !(keyword_matches_at(bytes, pos, b"path")
-        && is_ident_start_boundary(bytes, pos)
-        && is_ident_end_boundary(bytes, pos + 4))
-    {
-        return Ok(None);
+/// One `#[path = "..."] mod ...` declaration discovered in a source file,
+/// together with the inline-`mod` directory components enclosing it and
+/// whether the module declaration is `#[cfg(...)]`-gated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PathModuleTarget {
+    path: String,
+    inline_modules: Vec<String>,
+    cfg_gated: bool,
+}
+
+/// Split an attribute meta list (`path = "x", cfg_attr(cond, path = "y")`)
+/// at top-level commas, respecting nested delimiters, comments, and literals.
+fn split_meta_items(bytes: &[u8]) -> Result<Vec<&[u8]>, String> {
+    let mut items = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if let Some(next) = skip_lexed_token(bytes, pos) {
+            pos = next;
+            continue;
+        }
+        match bytes[pos] {
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                pos += 1;
+            }
+            b')' | b']' | b'}' => {
+                if depth == 0 {
+                    return Err(format!(
+                        "malformed attribute meta (unbalanced delimiter): {}",
+                        String::from_utf8_lossy(bytes)
+                    ));
+                }
+                depth -= 1;
+                pos += 1;
+            }
+            b',' if depth == 0 => {
+                items.push(&bytes[start..pos]);
+                pos += 1;
+                start = pos;
+            }
+            _ => pos += 1,
+        }
     }
-    pos = skip_trivia(bytes, pos + 4);
-    if bytes.get(pos) != Some(&b'=') {
+    if depth != 0 {
         return Err(format!(
-            "malformed #[path] attribute (missing `=`): {attr_inner:?}"
+            "malformed attribute meta (unbalanced delimiter): {}",
+            String::from_utf8_lossy(bytes)
         ));
     }
-    pos = skip_trivia(bytes, pos + 1);
-    let (decoded, end) = if bytes.get(pos) == Some(&b'"') {
+    items.push(&bytes[start..]);
+    Ok(items)
+}
+
+/// Scan from `open` (which must hold `open_byte`) to the matching
+/// `close_byte`, skipping comments and literals.
+fn scan_balanced_delimiter(
+    bytes: &[u8],
+    open: usize,
+    open_byte: u8,
+    close_byte: u8,
+) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut pos = open + 1;
+    while pos < bytes.len() {
+        if let Some(next) = skip_lexed_token(bytes, pos) {
+            pos = next;
+            continue;
+        }
+        if bytes[pos] == open_byte {
+            depth += 1;
+        } else if bytes[pos] == close_byte {
+            depth -= 1;
+            if depth == 0 {
+                return Some(pos);
+            }
+        }
+        pos += 1;
+    }
+    None
+}
+
+/// Parse a single string literal (ordinary or raw) at `pos`, decoding its
+/// Rust escapes. Non-literal tokens are rejected fail-closed.
+fn parse_module_string_literal(
+    bytes: &[u8],
+    pos: usize,
+    context: &str,
+) -> Result<(String, usize), String> {
+    if bytes.get(pos) == Some(&b'"') {
         let end = skip_quoted_string(bytes, pos);
         if end <= pos + 1 || bytes.get(end - 1) != Some(&b'"') {
             return Err(format!(
-                "malformed #[path] attribute (unterminated string literal): {attr_inner:?}"
+                "malformed {context} attribute (unterminated string literal): {}",
+                String::from_utf8_lossy(bytes)
             ));
         }
-        (decode_rust_string_literal(&bytes[pos + 1..end - 1])?, end)
-    } else if bytes.get(pos) == Some(&b'r') {
+        let decoded = decode_rust_string_literal(&bytes[pos + 1..end - 1])?;
+        return Ok((decoded, end));
+    }
+    if bytes.get(pos) == Some(&b'r') {
         let Some(end) = raw_string_span(bytes, pos) else {
             return Err(format!(
-                "malformed #[path] attribute (expected string literal): {attr_inner:?}"
+                "malformed {context} attribute (expected string literal): {}",
+                String::from_utf8_lossy(bytes)
             ));
         };
         let mut quote = pos + 1;
@@ -805,34 +992,112 @@ fn parse_path_attribute(attr_inner: &str) -> Result<Option<String>, String> {
         }
         if bytes.get(quote) != Some(&b'"') {
             return Err(format!(
-                "malformed #[path] attribute (expected string literal): {attr_inner:?}"
+                "malformed {context} attribute (expected string literal): {}",
+                String::from_utf8_lossy(bytes)
             ));
         }
         let hash_count = quote - (pos + 1);
         let close_len = hash_count + 1;
         if end < quote + 1 + close_len || bytes.get(end - close_len) != Some(&b'"') {
             return Err(format!(
-                "malformed #[path] attribute (unterminated raw string literal): {attr_inner:?}"
+                "malformed {context} attribute (unterminated raw string literal): {}",
+                String::from_utf8_lossy(bytes)
             ));
         }
         let inner = &bytes[quote + 1..end - close_len];
-        (
-            String::from_utf8(inner.to_vec())
-                .map_err(|err| format!("#[path] literal is not valid UTF-8: {err}"))?,
-            end,
-        )
-    } else {
-        return Err(format!(
-            "malformed #[path] attribute (expected string literal): {attr_inner:?}"
-        ));
-    };
-    let rest = skip_trivia(bytes, end);
-    if rest != bytes.len() {
-        return Err(format!(
-            "malformed #[path] attribute (trailing tokens): {attr_inner:?}"
-        ));
+        let decoded = String::from_utf8(inner.to_vec())
+            .map_err(|err| format!("{context} literal is not valid UTF-8: {err}"))?;
+        return Ok((decoded, end));
     }
-    Ok(Some(decoded))
+    Err(format!(
+        "malformed {context} attribute (expected string literal): {}",
+        String::from_utf8_lossy(bytes)
+    ))
+}
+
+/// Parse the meta list inside one outer attribute and push every
+/// `path = "literal"` target it carries, recursively descending through
+/// `cfg_attr(condition, ...)` payloads. A `path` item with a non-literal value
+/// anywhere in a `cfg_attr` fails closed.
+fn parse_path_meta_items(bytes: &[u8], out: &mut Vec<String>) -> Result<(), String> {
+    for item in split_meta_items(bytes)? {
+        let pos = skip_trivia(item, 0);
+        if pos >= item.len() {
+            continue;
+        }
+        if keyword_matches_at(item, pos, b"path")
+            && is_ident_start_boundary(item, pos)
+            && is_ident_end_boundary(item, pos + 4)
+        {
+            let after = skip_trivia(item, pos + 4);
+            if item.get(after) != Some(&b'=') {
+                return Err(format!(
+                    "malformed #[path] attribute (missing `=`): {}",
+                    String::from_utf8_lossy(bytes)
+                ));
+            }
+            let value_pos = skip_trivia(item, after + 1);
+            let (decoded, end) = parse_module_string_literal(item, value_pos, "#[path]")?;
+            if skip_trivia(item, end) != item.len() {
+                return Err(format!(
+                    "malformed #[path] attribute (trailing tokens): {}",
+                    String::from_utf8_lossy(bytes)
+                ));
+            }
+            out.push(decoded);
+        } else if keyword_matches_at(item, pos, b"cfg_attr")
+            && is_ident_start_boundary(item, pos)
+            && is_ident_end_boundary(item, pos + 8)
+        {
+            let after = skip_trivia(item, pos + 8);
+            if item.get(after) != Some(&b'(') {
+                return Err(format!(
+                    "malformed cfg_attr attribute (missing `(`): {}",
+                    String::from_utf8_lossy(bytes)
+                ));
+            }
+            let Some(close) = scan_balanced_delimiter(item, after, b'(', b')') else {
+                return Err(format!(
+                    "malformed cfg_attr attribute (unterminated meta list): {}",
+                    String::from_utf8_lossy(bytes)
+                ));
+            };
+            let parts = split_meta_items(&item[after + 1..close])?;
+            for nested in parts.into_iter().skip(1) {
+                parse_path_meta_items(nested, out)?;
+            }
+            if skip_trivia(item, close + 1) != item.len() {
+                return Err(format!(
+                    "malformed cfg_attr attribute (trailing tokens): {}",
+                    String::from_utf8_lossy(bytes)
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Return every `#[path = "..."]` (including nested `cfg_attr` path payloads)
+/// value carried by the outer attribute contents `attr_inner`. Other
+/// attributes return an empty vector.
+fn parse_path_attribute(attr_inner: &str) -> Result<Vec<String>, String> {
+    let mut paths = Vec::new();
+    parse_path_meta_items(attr_inner.as_bytes(), &mut paths)?;
+    Ok(paths)
+}
+
+/// Whether an outer attribute is a direct `#[cfg(...)]` gate.
+fn attribute_is_cfg_gate(attr_inner: &str) -> bool {
+    let bytes = attr_inner.as_bytes();
+    let pos = skip_trivia(bytes, 0);
+    if !(keyword_matches_at(bytes, pos, b"cfg")
+        && is_ident_start_boundary(bytes, pos)
+        && is_ident_end_boundary(bytes, pos + 3))
+    {
+        return false;
+    }
+    let after = skip_trivia(bytes, pos + 3);
+    bytes.get(after) == Some(&b'(')
 }
 
 /// Decode the inside of a Rust string literal used by `#[path = "..."]`.
@@ -901,15 +1166,27 @@ fn decode_rust_string_literal(inner: &[u8]) -> Result<String, String> {
     String::from_utf8(out).map_err(|err| format!("#[path] literal is not valid UTF-8: {err}"))
 }
 
-/// Find every `#[path = "..."] mod ...` target in `content`. Comments and
-/// literals are skipped by the shared lexer so a commented/spoofed attribute
-/// cannot influence module discovery; other outer attributes and visibility
-/// tokens between `#[path]` and `mod` are tolerated.
-fn extract_path_module_targets(content: &str) -> Result<Vec<String>, String> {
+/// Find every `#[path = "..."] mod ...` target in `content` (including
+/// `cfg_attr`-wrapped path attributes), recording the inline-`mod` enclosing
+/// module directory components and whether the declaration is `#[cfg(...)]`-
+/// gated. Comments and literals are skipped by the shared lexer so a
+/// commented/spoofed attribute cannot influence module discovery; other outer
+/// attributes and visibility tokens between `#[path]` and `mod` are
+/// tolerated.
+#[allow(clippy::too_many_lines)]
+fn extract_path_module_targets(content: &str) -> Result<Vec<PathModuleTarget>, String> {
+    struct PendingMod {
+        name: String,
+        attr_paths: Vec<String>,
+        cfg_gated: bool,
+    }
     let bytes = content.as_bytes();
     let n = bytes.len();
     let mut targets = Vec::new();
-    let mut pending_path: Option<String> = None;
+    let mut pending_paths: Vec<String> = Vec::new();
+    let mut pending_cfg_gated = false;
+    let mut pending_mod: Option<PendingMod> = None;
+    let mut brace_stack: Vec<Option<Vec<String>>> = Vec::new();
     let mut pos = 0usize;
     while pos < n {
         if let Some(next) = skip_lexed_token(bytes, pos) {
@@ -935,8 +1212,13 @@ fn extract_path_module_targets(content: &str) -> Result<Vec<String>, String> {
                 && bytes[after_hash] == b'['
                 && let Some(end) = scan_balanced_attr(bytes, after_hash)
             {
-                if let Some(path) = parse_path_attribute(&content[after_hash + 1..end])? {
-                    pending_path = Some(path);
+                let inner = &content[after_hash + 1..end];
+                let paths = parse_path_attribute(inner)?;
+                if !paths.is_empty() {
+                    pending_paths = paths;
+                }
+                if attribute_is_cfg_gate(inner) {
+                    pending_cfg_gated = true;
                 }
                 pos = end + 1;
                 continue;
@@ -947,67 +1229,228 @@ fn extract_path_module_targets(content: &str) -> Result<Vec<String>, String> {
         if keyword_matches_at(bytes, pos, b"mod")
             && is_ident_start_boundary(bytes, pos)
             && is_ident_end_boundary(bytes, pos + 3)
+            && let Some((path, terminator)) = parse_mod_path(bytes, pos + 3)
         {
-            if let Some(path) = pending_path.take() {
-                targets.push(path);
-            }
-            pos += 3;
+            let attr_paths = std::mem::take(&mut pending_paths);
+            let cfg_gated = std::mem::replace(&mut pending_cfg_gated, false);
+            pending_mod = Some(PendingMod {
+                name: path,
+                attr_paths,
+                cfg_gated,
+            });
+            pos = terminator;
             continue;
         }
-        if matches!(byte, b';' | b'{' | b'}') {
-            pending_path = None;
+        match byte {
+            b'{' => {
+                let frame = pending_mod.take().map(|pending| {
+                    if let Some(override_path) = pending.attr_paths.last() {
+                        inline_override_components(override_path)
+                    } else {
+                        mod_path_components(&pending.name)
+                    }
+                });
+                brace_stack.push(frame);
+                pending_paths.clear();
+                pending_cfg_gated = false;
+                pos += 1;
+            }
+            b'}' => {
+                if !brace_stack.is_empty() {
+                    brace_stack.pop();
+                }
+                pending_mod = None;
+                pending_paths.clear();
+                pending_cfg_gated = false;
+                pos += 1;
+            }
+            b';' => {
+                if let Some(pending) = pending_mod.take()
+                    && !pending.attr_paths.is_empty()
+                {
+                    let inline_modules: Vec<String> = brace_stack
+                        .iter()
+                        .filter_map(|frame| frame.as_ref())
+                        .flatten()
+                        .cloned()
+                        .collect();
+                    for target_path in pending.attr_paths {
+                        targets.push(PathModuleTarget {
+                            path: target_path,
+                            inline_modules: inline_modules.clone(),
+                            cfg_gated: pending.cfg_gated,
+                        });
+                    }
+                }
+                pending_paths.clear();
+                pending_cfg_gated = false;
+                pos += 1;
+            }
+            _ => pos += 1,
+        }
+    }
+    Ok(targets)
+}
+
+fn mod_path_components(path: &str) -> Vec<String> {
+    path.split("::")
+        .map(|segment| segment.strip_prefix("r#").unwrap_or(segment))
+        .filter(|segment| !segment.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn inline_override_components(path: &str) -> Vec<String> {
+    path.split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .map(str::to_string)
+        .collect()
+}
+
+/// Find every literal `include!("...")` target (including
+/// `include![...]` / `include!{...}` and raw string literals). Comments and
+/// other literals are skipped by the shared lexer. Non-literal macro arguments
+/// (for example `include!(concat!(env!("OUT_DIR"), "/x.rs"))`) are ignored.
+fn extract_include_targets(content: &str) -> Result<Vec<String>, String> {
+    let bytes = content.as_bytes();
+    let n = bytes.len();
+    let mut targets = Vec::new();
+    let mut pos = 0usize;
+    while pos < n {
+        if let Some(next) = skip_lexed_token(bytes, pos) {
+            pos = next;
+            continue;
+        }
+        if keyword_matches_at(bytes, pos, b"include")
+            && is_ident_start_boundary(bytes, pos)
+            && is_ident_end_boundary(bytes, pos + 7)
+        {
+            let after = skip_trivia(bytes, pos + 7);
+            if bytes.get(after) == Some(&b'!') {
+                let delim_pos = skip_trivia(bytes, after + 1);
+                if matches!(bytes.get(delim_pos), Some(b'(' | b'[' | b'{')) {
+                    let value_pos = skip_trivia(bytes, delim_pos + 1);
+                    let is_ordinary = bytes.get(value_pos) == Some(&b'"');
+                    let is_raw = bytes.get(value_pos) == Some(&b'r')
+                        && raw_string_span(bytes, value_pos).is_some();
+                    if is_ordinary || is_raw {
+                        let (decoded, end) =
+                            parse_module_string_literal(bytes, value_pos, "include!")?;
+                        targets.push(decoded);
+                        pos = end;
+                        continue;
+                    }
+                }
+            }
         }
         pos += 1;
     }
     Ok(targets)
 }
 
-/// Resolve a `#[path]` target relative to the declaring file's parent
-/// directory, rejecting absolute/escaping paths fail-closed.
-fn resolve_path_attribute_target(declaring_rel: &str, target: &str) -> Result<String, String> {
+/// Directory components contributed by an inline `mod` scope for `#[path]`
+/// resolution. A non-mod-rs source file (`foo.rs`) contributes its file stem
+/// before the inline module components, matching rustc's module path rules.
+fn inline_path_base_components(declaring_rel: &str, inline_modules: &[String]) -> Vec<String> {
+    let stripped = declaring_rel.strip_prefix("./").unwrap_or(declaring_rel);
+    let (parent, file_name) = stripped
+        .rsplit_once('/')
+        .map_or(("", stripped), |(dir, name)| (dir, name));
+    let mut parts: Vec<String> = parent
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect();
+    if !inline_modules.is_empty() {
+        let is_mod_rs = matches!(file_name, "lib.rs" | "main.rs" | "mod.rs");
+        if !is_mod_rs
+            && let Some(stem) = file_name.strip_suffix(".rs")
+            && !stem.is_empty()
+        {
+            parts.push(stem.to_string());
+        }
+        for module in inline_modules {
+            for segment in module.split([':', '/']) {
+                let segment = segment.strip_prefix("r#").unwrap_or(segment);
+                match segment {
+                    "" | "." => {}
+                    ".." => {
+                        parts.pop();
+                    }
+                    other => parts.push(other.to_string()),
+                }
+            }
+        }
+    }
+    parts
+}
+
+/// Resolve a relative module/include target against `base_parts`, normalizing
+/// `.` and internal `..` lexically within the crate root. Paths that are
+/// empty, absolute, contain NUL/CR/LF, or escape the crate root are rejected
+/// fail-closed.
+fn resolve_module_target(
+    declaring_rel: &str,
+    target: &str,
+    base_parts: Vec<String>,
+    kind: &str,
+) -> Result<String, String> {
     if target.is_empty() {
-        return Err(format!("#[path] target is empty in `{declaring_rel}`"));
+        return Err(format!("{kind} target is empty in `{declaring_rel}`"));
     }
     if target.contains('\0') || target.contains('\r') || target.contains('\n') {
         return Err(format!(
-            "#[path] target in `{declaring_rel}` contains a control byte"
+            "{kind} target in `{declaring_rel}` contains a control byte"
         ));
     }
     if target.starts_with('/') {
         return Err(format!(
-            "#[path] target `{target}` in `{declaring_rel}` is absolute; refusing to read outside the crate root"
+            "{kind} target `{target}` in `{declaring_rel}` is absolute; refusing to read outside the crate root"
         ));
     }
-    let stripped_decl = declaring_rel.strip_prefix("./").unwrap_or(declaring_rel);
-    let parent = stripped_decl.rsplit_once('/').map_or("", |(dir, _)| dir);
-    let mut parts: Vec<&str> = Vec::new();
-    if !parent.is_empty() {
-        parts.extend(parent.split('/').filter(|part| !part.is_empty()));
-    }
+    let mut parts = base_parts;
     for segment in target.split('/') {
-        if segment.is_empty() || segment == "." {
-            return Err(format!(
-                "#[path] target `{target}` in `{declaring_rel}` has an invalid path segment"
-            ));
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(format!(
+                        "{kind} target `{target}` in `{declaring_rel}` escapes the crate root"
+                    ));
+                }
+            }
+            other => parts.push(other.to_string()),
         }
-        if segment == ".." {
-            return Err(format!(
-                "#[path] target `{target}` in `{declaring_rel}` escapes the crate root"
-            ));
-        }
-        parts.push(segment);
     }
     if parts.is_empty() {
         return Err(format!(
-            "#[path] target `{target}` in `{declaring_rel}` resolves to the crate root"
+            "{kind} target `{target}` in `{declaring_rel}` resolves to the crate root"
         ));
     }
     Ok(format!("./{}", parts.join("/")))
 }
 
-/// Read a `#[path]` module target safely: bounded regular file, no symlinks
-/// or special files, confined through the same no-follow component walk as
-/// touched Rust files. A missing target is skipped (it may be cfg-gated).
+/// Resolve a `#[path]` target relative to the declaring file's directory plus
+/// any enclosing inline-`mod` directory components.
+fn resolve_path_attribute_target(
+    declaring_rel: &str,
+    target: &PathModuleTarget,
+) -> Result<String, String> {
+    let base = inline_path_base_components(declaring_rel, &target.inline_modules);
+    resolve_module_target(declaring_rel, &target.path, base, "#[path]")
+}
+
+/// Resolve a literal `include!` target relative to the declaring file's
+/// parent directory.
+fn resolve_include_target(declaring_rel: &str, target: &str) -> Result<String, String> {
+    let base = inline_path_base_components(declaring_rel, &[]);
+    resolve_module_target(declaring_rel, target, base, "include!")
+}
+
+/// Read a `#[path]` / `include!` module target safely: bounded regular file,
+/// no symlinks or special files, confined through the same no-follow component
+/// walk as touched Rust files. Returns `Ok(None)` when the target is missing
+/// (callers enforce fail-closed handling for non-cfg-gated `#[path]`).
 fn read_path_module_target(root: &Path, rel_key: &str) -> Result<Option<String>, String> {
     let rel = rel_key.strip_prefix("./").unwrap_or(rel_key);
     let full = root.join(rel);
@@ -2397,12 +2840,7 @@ fn check_touched_rust_tests(
     candidate_dir: &Path,
     touched_rust_path: &Path,
 ) -> Result<Option<StaticRejection>, String> {
-    let tsv = fs::read_to_string(touched_rust_path).map_err(|err| {
-        format!(
-            "cannot read touched-rust `{}`: {err}",
-            touched_rust_path.display()
-        )
-    })?;
+    let tsv = read_protocol_utf8_bounded(touched_rust_path, "touched-rust")?;
     let entries = parse_touched_tsv(&tsv)?;
     audit_touched_entries(candidate_dir, &entries)
 }
@@ -4054,5 +4492,260 @@ mod diff_audit_tests {
         let err = audit_touched_entries(&root, &one_entry("src/big.rs"))
             .expect_err("oversized touched file must fail closed");
         assert!(err.contains("exceeding"), "err: {err}");
+    }
+
+    #[test]
+    fn cfg_attr_wrapped_path_module_lint_relaxation_is_rejected() {
+        let root = scratch("cfgattr-path-module");
+        let base = root.join("base");
+        let cand = root.join("cand");
+        let manifest =
+            "[package]\nname = \"root\"\nversion = \"0.1.0\"\n\n[lints]\nworkspace = true\n";
+        for side in [base.as_path(), cand.as_path()] {
+            write_cargo_toml(side, manifest);
+            fs::create_dir_all(side.join("src")).unwrap();
+            fs::write(
+                side.join("src/lib.rs"),
+                "#[cfg_attr(all(), path = \"mod.inc\")]\nmod hidden;\n",
+            )
+            .unwrap();
+            fs::write(side.join("src/mod.inc"), "pub fn hidden() {}\n").unwrap();
+        }
+        fs::write(
+            cand.join("src/mod.inc"),
+            "#![allow(dead_code)]\npub fn hidden() {}\n",
+        )
+        .unwrap();
+        let input = lint_input(Some(&base), Some(&cand));
+        let rej = expect_lint_rejection(
+            &input,
+            "crate lint relaxation in cfg_attr path module must reject",
+        );
+        assert!(
+            rej.reason.contains("relaxes crate-level lints"),
+            "reason: {}",
+            rej.reason
+        );
+        assert!(
+            rej.stdout_lines[0].contains("src/mod.inc"),
+            "stdout: {:?}",
+            rej.stdout_lines
+        );
+
+        let non_literal = scratch("cfgattr-nonliteral-path");
+        fs::create_dir_all(non_literal.join("src")).unwrap();
+        fs::write(
+            non_literal.join("src/lib.rs"),
+            "#[cfg_attr(unix, path = concat!(\"mod\", \".inc\"))]\nmod hidden;\n",
+        )
+        .unwrap();
+        let err = collect_crate_lints(&non_literal)
+            .expect_err("non-literal cfg_attr path must fail closed");
+        assert!(
+            err.contains("malformed") || err.contains("expected string literal"),
+            "err: {err}"
+        );
+    }
+
+    #[test]
+    fn inline_mod_path_resolution_tracks_scopes_and_normalizes_dots() {
+        let root = scratch("inline-path-normalize");
+        let base = root.join("base");
+        let cand = root.join("cand");
+        let manifest =
+            "[package]\nname = \"root\"\nversion = \"0.1.0\"\n\n[lints]\nworkspace = true\n";
+        for side in [base.as_path(), cand.as_path()] {
+            write_cargo_toml(side, manifest);
+            fs::create_dir_all(side.join("src/a/b/sub")).unwrap();
+            fs::write(
+                side.join("src/lib.rs"),
+                "mod a {\n    mod b {\n        #[path = \"./mod.inc\"]\n        mod hidden;\n    }\n    #[path = \"sub/../norm.inc\"]\n    mod norm;\n}\n",
+            )
+            .unwrap();
+            fs::write(side.join("src/a/b/mod.inc"), "pub fn hidden() {}\n").unwrap();
+            fs::write(side.join("src/a/norm.inc"), "pub fn norm() {}\n").unwrap();
+        }
+        fs::write(
+            cand.join("src/a/b/mod.inc"),
+            "#![allow(dead_code)]\npub fn hidden() {}\n",
+        )
+        .unwrap();
+        fs::write(cand.join("src/a/norm.inc"), "pub fn norm() {}\n").unwrap();
+        let input = lint_input(Some(&base), Some(&cand));
+        let rej = expect_lint_rejection(
+            &input,
+            "inline mod #[path] non-rs module relaxation must reject",
+        );
+        assert!(
+            rej.stdout_lines[0].contains("src/a/b/mod.inc"),
+            "stdout: {:?}",
+            rej.stdout_lines
+        );
+
+        // Direct sibling `sub/../norm.inc` normalization must resolve inside
+        // the inline module directory and remain discoverable.
+        let normalized = scratch("inline-path-dotdot");
+        fs::create_dir_all(normalized.join("src/a/sub")).unwrap();
+        fs::write(
+            normalized.join("src/lib.rs"),
+            "mod a {\n    #[path = \"sub/../norm.inc\"]\n    mod norm;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            normalized.join("src/a/norm.inc"),
+            "#![allow(dead_code)]\npub fn norm() {}\n",
+        )
+        .unwrap();
+        let lints = collect_crate_lints(&normalized).expect("internal .. must stay in crate");
+        assert!(
+            lints.iter().any(|key| key.contains("src/a/norm.inc")),
+            "normalized target must be audited: {lints:?}"
+        );
+
+        // Non-mod-rs source files contribute their file stem before inline
+        // module components (rustc module path semantics).
+        let non_mod_rs = scratch("inline-path-stem");
+        fs::create_dir_all(non_mod_rs.join("src/foo/a")).unwrap();
+        fs::write(
+            non_mod_rs.join("src/foo.rs"),
+            "mod a {\n    #[path = \"mod.inc\"]\n    mod hidden;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            non_mod_rs.join("src/foo/a/mod.inc"),
+            "#![allow(dead_code)]\npub fn hidden() {}\n",
+        )
+        .unwrap();
+        let lints = collect_crate_lints(&non_mod_rs).expect("stem-aware inline path resolves");
+        assert!(
+            lints.iter().any(|key| key.contains("src/foo/a/mod.inc")),
+            "stem-aware target must be audited: {lints:?}"
+        );
+
+        // A `#[path]` on an inline module overrides its directory for nested
+        // `#[path]` children instead of naming a module file of its own.
+        let inline_override = scratch("inline-path-override");
+        fs::create_dir_all(inline_override.join("src/custom")).unwrap();
+        fs::write(
+            inline_override.join("src/lib.rs"),
+            "#[path = \"custom\"]\nmod a {\n    #[path = \"mod.inc\"]\n    mod hidden;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            inline_override.join("src/custom/mod.inc"),
+            "#![allow(dead_code)]\npub fn hidden() {}\n",
+        )
+        .unwrap();
+        let lints = collect_crate_lints(&inline_override).expect("inline override resolves");
+        assert!(
+            lints.iter().any(|key| key.contains("src/custom/mod.inc")),
+            "inline override directory must be audited: {lints:?}"
+        );
+    }
+
+    #[test]
+    fn path_attribute_missing_target_fails_closed_unless_cfg_gated() {
+        let missing = scratch("missing-path-target");
+        fs::create_dir_all(missing.join("src")).unwrap();
+        fs::write(
+            missing.join("src/lib.rs"),
+            "#[path = \"missing.inc\"]\nmod hidden;\n",
+        )
+        .unwrap();
+        let err = collect_crate_lints(&missing)
+            .expect_err("missing non-cfg #[path] target must fail closed");
+        assert!(err.contains("missing"), "err: {err}");
+
+        let gated = scratch("cfg-gated-missing-path-target");
+        fs::create_dir_all(gated.join("src")).unwrap();
+        fs::write(
+            gated.join("src/lib.rs"),
+            "#[cfg(feature = \"never\")]\n#[path = \"missing.inc\"]\nmod hidden;\n",
+        )
+        .unwrap();
+        collect_crate_lints(&gated).expect("cfg-gated missing #[path] target is allowed");
+
+        let escaped = scratch("escaped-path-target");
+        fs::create_dir_all(escaped.join("src")).unwrap();
+        fs::write(
+            escaped.join("src/lib.rs"),
+            "#[path = \"../../escape.inc\"]\nmod hidden;\n",
+        )
+        .unwrap();
+        let err =
+            collect_crate_lints(&escaped).expect_err("escaping #[path] target must fail closed");
+        assert!(err.contains("escapes the crate root"), "err: {err}");
+    }
+
+    #[test]
+    fn include_macro_edges_are_traversed_for_path_and_lint_discovery() {
+        let root = scratch("include-edge");
+        let base = root.join("base");
+        let cand = root.join("cand");
+        let manifest =
+            "[package]\nname = \"root\"\nversion = \"0.1.0\"\n\n[lints]\nworkspace = true\n";
+        for side in [base.as_path(), cand.as_path()] {
+            write_cargo_toml(side, manifest);
+            fs::create_dir_all(side.join("src/sub")).unwrap();
+            fs::write(side.join("src/lib.rs"), "include!(\"sub/evil.inc\");\n").unwrap();
+            fs::write(side.join("src/sub/evil.inc"), "include!(\"deeper.inc\");\n").unwrap();
+            fs::write(
+                side.join("src/sub/deeper.inc"),
+                "#[path = \"target.inc\"]\nmod hidden;\n",
+            )
+            .unwrap();
+            fs::write(side.join("src/sub/target.inc"), "pub fn hidden() {}\n").unwrap();
+        }
+        fs::write(
+            cand.join("src/sub/target.inc"),
+            "#![allow(dead_code)]\npub fn hidden() {}\n",
+        )
+        .unwrap();
+        let input = lint_input(Some(&base), Some(&cand));
+        let rej = expect_lint_rejection(
+            &input,
+            "crate lint relaxation reached through include!/#[path] must reject",
+        );
+        assert!(
+            rej.reason.contains("relaxes crate-level lints"),
+            "reason: {}",
+            rej.reason
+        );
+        assert!(
+            rej.stdout_lines[0].contains("src/sub/target.inc"),
+            "stdout: {:?}",
+            rej.stdout_lines
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protocol_reader_rejects_fifo_and_symlink_without_blocking() {
+        let root = scratch("protocol-reader");
+        let fifo = root.join("touched.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        let started = std::time::Instant::now();
+        let err = read_protocol_file_bounded(&fifo, "touched-rust")
+            .expect_err("FIFO protocol input must fail closed");
+        assert!(
+            err.contains("not a regular file") || err.contains("open failed"),
+            "err: {err}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "FIFO rejection must not block"
+        );
+
+        let target = root.join("real.tsv");
+        fs::write(&target, "src/lib.rs\t1-1\n").unwrap();
+        let link = root.join("link.tsv");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = read_protocol_file_bounded(&link, "touched-rust")
+            .expect_err("symlink protocol input must fail closed");
+        assert!(err.contains("symlink"), "err: {err}");
     }
 }

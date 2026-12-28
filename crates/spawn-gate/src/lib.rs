@@ -51,7 +51,8 @@ pub use runner::{
 };
 pub use static_checks::{
     StaticCheckInput, StaticCheckStage, StaticRejection, TouchedEntry, audit_touched_entries,
-    confine_relative, parse_touched_diff, parse_touched_tsv, run_static_checks,
+    confine_relative, parse_touched_diff, parse_touched_tsv, read_protocol_file_bounded,
+    read_protocol_utf8_bounded, run_static_checks,
 };
 pub use verdict::{
     CannotJudgeFact, EXIT_BASE_DISAGREES, EXIT_HOST_FAULT, EXIT_NO_ROOM, EXIT_OK, GateFact,
