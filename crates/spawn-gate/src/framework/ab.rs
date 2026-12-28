@@ -119,13 +119,32 @@ pub enum AbBenchVerdict {
     },
 }
 
+/// Convert a finite non-negative ratio to rounded integer basis points,
+/// rejecting values whose scaled form overflows `f64` or `u32`.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn ratio_to_bps(ratio: f64) -> Option<u32> {
+    if !ratio.is_finite() || ratio < 0.0 {
+        return None;
+    }
+    let scaled = ratio * 10_000.0;
+    if !scaled.is_finite() || scaled > f64::from(u32::MAX) {
+        return None;
+    }
+    let rounded = scaled.round();
+    if !rounded.is_finite() || rounded < 0.0 || rounded > f64::from(u32::MAX) {
+        return None;
+    }
+    Some(rounded as u32)
+}
+
 impl AbBenchVerdict {
     /// Classify a base/candidate median pair against configurable ratios.
     ///
-    /// Returns `None` for non-finite/non-positive timings or an invalid ratio
-    /// configuration. Classification compares the rounded integer basis-point
-    /// speedup against the ratio-derived integer boundaries so the `1.05x`
-    /// and `0.95x` edges are exact.
+    /// Returns `None` for non-finite/non-positive timings, non-finite or
+    /// overflowing ratio configurations, or degenerate ratio boundaries.
+    /// Classification compares the rounded integer basis-point speedup against
+    /// the ratio-derived integer boundaries so the `1.05x` and `0.95x` edges
+    /// are exact.
     #[must_use]
     #[allow(
         clippy::cast_possible_truncation,
@@ -150,14 +169,21 @@ impl AbBenchVerdict {
         {
             return None;
         }
+        let improved_bps = ratio_to_bps(improved_ratio)?;
+        let regress_bps = ratio_to_bps(regress_ratio)?;
+        if improved_bps <= regress_bps || regress_bps == 0 {
+            return None;
+        }
         let speedup = base_ms / cand_ms;
+        if !speedup.is_finite() || speedup <= 0.0 {
+            return None;
+        }
         let bps = (speedup * 10_000.0).round();
+        if !bps.is_finite() || bps < 0.0 {
+            return None;
+        }
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let speedup_bps = bps.min(f64::from(u32::MAX)) as u32;
-        #[allow(clippy::cast_possible_truncation)]
-        let improved_bps = (improved_ratio * 10_000.0).round() as u32;
-        #[allow(clippy::cast_possible_truncation)]
-        let regress_bps = (regress_ratio * 10_000.0).round() as u32;
         Some(if speedup_bps >= improved_bps {
             Self::Improved { speedup_bps }
         } else if speedup_bps >= regress_bps {
@@ -456,6 +482,11 @@ pub struct PairedAbConfig {
     pub anchor: Option<String>,
     /// Net prod-LOC ceiling above which a non-improved bench is low-ROI bloat.
     pub max_unproven_prod_loc: Option<i64>,
+    /// Optional minimum measured rounds enforced by [`Self::validate`]
+    /// (backwards-compatible default `None`; existing manifests with `runs=1`
+    /// keep their historical behavior).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_runs: Option<u32>,
 }
 
 fn default_runs() -> u32 {
@@ -481,6 +512,7 @@ impl Default for PairedAbConfig {
             e2e_weight: None,
             anchor: None,
             max_unproven_prod_loc: None,
+            min_runs: None,
         }
     }
 }
@@ -490,6 +522,19 @@ impl PairedAbConfig {
     pub fn validate(&self) -> Result<(), String> {
         if !(1..=20).contains(&self.runs) {
             return Err(format!("paired_ab.runs must be 1..=20 (got {})", self.runs));
+        }
+        if let Some(min_runs) = self.min_runs {
+            if !(1..=20).contains(&min_runs) {
+                return Err(format!(
+                    "paired_ab.min_runs must be 1..=20 (got {min_runs})"
+                ));
+            }
+            if self.runs < min_runs {
+                return Err(format!(
+                    "paired_ab.runs ({}) must be >= paired_ab.min_runs ({min_runs})",
+                    self.runs
+                ));
+            }
         }
         if self.warmup > 5 {
             return Err(format!(
@@ -513,6 +558,31 @@ impl PairedAbConfig {
         if self.improved_ratio <= self.regress_ratio {
             return Err(format!(
                 "paired_ab.improved_ratio ({}) must exceed regress_ratio ({})",
+                self.improved_ratio, self.regress_ratio
+            ));
+        }
+        let Some(improved_bps) = ratio_to_bps(self.improved_ratio) else {
+            return Err(format!(
+                "paired_ab.improved_ratio ({}) overflows basis-point bounds",
+                self.improved_ratio
+            ));
+        };
+        let Some(regress_bps) = ratio_to_bps(self.regress_ratio) else {
+            return Err(format!(
+                "paired_ab.regress_ratio ({}) overflows basis-point bounds",
+                self.regress_ratio
+            ));
+        };
+        if regress_bps == 0 {
+            return Err(format!(
+                "paired_ab.regress_ratio ({}) rounds to 0 basis points",
+                self.regress_ratio
+            ));
+        }
+        if improved_bps <= regress_bps {
+            return Err(format!(
+                "paired_ab.improved_ratio ({}) and regress_ratio ({}) collapse onto the same \
+                 basis-point boundary",
                 self.improved_ratio, self.regress_ratio
             ));
         }
@@ -1629,6 +1699,14 @@ pub fn collect_commit_subjects(workspace: &Path, git_base: &str) -> Result<Vec<S
 #[must_use]
 #[allow(clippy::cast_precision_loss, clippy::manual_midpoint)]
 pub fn median_ms(samples: &[u64]) -> f64 {
+    median_u64(samples)
+}
+
+/// Median of non-negative integer samples (linear interpolation for even
+/// counts). Shared by the millisecond and microsecond timing paths.
+#[must_use]
+#[allow(clippy::cast_precision_loss, clippy::manual_midpoint)]
+fn median_u64(samples: &[u64]) -> f64 {
     let mut sorted: Vec<u64> = samples.to_vec();
     sorted.sort_unstable();
     let n = sorted.len();
@@ -1665,6 +1743,16 @@ fn percentile_sorted(sorted: &[f64], q: f64) -> f64 {
     sorted[lo] * (1.0 - frac) + sorted[hi] * frac
 }
 
+/// Raw (unrounded) interquartile range of integer samples.
+#[allow(clippy::cast_precision_loss, clippy::cast_sign_loss)]
+fn iqr_value(samples: &[u64]) -> f64 {
+    let mut sorted: Vec<f64> = samples.iter().map(|&x| x as f64).collect();
+    sorted.sort_by(f64::total_cmp);
+    let q1 = percentile_sorted(&sorted, 0.25);
+    let q3 = percentile_sorted(&sorted, 0.75);
+    (q3 - q1).max(0.0)
+}
+
 /// Interquartile range (Q3 - Q1) rounded to whole milliseconds.
 #[must_use]
 #[allow(
@@ -1673,11 +1761,31 @@ fn percentile_sorted(sorted: &[f64], q: f64) -> f64 {
     clippy::cast_sign_loss
 )]
 pub fn iqr_ms(samples: &[u64]) -> u64 {
-    let mut sorted: Vec<f64> = samples.iter().map(|&x| x as f64).collect();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let q1 = percentile_sorted(&sorted, 0.25);
-    let q3 = percentile_sorted(&sorted, 0.75);
-    (q3 - q1).max(0.0).round() as u64
+    iqr_value(samples).round() as u64
+}
+
+/// Interquartile range (Q3 - Q1) rounded to whole microseconds.
+#[must_use]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+pub fn iqr_us(samples_us: &[u64]) -> u64 {
+    iqr_value(samples_us).round() as u64
+}
+
+/// Relative dispersion `IQR / median` of a sample series, or `None` when the
+/// median is non-positive or the ratio is non-finite.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn relative_iqr(samples: &[u64]) -> Option<f64> {
+    let median = median_u64(samples);
+    if !median.is_finite() || median <= 0.0 {
+        return None;
+    }
+    let ratio = iqr_value(samples) / median;
+    ratio.is_finite().then_some(ratio)
 }
 
 /// Amdahl theoretical end-to-end speedup `1 / ((1 - w) + w / s)`.
@@ -1690,7 +1798,12 @@ pub fn amdahl_e2e_speedup(weight: f64, speedup: f64) -> Option<f64> {
     {
         return None;
     }
-    Some(1.0 / ((1.0 - weight) + weight / speedup))
+    let denom = (1.0 - weight) + weight / speedup;
+    if !denom.is_finite() || denom <= 0.0 {
+        return None;
+    }
+    let value = 1.0 / denom;
+    (value.is_finite() && value > 0.0).then_some(value)
 }
 
 /// Speedup gain over baseline per 100 net production LOC.
@@ -1701,7 +1814,11 @@ pub fn gain_per_100_prod_loc(speedup: f64, prod_net_loc: i64) -> Option<f64> {
         return None;
     }
     let raw = (speedup - 1.0) * 100.0 / prod_net_loc as f64;
-    Some((raw * 10_000.0).round() / 10_000.0)
+    if !raw.is_finite() {
+        return None;
+    }
+    let rounded = (raw * 10_000.0).round() / 10_000.0;
+    rounded.is_finite().then_some(rounded)
 }
 
 // ---------------------------------------------------------------------------
@@ -1838,6 +1955,18 @@ pub struct PairedAbResult {
     pub base_samples_ms: Vec<u64>,
     /// Raw Candidate B samples (ms).
     pub cand_samples_ms: Vec<u64>,
+    /// Raw Base A samples (microseconds, sub-millisecond precision).
+    pub base_samples_us: Vec<u64>,
+    /// Raw Candidate B samples (microseconds, sub-millisecond precision).
+    pub cand_samples_us: Vec<u64>,
+    /// Base interquartile range in microseconds.
+    pub base_iqr_us: u64,
+    /// Candidate interquartile range in microseconds.
+    pub cand_iqr_us: u64,
+    /// Relative dispersion `IQR / median` for Base A, when measurable.
+    pub base_relative_iqr: Option<f64>,
+    /// Relative dispersion `IQR / median` for Candidate B, when measurable.
+    pub cand_relative_iqr: Option<f64>,
 }
 
 /// Inputs to [`run_paired_ab_stage`].
@@ -1870,9 +1999,13 @@ pub struct PairedAbRequest<'a> {
 
 /// One timed subprocess invocation.
 struct RunOutcome {
-    ms: u64,
+    duration_us: u64,
     ok: bool,
     detail: String,
+}
+
+fn elapsed_micros(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
 fn run_argv_once(
@@ -1894,7 +2027,7 @@ fn run_argv_once(
     };
     match executor.execute(&request) {
         Ok(result) => {
-            let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let duration_us = elapsed_micros(started);
             let ok = result.exit_code == 0 && !result.timed_out && !result.host_fault;
             let detail = if ok {
                 String::new()
@@ -1929,10 +2062,14 @@ fn run_argv_once(
                     }
                 )
             };
-            RunOutcome { ms, ok, detail }
+            RunOutcome {
+                duration_us,
+                ok,
+                detail,
+            }
         }
         Err(err) => RunOutcome {
-            ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            duration_us: elapsed_micros(started),
             ok: false,
             detail: format!("spawn failed: {err}"),
         },
@@ -1977,32 +2114,48 @@ pub fn run_paired_ab_stage(req: &PairedAbRequest<'_>) -> Result<PairedAbResult, 
         note_failure("cand-warmup", &b);
     }
 
-    let mut base_samples = Vec::with_capacity(req.cfg.runs as usize);
-    let mut cand_samples = Vec::with_capacity(req.cfg.runs as usize);
+    let mut base_samples_us = Vec::with_capacity(req.cfg.runs as usize);
+    let mut cand_samples_us = Vec::with_capacity(req.cfg.runs as usize);
     for round in 0..req.cfg.runs {
         // Alternate which side leads to neutralize order/drift bias while the
         // rounds remain strictly interleaved (A,B,A,B,... or B,A,B,A,...).
         if round % 2 == 0 {
             let a = run_argv_once(&executor, req.cmd, &base_dir, req.sandbox, req.timeout_s);
             note_failure("base", &a);
-            base_samples.push(a.ms);
+            base_samples_us.push(a.duration_us);
             let b = run_argv_once(&executor, req.cmd, &cand_dir, req.sandbox, req.timeout_s);
             note_failure("cand", &b);
-            cand_samples.push(b.ms);
+            cand_samples_us.push(b.duration_us);
         } else {
             let b = run_argv_once(&executor, req.cmd, &cand_dir, req.sandbox, req.timeout_s);
             note_failure("cand", &b);
-            cand_samples.push(b.ms);
+            cand_samples_us.push(b.duration_us);
             let a = run_argv_once(&executor, req.cmd, &base_dir, req.sandbox, req.timeout_s);
             note_failure("base", &a);
-            base_samples.push(a.ms);
+            base_samples_us.push(a.duration_us);
         }
     }
 
-    let base_median = median_ms(&base_samples);
-    let cand_median = median_ms(&cand_samples);
-    let speedup = if cand_median > 0.0 {
-        base_median / cand_median
+    // Legacy millisecond sample lists stay integer-truncated for full wire
+    // backwards compatibility; medians/classification use the microsecond
+    // samples so sub-millisecond commands are not quantized to zero.
+    let legacy_base_ms: Vec<u64> = base_samples_us.iter().map(|us| us / 1000).collect();
+    let legacy_cand_ms: Vec<u64> = cand_samples_us.iter().map(|us| us / 1000).collect();
+    let base_median_us = median_u64(&base_samples_us);
+    let cand_median_us = median_u64(&cand_samples_us);
+    let base_median = base_median_us / 1000.0;
+    let cand_median = cand_median_us / 1000.0;
+    let raw_speedup = if base_median_us.is_finite()
+        && cand_median_us.is_finite()
+        && base_median_us > 0.0
+        && cand_median_us > 0.0
+    {
+        base_median_us / cand_median_us
+    } else {
+        0.0
+    };
+    let speedup = if raw_speedup.is_finite() {
+        raw_speedup
     } else {
         0.0
     };
@@ -2045,8 +2198,8 @@ pub fn run_paired_ab_stage(req: &PairedAbRequest<'_>) -> Result<PairedAbResult, 
         warmup: req.cfg.warmup,
         base_median_ms: base_median,
         cand_median_ms: cand_median,
-        base_iqr_ms: iqr_ms(&base_samples),
-        cand_iqr_ms: iqr_ms(&cand_samples),
+        base_iqr_ms: iqr_ms(&legacy_base_ms),
+        cand_iqr_ms: iqr_ms(&legacy_cand_ms),
         speedup,
         speedup_bps,
         verdict,
@@ -2060,8 +2213,14 @@ pub fn run_paired_ab_stage(req: &PairedAbRequest<'_>) -> Result<PairedAbResult, 
         low_roi_bloat,
         command_failed,
         command_detail,
-        base_samples_ms: base_samples,
-        cand_samples_ms: cand_samples,
+        base_samples_ms: legacy_base_ms,
+        cand_samples_ms: legacy_cand_ms,
+        base_iqr_us: iqr_us(&base_samples_us),
+        cand_iqr_us: iqr_us(&cand_samples_us),
+        base_relative_iqr: relative_iqr(&base_samples_us),
+        cand_relative_iqr: relative_iqr(&cand_samples_us),
+        base_samples_us,
+        cand_samples_us,
     })
 }
 
@@ -2177,6 +2336,15 @@ pub fn build_amdahl_summary(benchmarks: &[PairedAbResult]) -> Option<AmdahlSumma
         .filter_map(|b| {
             let weight = b.e2e_weight?;
             let e2e = b.amdahl_e2e_speedup?;
+            if !weight.is_finite()
+                || !(0.0..=1.0).contains(&weight)
+                || !b.speedup.is_finite()
+                || b.speedup <= 0.0
+                || !e2e.is_finite()
+                || e2e <= 0.0
+            {
+                return None;
+            }
             Some(AmdahlProjection {
                 stage_id: b.stage_id.clone(),
                 e2e_weight: weight,
@@ -2189,9 +2357,15 @@ pub fn build_amdahl_summary(benchmarks: &[PairedAbResult]) -> Option<AmdahlSumma
         return None;
     }
     let chained = projections.iter().map(|p| p.e2e_speedup).product::<f64>();
+    let chained_e2e_speedup = if chained.is_finite() {
+        let rounded = (chained * 10_000.0).round() / 10_000.0;
+        rounded.is_finite().then_some(rounded)
+    } else {
+        None
+    };
     Some(AmdahlSummary {
         projections,
-        chained_e2e_speedup: Some((chained * 10_000.0).round() / 10_000.0),
+        chained_e2e_speedup,
     })
 }
 
@@ -3040,5 +3214,142 @@ mod tests {
             _ => panic!("relative symlink should read via read_link"),
         }
         let _ = fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn gt5_paired_config_rejects_zero_runs_min_runs_and_degenerate_ratios() {
+        let cfg = PairedAbConfig {
+            runs: 0,
+            ..PairedAbConfig::default()
+        };
+        assert!(cfg.validate().is_err(), "runs == 0 must be rejected");
+        let cfg = PairedAbConfig {
+            runs: 21,
+            ..PairedAbConfig::default()
+        };
+        assert!(cfg.validate().is_err());
+
+        let cfg = PairedAbConfig {
+            runs: 2,
+            min_runs: Some(3),
+            ..PairedAbConfig::default()
+        };
+        assert!(
+            cfg.validate().is_err(),
+            "runs below min_runs must be rejected"
+        );
+        let cfg = PairedAbConfig {
+            runs: 3,
+            min_runs: Some(3),
+            ..PairedAbConfig::default()
+        };
+        assert!(cfg.validate().is_ok());
+        let cfg = PairedAbConfig {
+            min_runs: Some(0),
+            ..PairedAbConfig::default()
+        };
+        assert!(cfg.validate().is_err());
+
+        for bad_ratio in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1.0, 0.5] {
+            let cfg = PairedAbConfig {
+                improved_ratio: bad_ratio,
+                ..PairedAbConfig::default()
+            };
+            assert!(cfg.validate().is_err(), "improved_ratio={bad_ratio}");
+        }
+        for bad_ratio in [f64::NAN, f64::INFINITY, 0.0, -0.1, 1.1] {
+            let cfg = PairedAbConfig {
+                regress_ratio: bad_ratio,
+                ..PairedAbConfig::default()
+            };
+            assert!(cfg.validate().is_err(), "regress_ratio={bad_ratio}");
+        }
+        let cfg = PairedAbConfig {
+            improved_ratio: f64::MAX,
+            ..PairedAbConfig::default()
+        };
+        assert!(
+            cfg.validate().is_err(),
+            "overflowing improved_ratio bps must be rejected"
+        );
+        let cfg = PairedAbConfig {
+            regress_ratio: 1e-12,
+            ..PairedAbConfig::default()
+        };
+        assert!(
+            cfg.validate().is_err(),
+            "regress_ratio rounding to zero bps must be rejected"
+        );
+        let cfg = PairedAbConfig {
+            improved_ratio: 1.000_01,
+            regress_ratio: 0.999_99,
+            ..PairedAbConfig::default()
+        };
+        assert!(
+            cfg.validate().is_err(),
+            "improved/regress collapsing to the same bps boundary must be rejected"
+        );
+
+        // Existing `gate.toml` shape without `min_runs` stays compatible.
+        let defaulted: PairedAbConfig = serde_json::from_str("{}").expect("defaults parse");
+        assert_eq!(defaulted.min_runs, None);
+        assert_eq!(defaulted.runs, 5);
+        let with_min: PairedAbConfig =
+            serde_json::from_str(r#"{"runs":3,"min_runs":2}"#).expect("min_runs parses");
+        assert_eq!(with_min.min_runs, Some(2));
+        assert!(with_min.validate().is_ok());
+    }
+
+    #[test]
+    fn gt5_verdict_and_stats_guard_nan_inf_zero_and_submillisecond() {
+        // Sub-millisecond positive timings classify instead of collapsing to 0.
+        assert_eq!(
+            AbBenchVerdict::classify(0.4, 0.2, 1.05, 0.95),
+            Some(AbBenchVerdict::Improved { speedup_bps: 20000 })
+        );
+        // NaN/Inf/zero/overflow ratios must all fail closed.
+        for (base, cand, imp, reg) in [
+            (f64::NAN, 1.0, 1.05, 0.95),
+            (1.0, f64::NAN, 1.05, 0.95),
+            (f64::INFINITY, 1.0, 1.05, 0.95),
+            (1.0, f64::INFINITY, 1.05, 0.95),
+            (0.0, 1.0, 1.05, 0.95),
+            (1.0, 0.0, 1.05, 0.95),
+            (f64::MAX, 1e-300, 1.05, 0.95),
+            (1.0, 1.0, f64::NAN, 0.95),
+            (1.0, 1.0, 1.05, f64::INFINITY),
+            (1.0, 1.0, f64::MAX, 0.95),
+            (1.0, 1.0, 1.05, 1e-300),
+        ] {
+            assert_eq!(
+                AbBenchVerdict::classify(base, cand, imp, reg),
+                None,
+                "base={base} cand={cand} imp={imp} reg={reg}"
+            );
+        }
+
+        // Median / IQR / dispersion edge cases.
+        assert!((median_ms(&[]) - 0.0).abs() < 1e-12);
+        assert!((median_ms(&[0]) - 0.0).abs() < 1e-12);
+        assert!((median_ms(&[1, 3]) - 2.0).abs() < 1e-12);
+        assert!((median_ms(&[5, 1, 3]) - 3.0).abs() < 1e-12);
+        assert_eq!(iqr_ms(&[]), 0);
+        assert_eq!(iqr_ms(&[7]), 0);
+        assert_eq!(iqr_ms(&[0, 10]), 5);
+        assert_eq!(iqr_ms(&[0, 10, 20, 30]), 15);
+        assert_eq!(iqr_us(&[0, 10_000]), 5_000);
+        assert_eq!(relative_iqr(&[]), None);
+        assert_eq!(relative_iqr(&[0, 0]), None);
+        let rel = relative_iqr(&[10, 20, 30]).expect("finite relative IQR");
+        assert!((rel - 0.5).abs() < 1e-12, "rel={rel}");
+
+        // Amdahl / ROI non-finite overflow guards.
+        assert_eq!(amdahl_e2e_speedup(f64::NAN, 2.0), None);
+        assert_eq!(amdahl_e2e_speedup(0.5, f64::INFINITY), None);
+        assert_eq!(amdahl_e2e_speedup(1.0, f64::MAX), None);
+        assert_eq!(amdahl_e2e_speedup(0.0, 1e-300), Some(1.0));
+        assert_eq!(gain_per_100_prod_loc(f64::MAX, 1), None);
+        assert_eq!(gain_per_100_prod_loc(f64::INFINITY, 100), None);
+        assert_eq!(gain_per_100_prod_loc(f64::NAN, 100), None);
+        assert_eq!(gain_per_100_prod_loc(1.0, 100), Some(0.0));
     }
 }

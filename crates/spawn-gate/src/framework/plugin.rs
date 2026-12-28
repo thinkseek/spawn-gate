@@ -31,9 +31,10 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -61,25 +62,98 @@ const DRAIN_JOIN_GRACE: Duration = Duration::from_millis(800);
 /// stages with no lingering pipe holder finish immediately.
 const LEADER_EXIT_SETTLE_GRACE: Duration = Duration::from_millis(500);
 
-/// Strict line prefixes identifying a bwrap/sandbox-wrapper startup failure
-/// that exited before the guest command ran (Round 4 Fix 7). Matching is
-/// line-prefix based after trimming leading whitespace, and ONLY consulted for
-/// non-zero exits, so ordinary guest output that merely mentions `bubblewrap`
-/// (or an exit-0 command) is never misclassified as a host fault.
-const SANDBOX_WRAPPER_LINE_PREFIXES: &[&str] = &[
-    // Real bubblewrap diagnostics are emitted as `bwrap: <reason>` on stderr.
-    "bwrap:",
-    // Explicit marker emitted by the gate's own fake/override bwrap launcher
-    // contract (`SPAWN_GATE_BWRAP`-configured startup failures).
-    "SPAWN_GATE_BWRAP:",
-];
+/// Trusted pre-exec marker line prefix printed by the host-controlled wrapper
+/// immediately before it `exec`s the stage command inside the sandbox.
+///
+/// GT-12: wrapper startup failure is never inferred from guest-controlled
+/// stderr text (`bwrap:`, `SPAWN_GATE_BWRAP:`, ...) because a sandboxed
+/// candidate can print those exact prefixes to turn its own failure vote into
+/// a `CannotJudge` host fault. Instead the host injects a fresh per-attempt
+/// unguessable token into a tiny pre-exec shim; the shim emits the marker on
+/// stderr and then `exec`s the original stage argv. The marker is written
+/// before any candidate code can run, so its presence proves the guest
+/// actually started; its absence on a non-zero exit proves the wrapper exited
+/// before guest exec. The marker line is stripped from the captured stderr
+/// before the result is returned.
+const STAGE_START_MARKER_PREFIX: &str = "SPAWN_GATE_STAGE_STARTED=";
 
-/// A line-anchored marker token that marks an explicit
-/// `SPAWN_GATE_BWRAP` startup-failure marker line. Round 5 P2-1: the token is
-/// matched only at the trimmed line START (via `starts_with`), never as a
-/// mid-line substring, so a nonzero guest that merely quotes the token in its
-/// output cannot be misclassified as a wrapper startup failure.
-const SANDBOX_WRAPPER_STARTUP_TOKEN: &str = "SPAWN_GATE_BWRAP_STARTUP_FAILED";
+/// Sequence mix-in for per-attempt stage-start tokens.
+static STAGE_START_TOKEN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// POSIX sh pre-exec shim run inside the sandbox before the stage command.
+/// argv: `$0 = spawn-gate-preexec`, `$1 = token`, `$2.. = original stage argv`.
+const STAGE_START_PREEXEC_SHIM: &str = r#"set -u
+spawn_gate_token=$1
+shift 1
+printf 'SPAWN_GATE_STAGE_STARTED=%s\n' "$spawn_gate_token" >&2
+exec "$@"
+"#;
+
+/// Generate a fresh unguessable token for one sandboxed stage attempt.
+fn generate_stage_start_token() -> String {
+    let seq = STAGE_START_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let material = format!(
+        "spawn-gate-stage-start-v1|{nanos}|{}|{seq}",
+        std::process::id()
+    );
+    sha256_hex(material.as_bytes())
+}
+
+/// Wrap the stage argv in the trusted pre-exec marker shim.
+fn prepend_stage_start_shim(argv: &[String], token: &str) -> Vec<String> {
+    if argv.is_empty() {
+        return Vec::new();
+    }
+    let mut wrapped = Vec::with_capacity(argv.len() + 5);
+    wrapped.push("sh".to_string());
+    wrapped.push("-c".to_string());
+    wrapped.push(STAGE_START_PREEXEC_SHIM.to_string());
+    wrapped.push("spawn-gate-preexec".to_string());
+    wrapped.push(token.to_string());
+    wrapped.extend(argv.iter().cloned());
+    wrapped
+}
+
+/// Whether captured stderr carries the exact per-attempt start marker line.
+fn stderr_has_stage_start_marker(stderr: &str, token: &str) -> bool {
+    let marker = format!("{STAGE_START_MARKER_PREFIX}{token}");
+    stderr
+        .split_inclusive('\n')
+        .any(|segment| segment.trim_end_matches(['\n', '\r']) == marker)
+}
+
+/// Remove the exact stage-start marker line from captured stderr, preserving
+/// every other byte (including trailing-newline state) verbatim.
+fn strip_stage_start_marker(stderr: &str, token: &str) -> String {
+    let marker = format!("{STAGE_START_MARKER_PREFIX}{token}");
+    let mut filtered = String::with_capacity(stderr.len());
+    for segment in stderr.split_inclusive('\n') {
+        let line = segment.trim_end_matches(['\n', '\r']);
+        if line == marker {
+            continue;
+        }
+        filtered.push_str(segment);
+    }
+    filtered
+}
+
+/// Apply the trusted start-marker classification to one captured sandbox
+/// result: a missing marker on a non-zero non-timeout exit means the wrapper
+/// exited before the guest started -> host fault; a present marker means the
+/// guest started (and the marker is stripped from stderr).
+fn apply_sandbox_wrapper_classification(result: &mut StageExecResult, token: &str) {
+    if stderr_has_stage_start_marker(&result.stderr, token) {
+        result.stderr = strip_stage_start_marker(&result.stderr, token);
+        return;
+    }
+    if result.timed_out || result.host_fault || result.exit_code == 0 {
+        return;
+    }
+    result.host_fault = true;
+}
 
 /// Errors raised while loading or reloading the plugin registry.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -1558,6 +1632,7 @@ impl SubprocessStageExecutor {
     /// as fallback. Pipe-drain joins are bounded so a descendant that still
     /// holds a pipe fd can never block the wait past the drain grace; such a
     /// drain timeout marks the result `truncated`.
+    #[allow(clippy::too_many_lines)]
     fn capture_child(
         &self,
         mut child: Child,
@@ -1580,12 +1655,21 @@ impl SubprocessStageExecutor {
 
         let started = Instant::now();
         let mut wait_timed_out = false;
-        let exit_status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) => {
+        // GT-7: never signal `child.id()` / its process group AFTER the leader
+        // has been reaped — the kernel may have recycled the PID, so a stale
+        // `kill(-pgid, SIGKILL)` could hit an unrelated host process group.
+        // On Unix we poll exit with `waitid(..., WNOWAIT)`, which observes the
+        // leader's exit while leaving it a zombie: its PID (and therefore the
+        // process-group id) stays allocated and safe to signal until we reap
+        // it with `Child::wait()` AFTER the group cleanup.
+        #[cfg(unix)]
+        let mut exit_status: Option<std::process::ExitStatus> = loop {
+            match poll_child_exited_without_reaping(&child) {
+                Ok(true) => break None,
+                Ok(false) => {
                     if started.elapsed() >= timeout {
                         wait_timed_out = true;
+                        // Leader is still unreaped: kill the whole group first.
                         kill_child_process_group(&mut child);
                         let status = child.wait().ok();
                         break status;
@@ -1594,6 +1678,26 @@ impl SubprocessStageExecutor {
                 }
                 Err(err) => {
                     kill_child_process_group(&mut child);
+                    let _ = child.wait();
+                    return Err(StageExecError::Spawn(format!("wait failed: {err}")));
+                }
+            }
+        };
+        #[cfg(not(unix))]
+        let exit_status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {
+                    if started.elapsed() >= timeout {
+                        wait_timed_out = true;
+                        let _ = child.kill();
+                        let status = child.wait().ok();
+                        break status;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => {
+                    let _ = child.kill();
                     let _ = child.wait();
                     return Err(StageExecError::Spawn(format!("wait failed: {err}")));
                 }
@@ -1618,7 +1722,20 @@ impl SubprocessStageExecutor {
             while !drains_finished(&out_drain, &err_drain) && Instant::now() < settle_deadline {
                 thread::sleep(Duration::from_millis(5));
             }
-            kill_child_process_group(&mut child);
+            #[cfg(unix)]
+            {
+                // Leader is still an unreaped zombie here, so its PID/pgid
+                // cannot have been recycled: safe to signal the group, then
+                // reap the leader exactly once.
+                kill_child_process_group(&mut child);
+                exit_status = Some(
+                    child
+                        .wait()
+                        .map_err(|err| StageExecError::Spawn(format!("wait failed: {err}")))?,
+                );
+            }
+            // On non-Unix the leader was already reaped by `try_wait`; do not
+            // signal its (possibly recycled) PID/pgid again.
         }
 
         // Bound the drain joins: reader threads end on pipe EOF, which the
@@ -1760,6 +1877,12 @@ impl SubprocessStageExecutor {
             verify_sealed_ref(reference)
                 .map_err(|err| StageExecError::Integrity(err.to_string()))?;
         }
+        // GT-12: inject a host-controlled pre-exec start marker before the
+        // guest command runs. Wrapper startup failure is then detected from
+        // the marker's absence (a host-side fact), never from guest stderr
+        // text that the candidate could forge.
+        let stage_start_token = generate_stage_start_token();
+        let wrapped_argv = prepend_stage_start_shim(&request.argv, &stage_start_token);
         // The scenario profile supplies the FHS read-only binds, runtime
         // shields, home shield, and the work-tree read/write bind. We use the
         // per-stage work directory as the profile tree and append the sealed
@@ -1771,7 +1894,7 @@ impl SubprocessStageExecutor {
             &[],
             None,
             None,
-            request.argv.clone(),
+            wrapped_argv,
         )
         .map_err(|err| StageExecError::SandboxPlan(err.to_string()))?;
 
@@ -1843,47 +1966,14 @@ impl SubprocessStageExecutor {
             .map_err(|err| StageExecError::SandboxLaunch(err.to_string()))?;
         let mut result =
             self.capture_child(child, Duration::from_secs(request.timeout_s.max(1)))?;
-        // A bwrap/wrapper startup failure that exits before the guest command
-        // runs is a host fault (CannotJudge), never an ordinary guest color.
-        if detect_sandbox_wrapper_fault(&result) {
-            result.host_fault = true;
-        }
+        // A wrapper startup failure before guest exec is a host fault
+        // (CannotJudge); a guest that started and merely printed a `bwrap:`
+        // line on stderr is an ordinary guest failure (Rejected). The
+        // decision uses ONLY the host-injected pre-exec marker, never guest
+        // stderr text.
+        apply_sandbox_wrapper_classification(&mut result, &stage_start_token);
         Ok(result)
     }
-}
-
-/// Detect a sandbox wrapper (bwrap) startup failure from its captured
-/// diagnostics.
-///
-/// Round 4 Fix 7: the examination is deliberately narrow and fail-safe
-/// against false positives:
-///
-/// * only a NON-ZERO exit is considered (an exit-0 guest that merely prints
-///   the word `bubblewrap` is ordinary output, not a wrapper fault);
-/// * a line must match a strict trimmed-start prefix (`bwrap:` or the
-///   explicit `SPAWN_GATE_BWRAP:` marker) or START with the explicit
-///   `SPAWN_GATE_BWRAP_STARTUP_FAILED` marker token;
-/// * broad substrings such as the bare word `bubblewrap` or generic mount
-///   phrases are no longer matched anywhere in stderr.
-///
-/// Round 5 P2-1: the legacy `SPAWN_GATE_BWRAP_STARTUP_FAILED` check is
-/// anchored to the trimmed line start instead of a substring `contains`, so a
-/// nonzero guest that quotes that token mid-line (e.g. a test asserting on
-/// the marker name) stays a genuine guest failure.
-///
-/// Timeouts and already-flagged host faults are classified by their flags and
-/// are not re-detected here.
-fn detect_sandbox_wrapper_fault(result: &StageExecResult) -> bool {
-    if result.timed_out || result.host_fault || result.exit_code == 0 {
-        return false;
-    }
-    result.stderr.lines().any(|line| {
-        let trimmed = line.trim_start();
-        SANDBOX_WRAPPER_LINE_PREFIXES
-            .iter()
-            .any(|prefix| trimmed.starts_with(prefix))
-            || trimmed.starts_with(SANDBOX_WRAPPER_STARTUP_TOKEN)
-    })
 }
 
 impl StageExecutor for SubprocessStageExecutor {
@@ -1949,10 +2039,46 @@ fn lock_buffer(buffer: &Arc<Mutex<Vec<u8>>>) -> Vec<u8> {
         .clone()
 }
 
+/// Poll whether `child` has exited WITHOUT reaping it (Linux/POSIX
+/// `waitid(P_PID, pid, WEXITED | WNOHANG | WNOWAIT)`).
+///
+/// GT-7: a reaped PID may be recycled immediately, so signalling a process
+/// group derived from a reaped leader is unsafe. `WNOWAIT` leaves the exited
+/// leader as a zombie until [`Child::wait`] reaps it, keeping its PID and
+/// process-group id reserved for the group-kill that follows.
+#[cfg(unix)]
+fn poll_child_exited_without_reaping(child: &Child) -> std::io::Result<bool> {
+    use rustix::process::{Pid, WaitId, WaitIdOptions};
+
+    let pid = i32::try_from(child.id())
+        .ok()
+        .and_then(Pid::from_raw)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("child pid {} out of range", child.id()),
+            )
+        })?;
+    let options = WaitIdOptions::NOHANG | WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
+    loop {
+        match rustix::process::waitid(WaitId::Pid(pid), options) {
+            Ok(None) => return Ok(false),
+            Ok(Some(_status)) => return Ok(true),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(err) => return Err(std::io::Error::from(err)),
+        }
+    }
+}
+
 /// Kill the entire process group of `child` (the direct executor spawns with
 /// `process_group(0)`, so `child.id()` is the group id) using the safe
 /// `rustix::process::kill_process_group` syscall wrapper, then fall back to
-/// killing the direct child handle. The caller reaps with `child.wait()`.
+/// killing the direct child handle.
+///
+/// Callers MUST invoke this BEFORE reaping the leader (on timeout, or after
+/// `poll_child_exited_without_reaping` observes exit with `WNOWAIT`), while
+/// the leader PID is still a zombie and cannot be recycled. The caller reaps
+/// with `child.wait()` afterwards.
 ///
 /// Never shells out to `kill(1)`: procps-ng 4.x mis-parses `-KILL -<pgid>`
 /// as a short option cluster and signals the wrong pid (or fails), leaving
@@ -2184,159 +2310,99 @@ mod tests {
         assert_eq!(parse_posix_sh_shebang(b"echo no shebang\n"), None);
     }
 
-    #[test]
-    fn sandbox_wrapper_diagnostics_classify_host_fault() {
-        let wrapper_fault = StageExecResult {
-            exit_code: 1,
+    fn stage_result(exit_code: i32, stderr: &str) -> StageExecResult {
+        StageExecResult {
+            exit_code,
             stdout: String::new(),
-            stderr: "bwrap: Can't mount proc on /newroot/proc: Operation not permitted".into(),
-            duration_ms: 12,
-            timed_out: false,
-            truncated: false,
-            host_fault: false,
-        };
-        assert!(detect_sandbox_wrapper_fault(&wrapper_fault));
-
-        let fake_launcher = StageExecResult {
-            exit_code: 1,
-            stdout: String::new(),
-            stderr: "bwrap: simulated wrapper startup failure before guest".into(),
-            duration_ms: 3,
-            timed_out: false,
-            truncated: false,
-            host_fault: false,
-        };
-        assert!(detect_sandbox_wrapper_fault(&fake_launcher));
-
-        // A genuine guest failure with ordinary stderr is NOT a wrapper fault.
-        let guest_failure = StageExecResult {
-            exit_code: 1,
-            stdout: "test failed".into(),
-            stderr: "thread 'main' panicked at src/lib.rs:42: assert failed".into(),
-            duration_ms: 200,
-            timed_out: false,
-            truncated: false,
-            host_fault: false,
-        };
-        assert!(!detect_sandbox_wrapper_fault(&guest_failure));
-
-        // Timeouts/drain faults are already classified via their flags.
-        let mut timed = guest_failure.clone();
-        timed.timed_out = true;
-        assert!(!detect_sandbox_wrapper_fault(&timed));
-
-        // Round 4 Fix 7: a successful guest that merely mentions the word
-        // `bubblewrap` (or a `bwrap`-like prose line) on exit 0 is NOT a
-        // wrapper fault — detection is gated on non-zero exit and strict
-        // prefixes.
-        let bubblewrap_exit0 = StageExecResult {
-            exit_code: 0,
-            stdout: "using bubblewrap backend".into(),
-            stderr: "note: bubblewrap is available on PATH".into(),
+            stderr: stderr.to_string(),
             duration_ms: 5,
             timed_out: false,
             truncated: false,
             host_fault: false,
-        };
-        assert!(!detect_sandbox_wrapper_fault(&bubblewrap_exit0));
-
-        // A non-zero guest whose stderr only contains the bare broad word
-        // `bubblewrap` (no `bwrap:` prefix / explicit marker) is a genuine
-        // guest failure, not a wrapper startup fault.
-        let bare_word_exit1 = StageExecResult {
-            exit_code: 1,
-            stdout: String::new(),
-            stderr: "error: could not find bubblewrap config for this test".into(),
-            duration_ms: 9,
-            timed_out: false,
-            truncated: false,
-            host_fault: false,
-        };
-        assert!(!detect_sandbox_wrapper_fault(&bare_word_exit1));
-
-        // Leading whitespace before the strict `bwrap:` prefix is tolerated.
-        let indented_prefix = StageExecResult {
-            exit_code: 1,
-            stdout: String::new(),
-            stderr: "  \tbwrap: permission denied creating namespace".into(),
-            duration_ms: 4,
-            timed_out: false,
-            truncated: false,
-            host_fault: false,
-        };
-        assert!(detect_sandbox_wrapper_fault(&indented_prefix));
-
-        // The explicit SPAWN_GATE_BWRAP startup marker is detected even
-        // without a literal `bwrap:` prefix.
-        let explicit_marker = StageExecResult {
-            exit_code: 1,
-            stdout: String::new(),
-            stderr: "SPAWN_GATE_BWRAP: SPAWN_GATE_BWRAP_STARTUP_FAILED fake launcher".into(),
-            duration_ms: 2,
-            timed_out: false,
-            truncated: false,
-            host_fault: false,
-        };
-        assert!(detect_sandbox_wrapper_fault(&explicit_marker));
+        }
     }
 
     #[test]
-    fn r5_wrapper_startup_token_is_line_anchored() {
-        // Round 5 P2-1: the legacy `SPAWN_GATE_BWRAP_STARTUP_FAILED` token is
-        // anchored to the trimmed line start instead of a mid-line substring.
-        let midline_token = StageExecResult {
-            exit_code: 1,
-            stdout: String::new(),
-            stderr: "guest test failed: expected marker SPAWN_GATE_BWRAP_STARTUP_FAILED in output"
-                .into(),
-            duration_ms: 30,
-            timed_out: false,
-            truncated: false,
-            host_fault: false,
-        };
-        assert!(
-            !detect_sandbox_wrapper_fault(&midline_token),
-            "mid-line marker token must not classify as wrapper fault"
+    fn gt12_guest_bwrap_stderr_is_rejected_not_host_fault() {
+        let token = generate_stage_start_token();
+        let marker = format!("{STAGE_START_MARKER_PREFIX}{token}\n");
+        // Guest actually started (trusted pre-exec marker present) and then
+        // prints a fake bwrap diagnostic and exits 1: this must stay a normal
+        // guest rejection, never CannotJudge/host_fault.
+        let mut spoof = stage_result(1, &format!("{marker}bwrap: fake\n"));
+        apply_sandbox_wrapper_classification(&mut spoof, &token);
+        assert!(!spoof.host_fault, "guest spoof must not become host_fault");
+        assert_eq!(
+            spoof.stderr, "bwrap: fake\n",
+            "marker line must be stripped"
         );
 
-        // A token that begins the line after leading whitespace IS the explicit
-        // legacy marker and still classifies as a host fault.
-        let anchored_token = StageExecResult {
-            exit_code: 1,
-            stdout: String::new(),
-            stderr: "  SPAWN_GATE_BWRAP_STARTUP_FAILED launcher exited before guest".into(),
-            duration_ms: 2,
-            timed_out: false,
-            truncated: false,
-            host_fault: false,
-        };
-        assert!(detect_sandbox_wrapper_fault(&anchored_token));
+        // A guest printing SPAWN_GATE_BWRAP markers is likewise rejected.
+        let mut spoof2 = stage_result(
+            1,
+            &format!("{marker}SPAWN_GATE_BWRAP: SPAWN_GATE_BWRAP_STARTUP_FAILED fake\n"),
+        );
+        apply_sandbox_wrapper_classification(&mut spoof2, &token);
+        assert!(!spoof2.host_fault);
 
-        // A mid-line token on an otherwise successful (exit 0) guest is never
-        // a fault regardless of anchoring.
-        let midline_exit0 = StageExecResult {
-            exit_code: 0,
-            stdout: "documented token SPAWN_GATE_BWRAP_STARTUP_FAILED".into(),
-            stderr: String::new(),
-            duration_ms: 5,
-            timed_out: false,
-            truncated: false,
-            host_fault: false,
-        };
-        assert!(!detect_sandbox_wrapper_fault(&midline_exit0));
+        // Wrapper startup failure: no pre-exec marker was ever emitted, so a
+        // non-zero exit is a host fault regardless of the stderr text.
+        let mut wrapper_fail = stage_result(
+            1,
+            "bwrap: Can't mount proc on /newroot/proc: Operation not permitted\n",
+        );
+        apply_sandbox_wrapper_classification(&mut wrapper_fail, &token);
+        assert!(wrapper_fail.host_fault);
 
-        // A line that merely has the token after other non-whitespace text
-        // (no leading whitespace) is also not a line-start marker.
-        let prefix_text_token = StageExecResult {
-            exit_code: 1,
-            stdout: String::new(),
-            stderr: "result=SPAWN_GATE_BWRAP_STARTUP_FAILED".into(),
-            duration_ms: 4,
-            timed_out: false,
-            truncated: false,
-            host_fault: false,
-        };
-        assert!(!detect_sandbox_wrapper_fault(&prefix_text_token));
+        // Even empty stderr with no marker is a pre-guest wrapper fault.
+        let mut silent_fail = stage_result(1, "");
+        apply_sandbox_wrapper_classification(&mut silent_fail, &token);
+        assert!(silent_fail.host_fault);
+
+        // Exit 0 without a marker preserves the legacy exit-0 contract (used
+        // by fake-launcher fixtures) and does not set host_fault.
+        let mut exit0 = stage_result(0, "note: bubblewrap available\n");
+        apply_sandbox_wrapper_classification(&mut exit0, &token);
+        assert!(!exit0.host_fault);
+
+        // Timeouts are classified by their own flag, not re-detected here.
+        let mut timed = stage_result(1, "bwrap: timed out\n");
+        timed.timed_out = true;
+        apply_sandbox_wrapper_classification(&mut timed, &token);
+        assert!(!timed.host_fault);
+
+        // A marker from a different attempt token does not count.
+        let mut wrong_token = stage_result(1, &format!("{marker}bwrap: fake\n"));
+        let other = generate_stage_start_token();
+        assert_ne!(token, other);
+        apply_sandbox_wrapper_classification(&mut wrong_token, &other);
+        assert!(wrong_token.host_fault);
+    }
+
+    #[test]
+    fn gt12_stage_start_shim_preserves_original_argv() {
+        let token = generate_stage_start_token();
+        assert_eq!(token.len(), 64);
+        let argv = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "echo hi".to_string(),
+        ];
+        let wrapped = prepend_stage_start_shim(&argv, &token);
+        assert_eq!(
+            wrapped,
+            vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                STAGE_START_PREEXEC_SHIM.to_string(),
+                "spawn-gate-preexec".to_string(),
+                token.clone(),
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "echo hi".to_string(),
+            ]
+        );
+        assert!(prepend_stage_start_shim(&[], &token).is_empty());
     }
 
     #[test]

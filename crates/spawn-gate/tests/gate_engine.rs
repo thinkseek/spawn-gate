@@ -218,7 +218,7 @@ fn single_scenario_req(
     req.regression_scenarios = vec![scenario_spec("001.sh", kind)];
     req.cache_fingerprints = fixed_test_fingerprints();
     if let Some(result) = cached {
-        let key = gate_base_cache_key(&req, "001.sh");
+        let key = gate_base_cache_key(&req, "001.sh").expect("valid cache fingerprints");
         assert_eq!(key.as_str(), fixed_test_cache_key());
         req.base_cache.insert(key, result);
     }
@@ -1604,7 +1604,10 @@ fn base_cache_matching_inputs_key_is_found_by_derived_lookup() {
     // `BaseCacheKey` and the cached Unsolved disposition short-circuits.
     let mut req = single_scenario_req(ScenarioKind::Objective, None, None);
     let explicit = BaseCacheKey::compute_v2(&fixed_test_key_inputs());
-    assert_eq!(gate_base_cache_key(&req, "001.sh"), explicit);
+    assert_eq!(
+        gate_base_cache_key(&req, "001.sh").expect("valid cache fingerprints"),
+        explicit
+    );
     req.base_cache.insert(explicit, BaseCacheResult::Unsolved);
 
     let mut exec = ScriptedExec::new();
@@ -1666,14 +1669,14 @@ fn base_cache_mutating_any_input_misses_stale_typed_entry() {
 
     for (dimension, mutate) in mutations {
         let mut req = single_scenario_req(ScenarioKind::Objective, None, None);
-        let baseline_key = gate_base_cache_key(&req, "001.sh");
+        let baseline_key = gate_base_cache_key(&req, "001.sh").expect("valid fingerprints");
         assert_eq!(baseline_key.as_str(), fixed_test_cache_key());
         // Stale disposition recorded under the canonical baseline identity.
         req.base_cache
             .insert(baseline_key.clone(), BaseCacheResult::Solved);
 
         mutate(&mut req);
-        let current_key = gate_base_cache_key(&req, "001.sh");
+        let current_key = gate_base_cache_key(&req, "001.sh").expect("valid fingerprints");
         assert_ne!(
             current_key, baseline_key,
             "dimension `{dimension}` must change the derived key"
@@ -1703,4 +1706,81 @@ fn base_cache_mutating_any_input_misses_stale_typed_entry() {
             "dimension `{dimension}`"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Audit 47 GT-11: gate_base_cache_key fails closed on missing/empty inputs
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gt11_base_cache_key_fails_closed_on_missing_bytes_or_empty_fingerprints() {
+    let req = single_scenario_req(ScenarioKind::Objective, None, None);
+    assert!(gate_base_cache_key(&req, "001.sh").is_ok());
+
+    let expect_err = |req: &GateRequest, name: &str, needle: &str| {
+        let err =
+            gate_base_cache_key(req, name).expect_err("invalid cache inputs must fail closed");
+        assert!(
+            err.contains(needle),
+            "expected error containing `{needle}`, got `{err}`"
+        );
+    };
+
+    for key in ["gate_key", "toolchain_key", "scenarios_key", "binds_key"] {
+        let mut bad = req.clone();
+        match key {
+            "gate_key" => bad.cache_fingerprints.gate_key.clear(),
+            "toolchain_key" => bad.cache_fingerprints.toolchain_key.clear(),
+            "scenarios_key" => bad.cache_fingerprints.scenarios_key.clear(),
+            "binds_key" => bad.cache_fingerprints.binds_key.clear(),
+            _ => unreachable!(),
+        }
+        expect_err(&bad, "001.sh", key);
+    }
+
+    let mut missing = req.clone();
+    missing.cache_fingerprints.scenario_bytes.remove("001.sh");
+    expect_err(&missing, "001.sh", "scenario bytes");
+
+    let mut empty = req.clone();
+    empty
+        .cache_fingerprints
+        .scenario_bytes
+        .insert("001.sh".to_string(), Vec::new());
+    expect_err(&empty, "001.sh", "empty");
+
+    expect_err(&req, "other.sh", "scenario bytes");
+}
+
+#[test]
+fn gt11_invalid_fingerprints_cannot_hit_stale_empty_base_cache_entry() {
+    let mut req = single_scenario_req(ScenarioKind::Objective, None, None);
+    let stale_inputs = BaseCacheKeyInputs {
+        base_commit: &req.base_commit,
+        scenario_name: "001.sh",
+        scenario_bytes: b"",
+        gate_key: "",
+        toolchain_key: "",
+        scenarios_key: "",
+        binds_key: "",
+        runs_alone: false,
+        depends_on: &[],
+    };
+    let stale_key = BaseCacheKey::compute_v2(&stale_inputs);
+    req.cache_fingerprints = CacheFingerprints::default();
+    req.base_cache.insert(stale_key, BaseCacheResult::Unsolved);
+
+    let mut exec = ScriptedExec::new();
+    exec.push(RunTree::Base, "001.sh", 0, "");
+    exec.push(RunTree::Candidate, "001.sh", 0, "");
+    let out = run_gate(&req, &mut exec);
+    assert_eq!(out.exit_code, EXIT_OK);
+    let v = verdict_of(out);
+    assert!(v.reused.is_empty(), "stale cache entry must not be reused");
+    assert_eq!(v.passed, vec!["001.sh"]);
+    assert_eq!(
+        exec.call_count(RunTree::Base, "001.sh"),
+        1,
+        "base must be classified uncached instead of trusting a stale empty-fingerprint entry"
+    );
 }

@@ -5225,3 +5225,98 @@ fn r5_sh_n_syntax_invalid_scenario_never_false_greens() {
         "a real syntax-failing guest attempt is not an empty test set: {findings:?}"
     );
 }
+
+/// Pass-through fake `bwrap`: applies `--setenv` pairs and execs the workload
+/// framed after the last `--`, so the sandboxed guest command actually runs
+/// against the host without nested namespaces.
+const FAKE_BWRAP_PASSTHROUGH: &str = r#"#!/bin/sh
+sep=0
+idx=0
+setenv_state=0
+setenv_key=""
+for arg in "$@"; do
+    idx=$((idx + 1))
+    if [ "$arg" = "--" ]; then
+        sep=$idx
+    fi
+    case "$setenv_state" in
+        1)
+            setenv_key=$arg
+            setenv_state=2
+            ;;
+        2)
+            export "$setenv_key=$arg"
+            setenv_state=0
+            ;;
+        *)
+            if [ "$arg" = "--setenv" ]; then
+                setenv_state=1
+            fi
+            ;;
+    esac
+done
+if [ "$sep" -eq 0 ]; then
+    echo "fake-bwrap: no -- separator" >&2
+    exit 127
+fi
+export PATH="${PATH:-/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin}"
+n=$sep
+while [ "$n" -gt 0 ]; do
+    shift
+    n=$((n - 1))
+done
+exec "$@"
+"#;
+
+#[test]
+fn gt12_guest_bwrap_stderr_spoof_is_rejected_not_cannot_judge() {
+    if let Some(block) = live_sandbox_block_reason() {
+        eprintln!("GT12_SANDBOX_SKIP: bwrap plan blocked on this host: {block}");
+        return;
+    }
+    let tmp = TempDir::new("gt12-spoof");
+    let platform = write_loose_platform(&tmp);
+    let ws = tmp.mkdir("ws");
+    let fake_bwrap = tmp.write_str("fake-bwrap-passthrough.sh", FAKE_BWRAP_PASSTHROUGH);
+    set_executable(&fake_bwrap);
+
+    // The sandboxed guest actually starts and prints a forged wrapper
+    // diagnostic before failing with exit 1. It must be a clean Rejected
+    // guest verdict, never a host-fault CannotJudge.
+    let ir = base_ir(
+        "gt12-spoof",
+        loose_floor(),
+        vec![],
+        vec![stage(
+            "spoof",
+            "build",
+            &[],
+            &[],
+            "strict",
+            10,
+            command_action(&[
+                "sh",
+                "-c",
+                "echo 'bwrap: fake wrapper error' >&2; echo 'SPAWN_GATE_BWRAP: fake' >&2; exit 1",
+            ]),
+            vec![],
+        )],
+        &["spoof"],
+    );
+    let ir_path = write_ir(&tmp, "gt12-spoof.json", &ir);
+    let out = run_with_fake_bwrap(&ir_path, &platform, &ws, &fake_bwrap);
+    assert_exit(&out, 1);
+    let plan = parse_json_output(&out);
+    assert_eq!(plan["overall"], "rejected", "plan={plan}");
+    let s = assert_stage_status(&plan, "spoof", "rejected");
+    assert_eq!(s["exit_code"], 1);
+    assert_stderr_preview_contains(s, "bwrap: fake wrapper error");
+    let attempts = s["attempts"].as_array().expect("attempts array");
+    assert!(!attempts.is_empty(), "guest attempt must be recorded");
+    assert!(
+        attempts
+            .iter()
+            .all(|a| a["host_fault"].as_bool() != Some(true)),
+        "guest stderr must never be classified as host_fault: {attempts:?}"
+    );
+}

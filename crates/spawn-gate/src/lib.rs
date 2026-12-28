@@ -43,9 +43,11 @@ pub use protected::{
 pub use run_spec::{ExecutorConfig, RunSpec, cmd_run};
 pub use runner::{
     BaseCacheResult, CacheFingerprints, GateOutcome, GateRequest, ProcessExecutor, RunOutcome,
-    RunTree, STARTUP_ACK_DEADLINE, ScenarioExecutor, ScenarioHeader, ScenarioKind, ScenarioSpec,
-    StartupAck, build_scenario_profile, build_scenario_profile_with_fhs, gate_base_cache_key,
-    run_acked_prepared_launch, run_gate, validate_scenario_basename,
+    RunTree, SCENARIO_DRAIN_GRACE, SCENARIO_POST_ACK_TIMEOUT, STARTUP_ACK_DEADLINE,
+    ScenarioExecutor, ScenarioHeader, ScenarioKind, ScenarioSpec, StartupAck,
+    build_scenario_profile, build_scenario_profile_with_fhs, gate_base_cache_key,
+    run_acked_prepared_launch, run_acked_prepared_launch_with_timeouts, run_gate,
+    validate_scenario_basename,
 };
 pub use static_checks::{
     StaticCheckInput, StaticCheckStage, StaticRejection, TouchedEntry, audit_touched_entries,
