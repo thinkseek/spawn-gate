@@ -361,22 +361,6 @@ pub struct ScenarioHeader {
     pub task_only: bool,
 }
 
-impl ScenarioHeader {
-    /// Parse scenario directive comments from script content.
-    pub fn parse(content: &str) -> Self {
-        let mut header = Self::default();
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed == "# rsi: ratchet" {
-                header.ratchet = true;
-            } else if trimmed == "# rsi: task-only" {
-                header.task_only = true;
-            }
-        }
-        header
-    }
-}
-
 /// Cached baseline classification for an objective scenario.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

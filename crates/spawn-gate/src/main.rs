@@ -21,7 +21,7 @@ const USAGE: &str = "Usage:
   spawn-gate check-protected <protected-file> <changed-path>...
   spawn-gate check-protected-stdin <protected-file>
   spawn-gate audit-rust [--crate-root <dir>] <file.rs>...
-  spawn-gate audit-touched <touched-diff-or-tsv-file> <candidate-dir>
+  spawn-gate audit-touched [--format diff|tsv] <touched-diff-or-tsv-file> <candidate-dir>
   spawn-gate cache-key --base <sha> --scenario-name <name> --scenario-file <path> [--gate-key <s>] [--toolchain-key <s>] [--scenarios-key <s>] [--binds-key <s>] [--runs-alone] [--depends-on <name>:<path>]...
   spawn-gate cache-key --shell objective --base <s> --scenario-blob <s> --gate-key <s> --toolchain-key <s> --scenarios-key <s> --binds-key <s> [--runs-alone] --deps-file <path>
   spawn-gate cache-key --shell listing --base <s> --tree <s> --lock <s> --cargo-args <s> --libtest-args <s> --gate-key <s> --probe-file <path>
@@ -552,18 +552,100 @@ fn cmd_check_protected_stdin(args: &[String]) -> ExitCode {
     }
 }
 
-/// `audit-touched` accepts either a raw `git diff -U0` file (detected by
-/// the `diff --git ` marker) or the legacy TSV protocol file
-/// (`<rel-path>\t<start>-<end> ...`). Both go through the same confined
-/// entry audit so escape/missing/non-regular/malformed inputs fail closed
-/// with exit 2.
-fn cmd_audit_touched(args: &[String]) -> ExitCode {
-    if args.len() < 2 {
-        eprintln!("usage: spawn-gate audit-touched <touched-diff-or-tsv-file> <candidate-dir>");
-        return ExitCode::from(2);
+/// Explicit input format for `audit-touched`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TouchedInputFormat {
+    Diff,
+    Tsv,
+}
+
+fn parse_touched_input_format(value: &str) -> Result<TouchedInputFormat, String> {
+    match value {
+        "diff" => Ok(TouchedInputFormat::Diff),
+        "tsv" => Ok(TouchedInputFormat::Tsv),
+        other => Err(format!("--format must be `diff` or `tsv` (got `{other}`)")),
     }
-    let touched_path = Path::new(&args[0]);
-    let candidate_root = Path::new(&args[1]);
+}
+
+/// Backward-compatible format sniffing: only treat input as unified diff when
+/// its first non-empty line genuinely starts with a diff header marker and is
+/// not a tab-separated TSV row (a TSV entry path may literally begin with
+/// `diff --git `). Never match the marker as an arbitrary substring.
+fn looks_like_unified_diff(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if line.contains('\t') {
+            return false;
+        }
+        return line.starts_with("diff --git ")
+            || line.starts_with("--- ")
+            || line.starts_with("+++ ");
+    }
+    false
+}
+
+struct AuditTouchedArgs {
+    touched_path: PathBuf,
+    candidate_root: PathBuf,
+    format: Option<TouchedInputFormat>,
+}
+
+fn parse_audit_touched_args(args: &[String]) -> Result<AuditTouchedArgs, String> {
+    let mut format = None;
+    let mut positional: Vec<&str> = Vec::new();
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let raw = args[idx].as_str();
+        if raw == "--format" {
+            let value = args
+                .get(idx + 1)
+                .ok_or_else(|| "--format requires `diff` or `tsv`".to_string())?;
+            format = Some(parse_touched_input_format(value)?);
+            idx += 2;
+        } else if let Some(value) = raw.strip_prefix("--format=") {
+            format = Some(parse_touched_input_format(value)?);
+            idx += 1;
+        } else if raw.starts_with("--") {
+            return Err(format!("unknown audit-touched flag `{raw}`"));
+        } else {
+            positional.push(raw);
+            idx += 1;
+        }
+    }
+    if positional.len() != 2 {
+        return Err(
+            "usage: spawn-gate audit-touched [--format diff|tsv] <touched-diff-or-tsv-file> <candidate-dir>"
+                .to_string(),
+        );
+    }
+    Ok(AuditTouchedArgs {
+        touched_path: PathBuf::from(positional[0]),
+        candidate_root: PathBuf::from(positional[1]),
+        format,
+    })
+}
+
+/// `audit-touched` accepts either a raw `git diff -U0` file or the legacy TSV
+/// protocol file (`<rel-path>\t<start>-<end> ...`). The explicit
+/// `--format diff|tsv` flag selects the parser; when omitted, only line-start
+/// diff headers without a TSV tab are auto-detected as unified diff. Both go
+/// through the same confined entry audit so escape/missing/non-regular/
+/// malformed inputs fail closed with exit 2.
+fn cmd_audit_touched(args: &[String]) -> ExitCode {
+    let parsed = match parse_audit_touched_args(args) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let touched_path = parsed.touched_path.as_path();
+    let candidate_root = parsed.candidate_root.as_path();
     let bytes = match fs::read(touched_path) {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -571,31 +653,36 @@ fn cmd_audit_touched(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let format = parsed.format.unwrap_or_else(|| {
+        if looks_like_unified_diff(&bytes) {
+            TouchedInputFormat::Diff
+        } else {
+            TouchedInputFormat::Tsv
+        }
+    });
 
-    let entries = if bytes
-        .windows(b"diff --git ".len())
-        .any(|window| window == b"diff --git ")
-    {
-        match parse_touched_diff(&bytes) {
+    let entries = match format {
+        TouchedInputFormat::Diff => match parse_touched_diff(&bytes) {
             Ok(entries) => entries,
             Err(err) => {
                 eprintln!("audit-touched: malformed diff: {err}");
                 return ExitCode::from(2);
             }
-        }
-    } else {
-        let text = match std::str::from_utf8(&bytes) {
-            Ok(text) => text,
-            Err(err) => {
-                eprintln!("audit-touched: TSV is not valid UTF-8: {err}");
-                return ExitCode::from(2);
-            }
-        };
-        match parse_touched_tsv(text) {
-            Ok(entries) => entries,
-            Err(err) => {
-                eprintln!("audit-touched: malformed TSV: {err}");
-                return ExitCode::from(2);
+        },
+        TouchedInputFormat::Tsv => {
+            let text = match std::str::from_utf8(&bytes) {
+                Ok(text) => text,
+                Err(err) => {
+                    eprintln!("audit-touched: TSV is not valid UTF-8: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            match parse_touched_tsv(text) {
+                Ok(entries) => entries,
+                Err(err) => {
+                    eprintln!("audit-touched: malformed TSV: {err}");
+                    return ExitCode::from(2);
+                }
             }
         }
     };

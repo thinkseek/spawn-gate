@@ -1006,12 +1006,29 @@ impl Drop for TempScanDir {
     }
 }
 
-/// Paths under `.git/` or `target/` are always ignored when re-evaluating
-/// candidate `.gitignore` additions, matching the repository convention and
-/// keeping build outputs out of the production LOC / protected-path lists.
+/// Paths under `.git/` or the repository-root `target/` directory are always
+/// ignored when re-evaluating candidate `.gitignore` additions, matching the
+/// repository convention and keeping build outputs out of the production LOC /
+/// protected-path lists. A nested `target` component (for example
+/// `src/target/evil.rs` or `meta/target/evil.rs`) is NOT a build output and
+/// must never be hidden by a candidate-added `.gitignore` entry.
 fn is_default_ignored_untracked(path: &str) -> bool {
-    path.split('/')
-        .any(|component| component == ".git" || component == "target")
+    if path.split('/').any(|component| component == ".git") {
+        return true;
+    }
+    path == "target" || path.starts_with("target/")
+}
+
+/// Run a git command in the isolated temporary ignore-scan repository without
+/// inheriting operator/system git configuration (global `core.excludesFile`
+/// entries must not hide untracked candidate files as if the base ignored
+/// them).
+fn isolated_temp_repo_git(workspace: &Path, args: &[&str]) -> Command {
+    let mut command = git_command(workspace, args);
+    command
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    command
 }
 
 fn base_ignored_paths(
@@ -1053,7 +1070,7 @@ fn base_ignored_paths(
     }
 
     let temp = TempScanDir::new()?;
-    let init = git_command(&temp.path, &["init", "-q"])
+    let init = isolated_temp_repo_git(&temp.path, &["-c", "core.excludesFile=", "init", "-q"])
         .output()
         .map_err(|err| format!("init temp ignore scan repo: {err}"))?;
     if !init.status.success() {
@@ -1070,12 +1087,22 @@ fn base_ignored_paths(
         fs::write(&dest, &bytes).map_err(|err| format!("write temp base .gitignore: {err}"))?;
     }
 
-    let mut child = git_command(&temp.path, &["check-ignore", "--no-index", "-z", "--stdin"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| format!("spawn git check-ignore: {err}"))?;
+    let mut child = isolated_temp_repo_git(
+        &temp.path,
+        &[
+            "-c",
+            "core.excludesFile=",
+            "check-ignore",
+            "--no-index",
+            "-z",
+            "--stdin",
+        ],
+    )
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .map_err(|err| format!("spawn git check-ignore: {err}"))?;
     {
         let mut stdin = child
             .stdin
@@ -1151,10 +1178,100 @@ pub(crate) fn untracked_ignored_only_by_candidate(
         .collect())
 }
 
+/// Bounds for expanding an untracked directory entry (for example an embedded
+/// nested git repository that `git ls-files --others` reports as `vendor/repo/`).
+const MAX_UNTRACKED_EXPAND_DEPTH: usize = 64;
+const MAX_UNTRACKED_EXPAND_ENTRIES: usize = 100_000;
+
+/// Expand untracked directory entries into the regular files (and symlinks or
+/// special files, which the safe scanner then rejects/classifies) they
+/// contain. Git reports an embedded nested git repository as a single
+/// directory entry; silently skipping that directory would hide the whole
+/// source tree inside it. The walk is bounded, lstat-based (never follows
+/// symlinks), and skips only `.git` metadata inside the walked tree.
+fn expand_untracked_entries(
+    workspace: &Path,
+    raw_paths: impl IntoIterator<Item = String>,
+) -> Result<Vec<String>, String> {
+    let mut expanded: BTreeSet<String> = BTreeSet::new();
+    let mut stack: Vec<(String, usize)> = Vec::new();
+    for raw in raw_paths {
+        let rel = raw.trim_end_matches('/').to_string();
+        if rel.is_empty() {
+            continue;
+        }
+        let full = workspace.join(&rel);
+        let meta = match fs::symlink_metadata(&full) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                expanded.insert(rel);
+                continue;
+            }
+            Err(err) => {
+                return Err(format!(
+                    "cannot stat untracked path `{rel}` while expanding nested repository: {err}"
+                ));
+            }
+        };
+        if meta.file_type().is_dir() {
+            stack.push((rel, 0));
+        } else {
+            expanded.insert(rel);
+        }
+    }
+    let mut seen_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut entry_count = 0usize;
+    while let Some((rel_dir, depth)) = stack.pop() {
+        if depth > MAX_UNTRACKED_EXPAND_DEPTH {
+            return Err(format!(
+                "untracked directory `{rel_dir}` exceeds the maximum expansion depth \
+                 {MAX_UNTRACKED_EXPAND_DEPTH}"
+            ));
+        }
+        if !seen_dirs.insert(rel_dir.clone()) {
+            continue;
+        }
+        let dir_path = workspace.join(&rel_dir);
+        let rd = fs::read_dir(&dir_path).map_err(|err| {
+            format!("cannot read untracked directory `{rel_dir}` while expanding nested repository: {err}")
+        })?;
+        for item in rd {
+            let entry =
+                item.map_err(|err| format!("dir entry in untracked directory `{rel_dir}`: {err}"))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == ".git" {
+                continue;
+            }
+            entry_count += 1;
+            if entry_count > MAX_UNTRACKED_EXPAND_ENTRIES {
+                return Err(format!(
+                    "untracked directory expansion exceeds the maximum of \
+                     {MAX_UNTRACKED_EXPAND_ENTRIES} entries"
+                ));
+            }
+            let ft = entry
+                .file_type()
+                .map_err(|err| format!("file_type in untracked directory `{rel_dir}`: {err}"))?;
+            let child_rel = format!("{rel_dir}/{name}");
+            if ft.is_dir() {
+                stack.push((child_rel, depth + 1));
+            } else {
+                expanded.insert(child_rel);
+            }
+        }
+    }
+    Ok(expanded.into_iter().collect())
+}
+
 /// All untracked working-tree paths that belong in the candidate diff:
 /// ordinary non-ignored files plus files the candidate hid with a new
-/// `.gitignore` rule that the base ref did not ignore.
-fn list_visible_untracked(workspace: &Path, base_ref: &str) -> Result<Vec<String>, String> {
+/// `.gitignore` rule that the base ref did not ignore. Directory entries
+/// reported by git (embedded nested repositories) are expanded into their
+/// contained files so they cannot hide in a skipped directory.
+pub(crate) fn list_visible_untracked(
+    workspace: &Path,
+    base_ref: &str,
+) -> Result<Vec<String>, String> {
     let others = git_raw_output(
         workspace,
         &["ls-files", "--others", "--exclude-standard", "-z"],
@@ -1174,7 +1291,7 @@ fn list_visible_untracked(workspace: &Path, base_ref: &str) -> Result<Vec<String
     for path in untracked_ignored_only_by_candidate(workspace, base_ref)? {
         paths.insert(path);
     }
-    Ok(paths.into_iter().collect())
+    expand_untracked_entries(workspace, paths)
 }
 
 fn git_blob_oid_from_bytes(workspace: &Path, bytes: &[u8]) -> Result<String, String> {
@@ -1204,6 +1321,73 @@ fn git_blob_oid_from_bytes(workspace: &Path, bytes: &[u8]) -> Result<String, Str
         return Err("git hash-object returned an empty blob OID".to_string());
     }
     Ok(oid)
+}
+
+/// Read a base blob by its full blob OID with a hard byte bound. Returns
+/// `None` when the OID is malformed, absent, not a blob, or larger than the
+/// scan bound so move-similarity detection can never stream unbounded content.
+fn read_blob_oid_bounded(workspace: &Path, oid: &str) -> Result<Option<Vec<u8>>, String> {
+    if oid.is_empty() || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Ok(None);
+    }
+    let size_out = git_raw_output(workspace, &["cat-file", "-s", oid])?;
+    if !size_out.status.success() {
+        return Ok(None);
+    }
+    let Ok(size) = String::from_utf8_lossy(&size_out.stdout)
+        .trim()
+        .parse::<u64>()
+    else {
+        return Ok(None);
+    };
+    if size > MAX_SCANNED_FILE_BYTES {
+        return Ok(None);
+    }
+    let out = git_raw_output(workspace, &["cat-file", "blob", oid])?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    if u64::try_from(out.stdout.len()).unwrap_or(u64::MAX) > MAX_SCANNED_FILE_BYTES {
+        return Ok(None);
+    }
+    Ok(Some(out.stdout))
+}
+
+/// Split bytes into lines using git's trailing-newline convention.
+fn split_text_lines(bytes: &[u8]) -> Vec<&[u8]> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    let mut lines: Vec<&[u8]> = bytes.split(|byte| *byte == b'\n').collect();
+    if bytes.last() == Some(&b'\n') {
+        lines.pop();
+    }
+    lines
+}
+
+/// Line-multiset similarity matching git rename detection's 50% threshold:
+/// at least half of the larger file's lines appear in the other file.
+fn line_similarity_at_least_half(a: &[u8], b: &[u8]) -> bool {
+    let lines_a = split_text_lines(a);
+    let lines_b = split_text_lines(b);
+    let max_lines = lines_a.len().max(lines_b.len());
+    if max_lines == 0 {
+        return false;
+    }
+    let mut counts: BTreeMap<&[u8], usize> = BTreeMap::new();
+    for line in &lines_a {
+        *counts.entry(line).or_default() += 1;
+    }
+    let mut common = 0usize;
+    for line in &lines_b {
+        if let Some(remaining) = counts.get_mut(line)
+            && *remaining > 0
+        {
+            *remaining -= 1;
+            common += 1;
+        }
+    }
+    common.saturating_mul(2) >= max_lines
 }
 
 /// Detect production blobs deleted/replaced while the same content (or a
@@ -1324,9 +1508,13 @@ fn collect_moved_out_prod_paths(
         }
     }
     // Untracked non-prod regular files can receive a moved production blob
-    // just as well as committed renames/additions. Hash their blob OIDs so
-    // deleting tracked `src/big.rs` + writing untracked `docs/big.rs` cannot
-    // launder the deletion into negative prod LOC.
+    // just as well as committed renames/additions. Hash their blob OIDs and
+    // also compare line similarity against deleted production blobs so
+    // deleting tracked `src/big.rs` + writing untracked `docs/big.rs` (even
+    // with a 1-byte/1-line modification) cannot launder the deletion into
+    // negative prod LOC.
+    let mut similar_non_prod_blobs: BTreeSet<String> = BTreeSet::new();
+    let deleted_blob_oids: Vec<String> = deleted_by_blob.keys().cloned().collect();
     for path in list_visible_untracked(workspace, merge_base)? {
         if !is_non_prod_path(cfg, &path) {
             continue;
@@ -1336,12 +1524,19 @@ fn collect_moved_out_prod_paths(
             ScannedEntry::Regular(bytes) => {
                 let oid = git_blob_oid_from_bytes(workspace, &bytes)?;
                 added_non_prod_blobs.insert(oid);
+                for old_oid in &deleted_blob_oids {
+                    if let Some(base_blob) = read_blob_oid_bounded(workspace, old_oid)?
+                        && line_similarity_at_least_half(&base_blob, &bytes)
+                    {
+                        similar_non_prod_blobs.insert(old_oid.clone());
+                    }
+                }
             }
             ScannedEntry::Symlink(_) | ScannedEntry::Skipped | ScannedEntry::Missing => {}
         }
     }
     for (sha, paths) in deleted_by_blob {
-        if added_non_prod_blobs.contains(&sha) {
+        if added_non_prod_blobs.contains(&sha) || similar_non_prod_blobs.contains(&sha) {
             moved_out.extend(paths);
         }
     }
@@ -2742,6 +2937,10 @@ pub fn merge_report_into_json(value: &mut serde_json::Value, report: &AbReport) 
     map.insert(
         "skipped_benchmarks".to_string(),
         serde_json::to_value(&report.skipped_benchmarks).unwrap_or(serde_json::Value::Null),
+    );
+    map.insert(
+        "allow_large_pr".to_string(),
+        serde_json::json!(report.allow_large_pr),
     );
 }
 

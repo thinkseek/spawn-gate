@@ -1,8 +1,10 @@
 //! Unified sandbox profiles, isolation policies, cgroups v2 resource limits,
 //! and pluggable execution backends (`bwrap` and microVM) for Spawn (`#388`).
 //!
-//! Pure configuration, validation, and plan generation with zero `unsafe`,
-//! zero networking sockets, and zero direct environment lookups.
+//! Pure configuration, validation, and plan generation with zero `unsafe` and
+//! zero networking sockets. Credential bind validation also honors the
+//! standard `XDG_CONFIG_HOME` / `GH_CONFIG_DIR` / `CLOUDSDK_CONFIG` /
+//! `AZURE_CONFIG_DIR` roots read from the process environment.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
