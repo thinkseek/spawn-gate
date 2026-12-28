@@ -230,7 +230,7 @@ pub struct AuditedDir {
     /// (Codex R6 P1-4). Defaults to `true` for records serialized before R6;
     /// gate profiles planned with `mask_host_sockets = false` record `false`
     /// because no socket audit ran at plan time.
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::isolation::default_true")]
     pub check_sockets: bool,
     /// Whether the `.cargo/bin` PATH-separator carve-out may apply to this
     /// bind's credential/source audit (Codex R6 P1-5). `Some(true)` only for
@@ -244,12 +244,6 @@ pub struct AuditedDir {
     /// defaulting to `false` (which rejected legitimate pre-R6 cargo binds).
     #[serde(default)]
     pub allow_cargo_exception: Option<bool>,
-}
-
-/// Serde default for [`AuditedDir::check_sockets`]: older records always ran
-/// the socket walk.
-fn default_true() -> bool {
-    true
 }
 
 /// Deterministic, shell-free execution plan produced by a [`SandboxBackend`].

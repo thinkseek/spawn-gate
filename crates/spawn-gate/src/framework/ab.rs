@@ -16,8 +16,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -54,17 +55,6 @@ impl AbReason {
             Self::PerformanceOrTuningClaim {} => "performance_or_tuning_claim",
             Self::PolicyOrHotPathRefactor {} => "policy_or_hot_path_refactor",
             Self::ManualOverride {} => "manual_override",
-        }
-    }
-
-    /// Human-readable scorecard label.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::MetaVerificationSurface {} => "Meta verification surface",
-            Self::PerformanceOrTuningClaim {} => "Performance/tuning claim",
-            Self::PolicyOrHotPathRefactor {} => "Policy/hot-path refactor",
-            Self::ManualOverride {} => "Manual override",
         }
     }
 }
@@ -610,24 +600,19 @@ impl AbViolation {
     }
 }
 
-/// Inherited git environment variables that must never leak into the gate's
-/// git subprocesses: an operator/candidate `GIT_DIR`, work tree, index file,
-/// or attribute source could redirect diffs or hide production LOC.
-const SCRUBBED_GIT_ENV: &[&str] = &[
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_ATTR_SOURCE",
-];
-
-/// Build a `git` command in `workspace` with inherited git-redirect variables
-/// scrubbed. The consolidated helper for every git subprocess in the A/B and
-/// verify paths.
+/// Build a `git` command in `workspace` with every inherited `GIT_*`
+/// environment variable scrubbed. An operator/candidate `GIT_DIR`, work tree,
+/// index file, attributes source, config injection, or external diff hook
+/// could redirect diffs or hide production LOC. Explicit variables required by
+/// a call (for example `GIT_ATTR_SOURCE` anchored to the merge base) are set
+/// by the caller AFTER this helper returns.
 pub(crate) fn git_command(workspace: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("git");
     command.current_dir(workspace).args(args);
-    for var in SCRUBBED_GIT_ENV {
-        command.env_remove(var);
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"GIT_") {
+            command.env_remove(&key);
+        }
     }
     command.env("GIT_PAGER", "cat").env("PAGER", "cat");
     command
@@ -789,6 +774,368 @@ fn read_base_blob(
     Ok(Some(out.stdout))
 }
 
+/// Hard cap on how many bytes the gate will read from a working-tree file
+/// while measuring LOC or hashing an untracked move source. Regular files over
+/// this bound fail closed instead of being streamed without limit.
+const MAX_SCANNED_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Safe, non-following classification of one working-tree path.
+enum ScannedEntry {
+    /// Regular file bytes (bounded read).
+    Regular(Vec<u8>),
+    /// Symlink target text read via `read_link` (never followed).
+    Symlink(Vec<u8>),
+    /// Directory (for example a submodule gitlink): not a text file.
+    Skipped,
+    /// Path does not exist in the working tree.
+    Missing,
+}
+
+#[cfg(unix)]
+fn open_regular_nofollow(path: &Path, label: &str) -> Result<fs::File, String> {
+    use rustix::fs::{Mode, OFlags};
+    let owned = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|err| format!("{label}: O_NOFOLLOW/O_NONBLOCK open failed: {err}"))?;
+    Ok(fs::File::from(owned))
+}
+
+#[cfg(not(unix))]
+fn open_regular_nofollow(path: &Path, label: &str) -> Result<fs::File, String> {
+    fs::OpenOptions::new()
+        .read(true)
+        .open(path)
+        .map_err(|err| format!("{label}: open failed: {err}"))
+}
+
+fn read_regular_bounded(path: &Path, label: &str) -> Result<Vec<u8>, String> {
+    let file = open_regular_nofollow(path, label)?;
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("fstat {label}: {err}"))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "{label} is no longer a regular file after open; refusing to read"
+        ));
+    }
+    if meta.len() > MAX_SCANNED_FILE_BYTES {
+        return Err(format!(
+            "{label} is {} bytes, exceeding the {MAX_SCANNED_FILE_BYTES} byte scan bound",
+            meta.len()
+        ));
+    }
+    let capacity = usize::try_from(meta.len())
+        .unwrap_or(0)
+        .min(usize::try_from(MAX_SCANNED_FILE_BYTES).unwrap_or(0));
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take(MAX_SCANNED_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("read {label}: {err}"))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_SCANNED_FILE_BYTES {
+        return Err(format!(
+            "{label} exceeds the {MAX_SCANNED_FILE_BYTES} byte scan bound"
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Inspect a path with `symlink_metadata` before opening anything: symlinks
+/// are read with `read_link` (never followed), directories are skipped, special
+/// files (FIFO/device/socket) are rejected, and regular files are read through
+/// a no-follow, non-blocking descriptor with a hard byte bound.
+fn scan_path_safely(path: &Path, label: &str) -> Result<ScannedEntry, String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ScannedEntry::Missing);
+        }
+        Err(err) => return Err(format!("stat {label}: {err}")),
+    };
+    let file_type = meta.file_type();
+    if file_type.is_symlink() {
+        let target = fs::read_link(path).map_err(|err| format!("read link {label}: {err}"))?;
+        if target.is_absolute()
+            || target
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return Err(format!(
+                "{label} is a symlink pointing outside the workspace (`{}`)",
+                target.to_string_lossy()
+            ));
+        }
+        let bytes = target.as_os_str().as_encoded_bytes().to_vec();
+        return Ok(ScannedEntry::Symlink(bytes));
+    }
+    if file_type.is_file() {
+        return Ok(ScannedEntry::Regular(read_regular_bounded(path, label)?));
+    }
+    if file_type.is_dir() {
+        return Ok(ScannedEntry::Skipped);
+    }
+    Err(format!(
+        "{label} is a special file (FIFO/device/socket); refusing to read it"
+    ))
+}
+
+/// Whether bytes containing a NUL marker still decode as ordinary text/source
+/// (high printable ratio). Used so a binary-looking extension cannot hide
+/// source code; genuine binary assets with invalid/control-heavy content stay
+/// classified as binary.
+fn is_text_content_with_embedded_nul(bytes: &[u8]) -> bool {
+    let stripped: Vec<u8> = bytes.iter().copied().filter(|byte| *byte != 0).collect();
+    if stripped.is_empty() {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(&stripped) else {
+        return false;
+    };
+    let mut total = 0usize;
+    let mut controls = 0usize;
+    for ch in text.chars() {
+        total += 1;
+        let cp = ch as u32;
+        if (cp < 0x20 && !matches!(ch, '\n' | '\r' | '\t')) || cp == 0x7f {
+            controls += 1;
+        }
+    }
+    total > 0 && controls.saturating_mul(20) <= total
+}
+
+/// Temporary directory used to evaluate candidate-ignored paths against the
+/// base ref's `.gitignore` rules in isolation.
+struct TempScanDir {
+    path: PathBuf,
+}
+
+impl TempScanDir {
+    fn new() -> Result<Self, String> {
+        static TEMP_SCAN_SEQ: AtomicU64 = AtomicU64::new(0);
+        for attempt in 0..64 {
+            let seq = TEMP_SCAN_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "spawn-gate-ignore-{}-{seq}-{attempt}",
+                std::process::id()
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(format!("create temp ignore scan dir: {err}")),
+            }
+        }
+        Err("could not allocate a unique temp ignore scan dir".to_string())
+    }
+}
+
+impl Drop for TempScanDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Paths under `.git/` or `target/` are always ignored when re-evaluating
+/// candidate `.gitignore` additions, matching the repository convention and
+/// keeping build outputs out of the production LOC / protected-path lists.
+fn is_default_ignored_untracked(path: &str) -> bool {
+    path.split('/')
+        .any(|component| component == ".git" || component == "target")
+}
+
+fn base_ignored_paths(
+    workspace: &Path,
+    base_ref: &str,
+    candidates: &[String],
+) -> Result<BTreeSet<String>, String> {
+    if candidates.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let tree = git_raw_output(
+        workspace,
+        &["ls-tree", "-r", "--name-only", "-z", base_ref, "--"],
+    )?;
+    if !tree.status.success() {
+        return Err(format!(
+            "git ls-tree -r {base_ref} failed: {}",
+            String::from_utf8_lossy(&tree.stderr).trim()
+        ));
+    }
+    let mut base_ignores: Vec<(String, Vec<u8>)> = Vec::new();
+    for record in tree.stdout.split(|byte| *byte == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let path = String::from_utf8_lossy(record).into_owned();
+        if path.rsplit('/').next() != Some(".gitignore") {
+            continue;
+        }
+        let spec = format!("{base_ref}:{path}");
+        let blob = git_raw_output(workspace, &["cat-file", "blob", &spec])?;
+        if !blob.status.success() {
+            continue;
+        }
+        base_ignores.push((path, blob.stdout));
+    }
+    if base_ignores.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+
+    let temp = TempScanDir::new()?;
+    let init = git_command(&temp.path, &["init", "-q"])
+        .output()
+        .map_err(|err| format!("init temp ignore scan repo: {err}"))?;
+    if !init.status.success() {
+        return Err(format!(
+            "git init temp ignore scan repo failed: {}",
+            String::from_utf8_lossy(&init.stderr).trim()
+        ));
+    }
+    for (rel, bytes) in base_ignores {
+        let dest = temp.path.join(&rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|err| format!("create temp ignore dir: {err}"))?;
+        }
+        fs::write(&dest, &bytes).map_err(|err| format!("write temp base .gitignore: {err}"))?;
+    }
+
+    let mut child = git_command(&temp.path, &["check-ignore", "--no-index", "-z", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("spawn git check-ignore: {err}"))?;
+    {
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "git check-ignore stdin unavailable".to_string())?;
+        for path in candidates {
+            stdin
+                .write_all(path.as_bytes())
+                .and_then(|()| stdin.write_all(&[0]))
+                .map_err(|err| format!("write git check-ignore stdin: {err}"))?;
+        }
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|err| format!("wait git check-ignore: {err}"))?;
+    if !output.status.success() && output.status.code() != Some(1) {
+        return Err(format!(
+            "git check-ignore failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let mut ignored = BTreeSet::new();
+    for record in output.stdout.split(|byte| *byte == 0) {
+        if !record.is_empty() {
+            ignored.insert(String::from_utf8_lossy(record).into_owned());
+        }
+    }
+    Ok(ignored)
+}
+
+/// Untracked paths that are ignored by the candidate's working-tree ignore
+/// rules but are NOT ignored by the base ref's `.gitignore` rules (and are not
+/// default `.git/`/`target/` paths). A candidate-added `.gitignore` entry must
+/// never hide newly added production or protected files.
+pub(crate) fn untracked_ignored_only_by_candidate(
+    workspace: &Path,
+    base_ref: &str,
+) -> Result<Vec<String>, String> {
+    let ignored = git_raw_output(
+        workspace,
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "-z",
+        ],
+    )?;
+    if !ignored.status.success() {
+        return Err(format!(
+            "git ls-files --others --ignored failed: {}",
+            String::from_utf8_lossy(&ignored.stderr).trim()
+        ));
+    }
+    let mut candidates = Vec::new();
+    for record in ignored.stdout.split(|byte| *byte == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let path = String::from_utf8_lossy(record).into_owned();
+        if !is_default_ignored_untracked(&path) {
+            candidates.push(path);
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let base_ignored = base_ignored_paths(workspace, base_ref, &candidates)?;
+    Ok(candidates
+        .into_iter()
+        .filter(|path| !base_ignored.contains(path))
+        .collect())
+}
+
+/// All untracked working-tree paths that belong in the candidate diff:
+/// ordinary non-ignored files plus files the candidate hid with a new
+/// `.gitignore` rule that the base ref did not ignore.
+fn list_visible_untracked(workspace: &Path, base_ref: &str) -> Result<Vec<String>, String> {
+    let others = git_raw_output(
+        workspace,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )?;
+    if !others.status.success() {
+        return Err(format!(
+            "git ls-files --others failed: {}",
+            String::from_utf8_lossy(&others.stderr).trim()
+        ));
+    }
+    let mut paths = BTreeSet::new();
+    for record in others.stdout.split(|byte| *byte == 0) {
+        if !record.is_empty() {
+            paths.insert(String::from_utf8_lossy(record).into_owned());
+        }
+    }
+    for path in untracked_ignored_only_by_candidate(workspace, base_ref)? {
+        paths.insert(path);
+    }
+    Ok(paths.into_iter().collect())
+}
+
+fn git_blob_oid_from_bytes(workspace: &Path, bytes: &[u8]) -> Result<String, String> {
+    let mut child = git_command(workspace, &["hash-object", "--no-filters", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("spawn git hash-object: {err}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(bytes)
+            .map_err(|err| format!("write git hash-object stdin: {err}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|err| format!("wait git hash-object: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git hash-object failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let oid = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if oid.is_empty() {
+        return Err("git hash-object returned an empty blob OID".to_string());
+    }
+    Ok(oid)
+}
+
 /// Detect production blobs deleted/replaced while the same content (or a
 /// renamed variant) lands under a `non_prod_globs` path. Such a move must not
 /// grant negative production LOC credit that launders new production bloat.
@@ -850,7 +1197,15 @@ fn collect_moved_out_prod_paths(
     // rename similarity detection is unavailable or below threshold.
     let raw = git_raw_output_with_env(
         workspace,
-        &["diff", "--raw", "--no-renames", "-z", merge_base, "--"],
+        &[
+            "diff",
+            "--raw",
+            "--no-abbrev",
+            "--no-renames",
+            "-z",
+            merge_base,
+            "--",
+        ],
         &[("GIT_ATTR_SOURCE", merge_base)],
     )?;
     if !raw.status.success() {
@@ -896,6 +1251,23 @@ fn collect_moved_out_prod_paths(
         }
         if status.starts_with('A') && !is_zero(new_sha) && non_prod {
             added_non_prod_blobs.insert(new_sha.to_string());
+        }
+    }
+    // Untracked non-prod regular files can receive a moved production blob
+    // just as well as committed renames/additions. Hash their blob OIDs so
+    // deleting tracked `src/big.rs` + writing untracked `docs/big.rs` cannot
+    // launder the deletion into negative prod LOC.
+    for path in list_visible_untracked(workspace, merge_base)? {
+        if !is_non_prod_path(cfg, &path) {
+            continue;
+        }
+        let label = format!("untracked file `{path}`");
+        match scan_path_safely(&workspace.join(&path), &label)? {
+            ScannedEntry::Regular(bytes) => {
+                let oid = git_blob_oid_from_bytes(workspace, &bytes)?;
+                added_non_prod_blobs.insert(oid);
+            }
+            ScannedEntry::Symlink(_) | ScannedEntry::Skipped | ScannedEntry::Missing => {}
         }
     }
     for (sha, paths) in deleted_by_blob {
@@ -981,33 +1353,36 @@ pub fn compute_diff_stats(
     // A `- -` numstat row can hide text LOC via `.gitattributes binary` or a
     // base attribute override. Fall back to line-counting non-binary files;
     // genuinely binary content (NUL byte under a binary extension) is
-    // skipped, while text content is counted even when an attribute says
-    // "binary" so suppression can never hide production LOC.
+    // skipped ONLY when the remaining bytes are not text/source, while text
+    // content (including `#[path = "evil.so"]`-style source hidden behind a
+    // binary extension plus a NUL) is counted so suppression can never hide
+    // production LOC. Working-tree reads never follow symlinks or open special
+    // files and are bounded in memory/time.
     for path in binary_rows {
         let working_path = workspace.join(&path);
-        let working_bytes = match fs::symlink_metadata(&working_path) {
-            Ok(metadata) if metadata.is_file() => Some(
-                fs::read(&working_path)
-                    .map_err(|err| format!("read changed path `{path}`: {err}"))?,
-            ),
-            Ok(_) => continue, // directory/submodule/symlink: not a text file
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-            Err(err) => return Err(format!("stat changed path `{path}`: {err}")),
+        let label = format!("changed path `{path}`");
+        let working_entry = scan_path_safely(&working_path, &label)?;
+        let working_bytes: Option<&[u8]> = match &working_entry {
+            ScannedEntry::Regular(bytes) | ScannedEntry::Symlink(bytes) => Some(bytes),
+            ScannedEntry::Skipped => continue, // directory/submodule: not a text file
+            ScannedEntry::Missing => None,
         };
         let base_bytes = read_base_blob(workspace, &merge_base, &path)?;
         if working_bytes.is_none() && base_bytes.is_none() {
             continue;
         }
-        let looks_binary = working_bytes
-            .as_deref()
-            .is_some_and(|bytes| bytes.contains(&0))
+        let looks_binary = working_bytes.is_some_and(|bytes| bytes.contains(&0))
             || base_bytes
                 .as_deref()
                 .is_some_and(|bytes| bytes.contains(&0));
-        if is_known_binary_extension(&path) && looks_binary {
+        let hidden_text = working_bytes.is_some_and(is_text_content_with_embedded_nul)
+            || base_bytes
+                .as_deref()
+                .is_some_and(is_text_content_with_embedded_nul);
+        if is_known_binary_extension(&path) && looks_binary && !hidden_text {
             continue;
         }
-        let add = working_bytes.as_deref().map_or(0, count_text_lines);
+        let add = working_bytes.map_or(0, count_text_lines);
         let del = base_bytes.as_deref().map_or(0, count_text_lines);
         insertions += add;
         deletions += del;
@@ -1023,33 +1398,22 @@ pub fn compute_diff_stats(
     }
 
     // Untracked production files are part of the candidate diff: include
-    // every non-ignored untracked file in the LOC accounting and classify it
-    // through the same `non_prod_globs` rules.
-    let others = git_raw_output(
-        workspace,
-        &["ls-files", "--others", "--exclude-standard", "-z"],
-    )?;
-    if !others.status.success() {
-        return Err(format!(
-            "git ls-files --others failed: {}",
-            String::from_utf8_lossy(&others.stderr).trim()
-        ));
-    }
-    for record in others.stdout.split(|byte| *byte == 0) {
-        if record.is_empty() {
-            continue;
-        }
-        let path = String::from_utf8_lossy(record);
-        let bytes = fs::read(workspace.join(&*path))
-            .map_err(|err| format!("read untracked file `{path}`: {err}"))?;
+    // every non-ignored untracked file -- including files hidden by a
+    // candidate-added `.gitignore` entry that the base ref did not ignore --
+    // in the LOC accounting and classify it through the same `non_prod_globs`
+    // rules. Reads never follow symlinks, reject special files, and are
+    // bounded so `/dev/zero` symlinks or FIFOs cannot hang or OOM verify.
+    for path in list_visible_untracked(workspace, &merge_base)? {
+        let label = format!("untracked file `{path}`");
+        let entry = scan_path_safely(&workspace.join(&path), &label)?;
+        let bytes = match entry {
+            ScannedEntry::Regular(bytes) | ScannedEntry::Symlink(bytes) => bytes,
+            ScannedEntry::Skipped | ScannedEntry::Missing => continue,
+        };
         let lines = count_text_lines(&bytes);
         files_changed += 1;
         insertions += lines;
-        let non_prod = cfg
-            .non_prod_globs
-            .iter()
-            .any(|pattern| rule_matches_path(pattern, &path));
-        if non_prod {
+        if is_non_prod_path(cfg, &path) {
             test_ins += lines;
         } else {
             prod_ins += lines;
@@ -1950,7 +2314,7 @@ pub fn render_markdown_scorecard(report: &AbReport) -> String {
         String::new(),
         format!(
             "- **Base A:** `{}` @ `{}`",
-            report.base_ref,
+            cell(&report.base_ref),
             report.base_sha.chars().take(10).collect::<String>()
         ),
         format!(
@@ -2592,5 +2956,89 @@ mod tests {
         assert!(check_commit_hygiene(missing, "HEAD").is_err());
         assert!(collect_commit_subjects(missing, "HEAD").is_err());
         assert!(classify_ab_policy(&AbPolicyConfig::default(), &[], &[], Some("bogus")).is_err());
+    }
+
+    #[test]
+    fn text_with_embedded_nul_is_not_mistaken_for_binary() {
+        assert!(is_text_content_with_embedded_nul(
+            b"\0#[path = \"evil.so\"]\nmod evil;\nfn f() {}\n"
+        ));
+        assert!(!is_text_content_with_embedded_nul(
+            b"\x89PNG\r\n\x1a\n\0\x00\xff\xfe"
+        ));
+        assert!(!is_text_content_with_embedded_nul(b"\0\0"));
+    }
+
+    #[test]
+    fn scorecard_header_escapes_untrusted_base_ref() {
+        let report = AbReport {
+            tool: "spawn-gate-ab",
+            ab_version: 1,
+            generated_at: "2026-01-01T00:00:00Z".to_string(),
+            base_ref: "main<script>|`x`".to_string(),
+            base_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            head_sha: "fedcba9876543210fedcba9876543210fedcba98".to_string(),
+            ab_verdict: "rejected".to_string(),
+            ab_policy: AbPolicy::DirectVerify {},
+            override_mode: None,
+            diff_stats: DiffStats {
+                files_changed: 0,
+                insertions: 0,
+                deletions: 0,
+                net_loc: 0,
+                prod_net_loc: 0,
+                test_net_loc: 0,
+                max_prod_net_loc: None,
+                bloat_ok: true,
+            },
+            violations: Vec::new(),
+            stage_progress: GateStageProgress::new(GateStage::StaticAudit {}, 1),
+            progress_delta: None,
+            amdahl_summary: None,
+            benchmarks: Vec::new(),
+            skipped_benchmarks: Vec::new(),
+            executed_stages: Vec::new(),
+            allow_large_pr: false,
+        };
+        let md = render_markdown_scorecard(&report);
+        assert!(!md.contains("<script>"), "md:\n{md}");
+        assert!(md.contains("&lt;script&gt;"), "md:\n{md}");
+        assert!(md.contains("\\|") || md.contains("\\|`x`"), "md:\n{md}");
+        assert!(!md.contains("`main<script>"), "md:\n{md}");
+    }
+
+    #[test]
+    fn safe_scanner_rejects_fifo_and_escaping_symlink_without_opening() {
+        let root =
+            std::env::temp_dir().join(format!("spawn-gate-scan-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create scan dir");
+        let fifo = root.join("fifo.rs");
+        let status = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        let err = scan_path_safely(&fifo, "fifo")
+            .err()
+            .expect("FIFO must be rejected");
+        assert!(err.contains("special file"), "err={err}");
+
+        let link = root.join("zero.rs");
+        std::os::unix::fs::symlink("/dev/zero", &link).expect("create symlink");
+        let err = scan_path_safely(&link, "link")
+            .err()
+            .expect("escaping symlink must be rejected");
+        assert!(err.contains("symlink"), "err={err}");
+
+        let internal = root.join("real.rs");
+        fs::write(&internal, b"fn real() {}\n").expect("write internal");
+        let relative = root.join("relative.rs");
+        std::os::unix::fs::symlink("real.rs", &relative).expect("create relative symlink");
+        match scan_path_safely(&relative, "relative").expect("relative symlink read") {
+            ScannedEntry::Symlink(bytes) => assert_eq!(bytes, b"real.rs"),
+            _ => panic!("relative symlink should read via read_link"),
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }

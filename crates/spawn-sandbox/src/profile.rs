@@ -942,6 +942,8 @@ const SECRET_STORE_COMPONENTS: &[&str] = &[
     ".aws",
     ".kube",
     ".docker",
+    ".azure",
+    ".gem",
     ".password-store",
     ".1password",
     ".claude",
@@ -972,6 +974,7 @@ const SECRET_ENTRY_NAMES: &[&str] = &[
     "id_rsa",
     "id_ed25519",
     "id_ecdsa",
+    "id_dsa",
     ".env",
     "spawn.env",
 ];
@@ -1020,11 +1023,24 @@ enum CargoScan {
 /// workspace binds never receive the carve-out).
 fn secret_entry_hit_with_cargo(path: &Path, allow_cargo_registry: bool) -> Option<&'static str> {
     let mut cargo: Option<CargoScan> = None;
+    let mut after_dot_config = false;
     for component in path.components() {
         let std::path::Component::Normal(name) = component else {
             continue;
         };
         let name = name.to_string_lossy();
+        if after_dot_config {
+            if name.as_ref() == "gh" {
+                return Some(".config/gh");
+            }
+            if name.as_ref() == "gcloud" {
+                return Some(".config/gcloud");
+            }
+        }
+        after_dot_config = name.as_ref() == ".config";
+        if name.as_ref().starts_with(".env.") {
+            return Some(".env.*");
+        }
         if cargo == Some(CargoScan::AtRoot) {
             if name.as_ref() == "registry" && allow_cargo_registry {
                 cargo = Some(CargoScan::InsideRegistry);
