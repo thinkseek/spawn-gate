@@ -377,16 +377,6 @@ pub fn parse_manifest_policy_snapshot(
     })
 }
 
-/// Parse every declared stage contract from a full manifest TOML document.
-pub fn parse_manifest_stage_contracts(
-    toml_text: &str,
-    mode: ManifestTrustMode,
-) -> Result<Vec<ManifestStageContract>, ManifestError> {
-    let manifest = parse_manifest_dto(toml_text)?;
-    let trust_floor = resolve_trust_floor(manifest.trust_floor.as_ref(), mode);
-    build_stage_contracts(&manifest, &trust_floor)
-}
-
 /// List the stage ids declared with `paired_ab` in the full manifest,
 /// regardless of profile/`--only` selection. Used to fail closed when a
 /// paired benchmark stage is excluded from the compiled IR.

@@ -12,7 +12,7 @@
 //! rejected deterministically: the walk uses `symlink_metadata` and never
 //! follows symlinks.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
@@ -24,6 +24,11 @@ use spawn_check::{
 };
 
 use crate::protected::{ProtectedRules, check_protected_and_build};
+
+/// Maximum size accepted when reading a touched Rust file or a `#[path]`
+/// module target for static auditing (mirrors the spawn-check direct audit
+/// reader bound).
+const MAX_AUDIT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Which stage of static checks to execute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -731,15 +736,307 @@ fn is_pure_workspace_inheritance(cfg: &ManifestLintConfig) -> bool {
     lints.len() == 1 && lints.get("workspace") == Some(&toml::Value::Boolean(true))
 }
 
+/// Collect every gate-relevant inner lint attribute in `.rs` files AND in
+/// non-`.rs` module files reached through `#[path = "..."] mod ...;`
+/// declarations. A crate-level relaxation cannot be hidden in a `.inc` /
+/// generated module excluded from the `.rs` walk.
 fn collect_crate_lints(root: &Path) -> Result<BTreeSet<String>, String> {
     let mut set = BTreeSet::new();
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<(String, String)> = VecDeque::new();
     for rel in collect_rs_files(root)? {
         let full = root.join(rel.strip_prefix("./").unwrap_or(&rel));
         let content = fs::read_to_string(&full)
             .map_err(|err| format!("cannot read `{}`: {err}", full.display()))?;
+        if visited.insert(rel.clone()) {
+            queue.push_back((rel, content));
+        }
+    }
+    while let Some((rel, content)) = queue.pop_front() {
         extract_crate_lints_into(&rel, &content, &mut set);
+        for target in extract_path_module_targets(&content)? {
+            let target_rel = resolve_path_attribute_target(&rel, &target)?;
+            if visited.insert(target_rel.clone())
+                && let Some(target_content) = read_path_module_target(root, &target_rel)?
+            {
+                queue.push_back((target_rel, target_content));
+            }
+        }
     }
     Ok(set)
+}
+
+/// Return the decoded `#[path = "..."]` attribute value when `attr_inner` (the
+/// contents between the outer attribute brackets) is exactly a `path` key
+/// with a string literal. Other attributes return `Ok(None)`.
+fn parse_path_attribute(attr_inner: &str) -> Result<Option<String>, String> {
+    let bytes = attr_inner.as_bytes();
+    let mut pos = skip_trivia(bytes, 0);
+    if !(keyword_matches_at(bytes, pos, b"path")
+        && is_ident_start_boundary(bytes, pos)
+        && is_ident_end_boundary(bytes, pos + 4))
+    {
+        return Ok(None);
+    }
+    pos = skip_trivia(bytes, pos + 4);
+    if bytes.get(pos) != Some(&b'=') {
+        return Err(format!(
+            "malformed #[path] attribute (missing `=`): {attr_inner:?}"
+        ));
+    }
+    pos = skip_trivia(bytes, pos + 1);
+    let (decoded, end) = if bytes.get(pos) == Some(&b'"') {
+        let end = skip_quoted_string(bytes, pos);
+        if end <= pos + 1 || bytes.get(end - 1) != Some(&b'"') {
+            return Err(format!(
+                "malformed #[path] attribute (unterminated string literal): {attr_inner:?}"
+            ));
+        }
+        (decode_rust_string_literal(&bytes[pos + 1..end - 1])?, end)
+    } else if bytes.get(pos) == Some(&b'r') {
+        let Some(end) = raw_string_span(bytes, pos) else {
+            return Err(format!(
+                "malformed #[path] attribute (expected string literal): {attr_inner:?}"
+            ));
+        };
+        let mut quote = pos + 1;
+        while bytes.get(quote) == Some(&b'#') {
+            quote += 1;
+        }
+        if bytes.get(quote) != Some(&b'"') {
+            return Err(format!(
+                "malformed #[path] attribute (expected string literal): {attr_inner:?}"
+            ));
+        }
+        let hash_count = quote - (pos + 1);
+        let close_len = hash_count + 1;
+        if end < quote + 1 + close_len || bytes.get(end - close_len) != Some(&b'"') {
+            return Err(format!(
+                "malformed #[path] attribute (unterminated raw string literal): {attr_inner:?}"
+            ));
+        }
+        let inner = &bytes[quote + 1..end - close_len];
+        (
+            String::from_utf8(inner.to_vec())
+                .map_err(|err| format!("#[path] literal is not valid UTF-8: {err}"))?,
+            end,
+        )
+    } else {
+        return Err(format!(
+            "malformed #[path] attribute (expected string literal): {attr_inner:?}"
+        ));
+    };
+    let rest = skip_trivia(bytes, end);
+    if rest != bytes.len() {
+        return Err(format!(
+            "malformed #[path] attribute (trailing tokens): {attr_inner:?}"
+        ));
+    }
+    Ok(Some(decoded))
+}
+
+/// Decode the inside of a Rust string literal used by `#[path = "..."]`.
+fn decode_rust_string_literal(inner: &[u8]) -> Result<String, String> {
+    let mut out: Vec<u8> = Vec::with_capacity(inner.len());
+    let mut i = 0usize;
+    while i < inner.len() {
+        let byte = inner[i];
+        if byte != b'\\' {
+            out.push(byte);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let Some(&escape) = inner.get(i) else {
+            return Err("trailing backslash in #[path] string literal".to_string());
+        };
+        i += 1;
+        match escape {
+            b'n' => out.push(b'\n'),
+            b'r' => out.push(b'\r'),
+            b't' => out.push(b'\t'),
+            b'\\' => out.push(b'\\'),
+            b'0' => out.push(0),
+            b'\'' => out.push(b'\''),
+            b'"' => out.push(b'"'),
+            b'x' => {
+                let hex = inner
+                    .get(i..i + 2)
+                    .and_then(|slice| std::str::from_utf8(slice).ok())
+                    .and_then(|text| u8::from_str_radix(text, 16).ok())
+                    .ok_or_else(|| "invalid \\x escape in #[path] string literal".to_string())?;
+                out.push(hex);
+                i += 2;
+            }
+            b'u' => {
+                if inner.get(i) != Some(&b'{') {
+                    return Err("invalid \\u escape in #[path] string literal".to_string());
+                }
+                i += 1;
+                let start = i;
+                while i < inner.len() && inner[i] != b'}' {
+                    i += 1;
+                }
+                if i >= inner.len() {
+                    return Err("unterminated \\u escape in #[path] string literal".to_string());
+                }
+                let hex = std::str::from_utf8(&inner[start..i])
+                    .map_err(|_| "invalid \\u escape in #[path] string literal".to_string())?;
+                let scalar = u32::from_str_radix(hex, 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .ok_or_else(|| "invalid \\u scalar in #[path] string literal".to_string())?;
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(scalar.encode_utf8(&mut buf).as_bytes());
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "unsupported escape `\\{}` in #[path] string literal",
+                    other as char
+                ));
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|err| format!("#[path] literal is not valid UTF-8: {err}"))
+}
+
+/// Find every `#[path = "..."] mod ...` target in `content`. Comments and
+/// literals are skipped by the shared lexer so a commented/spoofed attribute
+/// cannot influence module discovery; other outer attributes and visibility
+/// tokens between `#[path]` and `mod` are tolerated.
+fn extract_path_module_targets(content: &str) -> Result<Vec<String>, String> {
+    let bytes = content.as_bytes();
+    let n = bytes.len();
+    let mut targets = Vec::new();
+    let mut pending_path: Option<String> = None;
+    let mut pos = 0usize;
+    while pos < n {
+        if let Some(next) = skip_lexed_token(bytes, pos) {
+            pos = next;
+            continue;
+        }
+        let byte = bytes[pos];
+        if byte == b'#' {
+            let after_hash = skip_trivia(bytes, pos + 1);
+            if after_hash < n && bytes[after_hash] == b'!' {
+                let after_bang = skip_trivia(bytes, after_hash + 1);
+                if after_bang < n
+                    && bytes[after_bang] == b'['
+                    && let Some(end) = scan_balanced_attr(bytes, after_bang)
+                {
+                    pos = end + 1;
+                    continue;
+                }
+                pos = after_hash + 1;
+                continue;
+            }
+            if after_hash < n
+                && bytes[after_hash] == b'['
+                && let Some(end) = scan_balanced_attr(bytes, after_hash)
+            {
+                if let Some(path) = parse_path_attribute(&content[after_hash + 1..end])? {
+                    pending_path = Some(path);
+                }
+                pos = end + 1;
+                continue;
+            }
+            pos += 1;
+            continue;
+        }
+        if keyword_matches_at(bytes, pos, b"mod")
+            && is_ident_start_boundary(bytes, pos)
+            && is_ident_end_boundary(bytes, pos + 3)
+        {
+            if let Some(path) = pending_path.take() {
+                targets.push(path);
+            }
+            pos += 3;
+            continue;
+        }
+        if matches!(byte, b';' | b'{' | b'}') {
+            pending_path = None;
+        }
+        pos += 1;
+    }
+    Ok(targets)
+}
+
+/// Resolve a `#[path]` target relative to the declaring file's parent
+/// directory, rejecting absolute/escaping paths fail-closed.
+fn resolve_path_attribute_target(declaring_rel: &str, target: &str) -> Result<String, String> {
+    if target.is_empty() {
+        return Err(format!("#[path] target is empty in `{declaring_rel}`"));
+    }
+    if target.contains('\0') || target.contains('\r') || target.contains('\n') {
+        return Err(format!(
+            "#[path] target in `{declaring_rel}` contains a control byte"
+        ));
+    }
+    if target.starts_with('/') {
+        return Err(format!(
+            "#[path] target `{target}` in `{declaring_rel}` is absolute; refusing to read outside the crate root"
+        ));
+    }
+    let stripped_decl = declaring_rel.strip_prefix("./").unwrap_or(declaring_rel);
+    let parent = stripped_decl.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let mut parts: Vec<&str> = Vec::new();
+    if !parent.is_empty() {
+        parts.extend(parent.split('/').filter(|part| !part.is_empty()));
+    }
+    for segment in target.split('/') {
+        if segment.is_empty() || segment == "." {
+            return Err(format!(
+                "#[path] target `{target}` in `{declaring_rel}` has an invalid path segment"
+            ));
+        }
+        if segment == ".." {
+            return Err(format!(
+                "#[path] target `{target}` in `{declaring_rel}` escapes the crate root"
+            ));
+        }
+        parts.push(segment);
+    }
+    if parts.is_empty() {
+        return Err(format!(
+            "#[path] target `{target}` in `{declaring_rel}` resolves to the crate root"
+        ));
+    }
+    Ok(format!("./{}", parts.join("/")))
+}
+
+/// Read a `#[path]` module target safely: bounded regular file, no symlinks
+/// or special files, confined through the same no-follow component walk as
+/// touched Rust files. A missing target is skipped (it may be cfg-gated).
+fn read_path_module_target(root: &Path, rel_key: &str) -> Result<Option<String>, String> {
+    let rel = rel_key.strip_prefix("./").unwrap_or(rel_key);
+    let full = root.join(rel);
+    let meta = match fs::symlink_metadata(&full) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(format!("cannot stat #[path] module target `{rel}`: {err}"));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "#[path] module target `{rel}` is a symlink; symlinks are not followed"
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "#[path] module target `{rel}` is not a regular file"
+        ));
+    }
+    if meta.len() > MAX_AUDIT_FILE_BYTES {
+        return Err(format!(
+            "#[path] module target `{rel}` is {} bytes, exceeding the {MAX_AUDIT_FILE_BYTES} byte audit bound",
+            meta.len()
+        ));
+    }
+    let content = read_confined_utf8_bounded(root, rel, "touched file")
+        .map_err(|err| format!("#[path] module target `{rel}`: {err}"))?;
+    Ok(Some(content))
 }
 
 /// Insert every gate-relevant inner attribute of `content` into `out` as
@@ -1836,12 +2133,16 @@ mod linux_open_flags {
     pub const O_NOFOLLOW: i32 = 0o100_000; // 0x8000
     // O_CLOEXEC is 0o2000000 (0x80000) on every Linux architecture.
     pub const O_CLOEXEC: i32 = 0o2_000_000;
+    // O_NONBLOCK is 0o4000 (0x800) on x86_64 and aarch64; opening a FIFO
+    // leaf with it returns immediately instead of blocking for a writer.
+    pub const O_NONBLOCK: i32 = 0o4_000;
 }
 
 /// Linux opener: open the root directory, then address each component through
 /// `/proc/self/fd/<parent-fd>/<component>` with `O_NOFOLLOW` (and
 /// `O_DIRECTORY` for intermediate directories). The final leaf is opened
-/// with `O_NOFOLLOW` only and then `fstat`-verified as a regular file.
+/// with `O_NOFOLLOW | O_NONBLOCK` only and then `fstat`-verified as a regular
+/// file so a FIFO/device leaf can never block the open.
 #[cfg(target_os = "linux")]
 fn open_confined_linux(root: &Path, parts: &[String], rel: &str) -> Result<File, String> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -1865,7 +2166,9 @@ fn open_confined_linux(root: &Path, parts: &[String], rel: &str) -> Result<File,
         let mut options = OpenOptions::new();
         options.read(true);
         let extra = if is_leaf {
-            linux_open_flags::O_NOFOLLOW | linux_open_flags::O_CLOEXEC
+            linux_open_flags::O_NOFOLLOW
+                | linux_open_flags::O_NONBLOCK
+                | linux_open_flags::O_CLOEXEC
         } else {
             linux_open_flags::O_NOFOLLOW
                 | linux_open_flags::O_DIRECTORY
@@ -1935,23 +2238,28 @@ fn open_confined_portable(root: &Path, parts: &[String], rel: &str) -> Result<Fi
             return Err(format!(
                 "touched path `{rel}` is a symlink; symlinks are not accepted"
             ));
+        } else if !meta.file_type().is_file() {
+            return Err(format!(
+                "touched path `{rel}` is not a regular file (FIFO/device/socket rejected)"
+            ));
         }
     }
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // Open the lexical leaf with O_NOFOLLOW so a symlink at the final
-        // component is rejected by the kernel. macOS has no O_DIRECTORY;
-        // O_NOFOLLOW (0x100) and O_CLOEXEC (0x0100_0000) are the Darwin
-        // values. Other Unix targets use the generic octal values. Note this
-        // only protects the leaf: intermediate components were checked by the
-        // lstat walk above and are not re-bound through a parent descriptor
-        // (see the function docs for the residual TOCTOU window).
+        // Open the lexical leaf with O_NOFOLLOW | O_NONBLOCK so a symlink or
+        // FIFO at the final component is rejected without blocking. macOS has
+        // no O_DIRECTORY; O_NOFOLLOW (0x100), O_NONBLOCK (0x4) and O_CLOEXEC
+        // (0x0100_0000) are the Darwin values. Other Unix targets use the
+        // generic octal values. Note this only protects the leaf: intermediate
+        // components were checked by the lstat walk above and are not re-bound
+        // through a parent descriptor (see the function docs for the residual
+        // TOCTOU window).
         #[cfg(target_os = "macos")]
-        let flags = 0x0000_0100 | 0x0100_0000; // O_NOFOLLOW | O_CLOEXEC
+        let flags = 0x0000_0100 | 0x0000_0004 | 0x0100_0000; // O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
         #[cfg(not(target_os = "macos"))]
-        let flags = 0o400_000 | 0o2_000_000; // O_NOFOLLOW | O_CLOEXEC (generic)
+        let flags = 0o400_000 | 0o4_000 | 0o2_000_000; // O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC (generic)
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(flags)
@@ -1984,6 +2292,38 @@ fn open_confined_portable(root: &Path, parts: &[String], rel: &str) -> Result<Fi
     }
 }
 
+/// Read one confined regular file as bounded UTF-8 text. `label` prefixes the
+/// diagnostic (for example `touched file`).
+fn read_confined_utf8_bounded(root: &Path, rel: &str, label: &str) -> Result<String, String> {
+    let file = open_confined_regular_file(root, rel)?;
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("{label} `{rel}`: cannot fstat opened leaf: {err}"))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "{label} `{rel}` is not a regular file (opened via a no-follow walk)"
+        ));
+    }
+    if meta.len() > MAX_AUDIT_FILE_BYTES {
+        return Err(format!(
+            "{label} `{rel}` is {} bytes, exceeding the {MAX_AUDIT_FILE_BYTES} byte audit bound",
+            meta.len()
+        ));
+    }
+    let mut bytes = Vec::new();
+    let mut handle = file.take(MAX_AUDIT_FILE_BYTES + 1);
+    handle
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("cannot read {label} `{rel}`: {err}"))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_AUDIT_FILE_BYTES {
+        return Err(format!(
+            "{label} `{rel}` exceeds the {MAX_AUDIT_FILE_BYTES} byte audit bound"
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|err| format!("cannot read {label} `{rel}`: not valid UTF-8: {err}"))
+}
+
 /// Confine and audit every touched entry under `root`, aggregating the exact
 /// empty-body and spawn-check AST rejection shapes. A path that escapes the
 /// root, is missing, is not a regular file (symlinks included), or cannot be
@@ -1998,12 +2338,9 @@ pub fn audit_touched_entries(
 
     for entry in entries {
         // Component-wise no-follow open: a symlinked intermediate directory
-        // (or leaf) fails here, and the source is read from the verified
-        // descriptor rather than re-resolving the path.
-        let mut file = open_confined_regular_file(root, &entry.rel_path)?;
-        let mut source = String::new();
-        file.read_to_string(&mut source)
-            .map_err(|err| format!("cannot read touched file `{}`: {err}", entry.rel_path))?;
+        // (or leaf) fails here, and the source is read from the verified,
+        // bounded descriptor rather than re-resolving the path.
+        let source = read_confined_utf8_bounded(root, &entry.rel_path, "touched file")?;
         for diag in audit_rust_tests_in_ranges(&entry.rel_path, &source, &entry.ranges) {
             if diag.severity != Severity::Error {
                 continue;
@@ -3608,5 +3945,114 @@ mod diff_audit_tests {
         assert!(rej.stdout_lines[0].starts_with(
             "| candidate Cargo.toml is malformed and cannot be audited: Cargo.toml ("
         ));
+    }
+
+    // SG-5: a crate-level lint relaxation hidden in a non-.rs `#[path]`
+    // module target must be discovered and rejected.
+    #[test]
+    fn path_attribute_non_rs_module_lint_relaxation_is_rejected() {
+        let root = scratch("path-module-lint");
+        let base = root.join("base");
+        let cand = root.join("cand");
+        let manifest =
+            "[package]\nname = \"root\"\nversion = \"0.1.0\"\n\n[lints]\nworkspace = true\n";
+        for side in [base.as_path(), cand.as_path()] {
+            write_cargo_toml(side, manifest);
+            fs::create_dir_all(side.join("src")).unwrap();
+            fs::write(
+                side.join("src/lib.rs"),
+                "#[path = \"mod.inc\"]\nmod hidden;\n",
+            )
+            .unwrap();
+            fs::write(side.join("src/mod.inc"), "pub fn hidden() {}\n").unwrap();
+        }
+        fs::write(
+            cand.join("src/mod.inc"),
+            "#![allow(dead_code)]\npub fn hidden() {}\n",
+        )
+        .unwrap();
+
+        let input = lint_input(Some(&base), Some(&cand));
+        let rej = expect_lint_rejection(
+            &input,
+            "crate lint relaxation in #[path] non-.rs module must reject",
+        );
+        assert!(
+            rej.reason.contains("relaxes crate-level lints"),
+            "reason: {}",
+            rej.reason
+        );
+        assert!(
+            rej.stdout_lines[0].contains("src/mod.inc"),
+            "stdout: {:?}",
+            rej.stdout_lines
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_attribute_module_target_rejects_symlink_and_fifo() {
+        let root = scratch("path-module-special");
+        let symlink_cand = root.join("symlink-cand");
+        fs::create_dir_all(symlink_cand.join("src")).unwrap();
+        fs::write(
+            symlink_cand.join("src/lib.rs"),
+            "#[path = \"mod.inc\"]\nmod hidden;\n",
+        )
+        .unwrap();
+        let outside = root.join("outside.inc");
+        fs::write(&outside, "#![allow(dead_code)]\n").unwrap();
+        std::os::unix::fs::symlink(&outside, symlink_cand.join("src/mod.inc")).unwrap();
+        let err = collect_crate_lints(&symlink_cand)
+            .expect_err("#[path] symlink target must fail closed");
+        assert!(err.contains("symlink"), "err: {err}");
+
+        let fifo_cand = root.join("fifo-cand");
+        fs::create_dir_all(fifo_cand.join("src")).unwrap();
+        fs::write(
+            fifo_cand.join("src/lib.rs"),
+            "#[path = \"mod.inc\"]\nmod hidden;\n",
+        )
+        .unwrap();
+        let fifo = fifo_cand.join("src/mod.inc");
+        let mkfifo = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(mkfifo.success(), "mkfifo failed");
+        let err =
+            collect_crate_lints(&fifo_cand).expect_err("#[path] FIFO target must fail closed");
+        assert!(err.contains("not a regular file"), "err: {err}");
+    }
+
+    // STATIC-1: a FIFO touched leaf must be rejected immediately (no blocking
+    // open) and oversized touched files fail closed above the byte bound.
+    #[cfg(unix)]
+    #[test]
+    fn touched_fifo_leaf_is_rejected_without_blocking() {
+        let root = scratch("touched-fifo");
+        let fifo = root.join("src/fifo.rs");
+        fs::create_dir_all(fifo.parent().unwrap()).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        let started = std::time::Instant::now();
+        let err = audit_touched_entries(&root, &one_entry("src/fifo.rs"))
+            .expect_err("FIFO touched leaf must fail closed");
+        assert!(err.contains("not a regular file"), "err: {err}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "FIFO rejection must not block"
+        );
+
+        let oversized = root.join("src/big.rs");
+        let file = fs::File::create(&oversized).unwrap();
+        file.set_len(MAX_AUDIT_FILE_BYTES + 1).unwrap();
+        drop(file);
+        let err = audit_touched_entries(&root, &one_entry("src/big.rs"))
+            .expect_err("oversized touched file must fail closed");
+        assert!(err.contains("exceeding"), "err: {err}");
     }
 }

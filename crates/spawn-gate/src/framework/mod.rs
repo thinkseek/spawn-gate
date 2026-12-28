@@ -53,8 +53,7 @@ pub use manifest::{
     DEFAULT_STAGE_TIMEOUT_S, MANIFEST_SCHEMA_V1, ManifestCompileOptions, ManifestError,
     ManifestPolicySnapshot, ManifestStageContract, ManifestTrustMode, compile_manifest,
     compile_manifest_file, parse_manifest_paired_stage_ids, parse_manifest_policy_snapshot,
-    parse_manifest_stage_contracts, validate_base_anchored_manifest_snapshot,
-    validate_base_anchored_stage_contracts,
+    validate_base_anchored_manifest_snapshot, validate_base_anchored_stage_contracts,
 };
 pub use plugin::{
     LoadedPlugin, PluginError, PluginRegistry, PluginSnapshot, RoBind, ScenarioSnapshotVault,
@@ -753,7 +752,7 @@ fn collect_git_changed_paths(workspace: &Path, git_base: &str) -> Result<Vec<Str
     }
 
     let range = format!("{git_base}...HEAD");
-    let commands: [&[&str]; 4] = [
+    let commands: [&[&str]; 3] = [
         &["diff", "--no-renames", "--name-only", "-z", &range, "--"],
         &["diff", "--no-renames", "--name-only", "-z", "--"],
         &[
@@ -764,7 +763,6 @@ fn collect_git_changed_paths(workspace: &Path, git_base: &str) -> Result<Vec<Str
             "-z",
             "--",
         ],
-        &["ls-files", "--others", "--exclude-standard", "-z"],
     ];
 
     let mut paths: BTreeSet<String> = BTreeSet::new();
@@ -783,10 +781,11 @@ fn collect_git_changed_paths(workspace: &Path, git_base: &str) -> Result<Vec<Str
             paths.insert(path);
         }
     }
-    // A candidate-added `.gitignore` entry must not hide a newly added
-    // untracked production or protected path from the changed-path audit.
+    // Untracked paths include candidate-`.gitignore`-hidden files and expand
+    // embedded nested repository directories into their contained files so a
+    // candidate cannot hide production or protected paths in either.
     let merge_base = ab::resolve_merge_base(workspace, git_base)?;
-    for path in ab::untracked_ignored_only_by_candidate(workspace, &merge_base)? {
+    for path in ab::list_visible_untracked(workspace, &merge_base)? {
         paths.insert(path);
     }
     Ok(paths.into_iter().collect())
@@ -809,20 +808,41 @@ fn load_verify_changed(
     }
 }
 
+/// Lexically normalize an absolute path by collapsing `.` and `..`
+/// components without touching the filesystem, so `sub/../gate.toml` maps
+/// cleanly into the workspace even when the intermediate directory is absent.
+fn normalize_manifest_absolute(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(Path::new("/")),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = normalized.pop();
+            }
+            Component::Normal(value) => normalized.push(value),
+        }
+    }
+    normalized
+}
+
 /// Compute the repo-relative path of the manifest file for base-ref lookup.
-/// Prefers the lexical spelling under the workspace (so a candidate symlink
-/// still maps to the repository manifest path) and falls back to canonical
-/// path resolution for relative/alias spellings.
+/// Normalizes `..`/`.` components and prefers the lexical spelling under the
+/// workspace (so a candidate symlink still maps to the repository manifest
+/// path), falling back to canonical path resolution for relative/alias
+/// spellings.
 fn manifest_workspace_rel_path(workspace: &Path, manifest: &Path) -> Option<String> {
     let absolute = if manifest.is_absolute() {
         manifest.to_path_buf()
     } else {
         std::env::current_dir().ok()?.join(manifest)
     };
-    let rel = if let Ok(rel) = absolute.strip_prefix(workspace) {
+    let normalized = normalize_manifest_absolute(&absolute);
+    let rel = if let Ok(rel) = normalized.strip_prefix(workspace) {
         rel.to_path_buf()
     } else {
-        let canonical = std::fs::canonicalize(&absolute).ok()?;
+        let canonical = std::fs::canonicalize(&normalized).ok()?;
         canonical.strip_prefix(workspace).ok()?.to_path_buf()
     };
     let mut components = Vec::new();
@@ -1606,6 +1626,15 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if pinned_git_base.is_some() && manifest_rel_path.is_none() {
+        eprintln!(
+            "verify: --manifest `{}` cannot be mapped inside workspace `{}`; \
+             refusing to silently skip base-ref manifest anchoring",
+            manifest_path.display(),
+            workspace.display()
+        );
+        return ExitCode::from(2);
+    }
     let run_all = matches!(&opts.changed_source, VerifyChangedSource::All);
     let compile_opts =
         ManifestCompileOptions::local_verify(opts.profile.as_deref(), &opts.only, run_all);

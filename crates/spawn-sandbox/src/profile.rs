@@ -944,6 +944,8 @@ const SECRET_STORE_COMPONENTS: &[&str] = &[
     ".docker",
     ".azure",
     ".gem",
+    ".bundle",
+    ".terraform.d",
     ".password-store",
     ".1password",
     ".claude",
@@ -968,6 +970,8 @@ const SECRET_ENTRY_NAMES: &[&str] = &[
     "netrc",
     ".npmrc",
     ".pypirc",
+    ".yarnrc.yml",
+    ".terraformrc",
     "credentials",
     "credentials.toml",
     "auth.json",
@@ -975,6 +979,9 @@ const SECRET_ENTRY_NAMES: &[&str] = &[
     "id_ed25519",
     "id_ecdsa",
     "id_dsa",
+    "id_ed25519_sk",
+    "id_ecdsa_sk",
+    "id_xmss",
     ".env",
     "spawn.env",
 ];
@@ -1021,7 +1028,76 @@ enum CargoScan {
 /// `bin/credentials` leaf is still caught). With `allow_cargo_registry ==
 /// false` every `.cargo` tree is credential-bearing (Codex R6 P1-5: writable
 /// workspace binds never receive the carve-out).
+/// Alternative credential-store locations selected by operator environment
+/// variables. Bind validation must deny these roots (and their credential
+/// children) just like their default `~/.config/...` and `~/...` locations.
+#[derive(Debug, Default, Clone)]
+struct CredentialEnvRoots {
+    xdg_config_home: Option<PathBuf>,
+    gh_config_dir: Option<PathBuf>,
+    cloudsdk_config: Option<PathBuf>,
+    azure_config_dir: Option<PathBuf>,
+}
+
+fn normalized_env_path(name: &str) -> Option<PathBuf> {
+    let raw = std::env::var_os(name)?;
+    if raw.is_empty() {
+        return None;
+    }
+    normalize_abs_path(&PathBuf::from(raw)).ok()
+}
+
+impl CredentialEnvRoots {
+    fn from_env() -> Self {
+        Self {
+            xdg_config_home: normalized_env_path("XDG_CONFIG_HOME"),
+            gh_config_dir: normalized_env_path("GH_CONFIG_DIR"),
+            cloudsdk_config: normalized_env_path("CLOUDSDK_CONFIG"),
+            azure_config_dir: normalized_env_path("AZURE_CONFIG_DIR"),
+        }
+    }
+
+    fn hit(&self, path: &Path) -> Option<&'static str> {
+        fn at_or_under(root: Option<&Path>, path: &Path) -> bool {
+            root.is_some_and(|root| path == root || path.starts_with(root))
+        }
+        if at_or_under(self.gh_config_dir.as_deref(), path) {
+            return Some("GH_CONFIG_DIR");
+        }
+        if at_or_under(self.cloudsdk_config.as_deref(), path) {
+            return Some("CLOUDSDK_CONFIG");
+        }
+        if at_or_under(self.azure_config_dir.as_deref(), path) {
+            return Some("AZURE_CONFIG_DIR");
+        }
+        if let Some(root) = self.xdg_config_home.as_deref()
+            && let Ok(relative) = path.strip_prefix(root)
+            && let Some(std::path::Component::Normal(first)) = relative.components().next()
+        {
+            match first.to_string_lossy().as_ref() {
+                "gh" => return Some("XDG_CONFIG_HOME/gh"),
+                "gcloud" => return Some("XDG_CONFIG_HOME/gcloud"),
+                "hub" => return Some("XDG_CONFIG_HOME/hub"),
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
 fn secret_entry_hit_with_cargo(path: &Path, allow_cargo_registry: bool) -> Option<&'static str> {
+    let env_roots = CredentialEnvRoots::from_env();
+    secret_entry_hit_with_roots(path, allow_cargo_registry, &env_roots)
+}
+
+fn secret_entry_hit_with_roots(
+    path: &Path,
+    allow_cargo_registry: bool,
+    env_roots: &CredentialEnvRoots,
+) -> Option<&'static str> {
+    if let Some(hit) = env_roots.hit(path) {
+        return Some(hit);
+    }
     let mut cargo: Option<CargoScan> = None;
     let mut after_dot_config = false;
     for component in path.components() {
@@ -1030,11 +1106,11 @@ fn secret_entry_hit_with_cargo(path: &Path, allow_cargo_registry: bool) -> Optio
         };
         let name = name.to_string_lossy();
         if after_dot_config {
-            if name.as_ref() == "gh" {
-                return Some(".config/gh");
-            }
-            if name.as_ref() == "gcloud" {
-                return Some(".config/gcloud");
+            match name.as_ref() {
+                "gh" => return Some(".config/gh"),
+                "gcloud" => return Some(".config/gcloud"),
+                "hub" => return Some(".config/hub"),
+                _ => {}
             }
         }
         after_dot_config = name.as_ref() == ".config";
@@ -1315,6 +1391,7 @@ fn check_symlink_target_safe_roots(
     roots: &[PathBuf],
     allow_cargo_registry: bool,
     approved_root: Option<&Path>,
+    env_roots: &CredentialEnvRoots,
 ) -> Result<(), SandboxError> {
     let target = std::fs::read_link(link).map_err(|error| {
         invalid_path(
@@ -1343,7 +1420,9 @@ fn check_symlink_target_safe_roots(
         &kernel_canonical,
     ];
     for candidate in candidates {
-        if let Some(denied) = secret_entry_hit_with_cargo(candidate, allow_cargo_registry) {
+        if let Some(denied) =
+            secret_entry_hit_with_roots(candidate, allow_cargo_registry, env_roots)
+        {
             return Err(invalid_path(
                 link,
                 format!(
@@ -1439,6 +1518,7 @@ fn scan_tree_for_secret_entries(
     roots: &[PathBuf],
     allow_cargo_registry: bool,
     approved_root: Option<&Path>,
+    env_roots: &CredentialEnvRoots,
 ) -> Result<Option<PathBuf>, SandboxError> {
     let mut active_ancestors = crate::bwrap::ActiveAncestorDirs::new();
     let mut stack: Vec<SecretWalkEvent> = vec![SecretWalkEvent::Enter {
@@ -1493,7 +1573,8 @@ fn scan_tree_for_secret_entries(
                         )
                     })?;
                     let path = entry.path();
-                    if secret_entry_hit_with_cargo(&path, allow_cargo_registry).is_some() {
+                    if secret_entry_hit_with_roots(&path, allow_cargo_registry, env_roots).is_some()
+                    {
                         return Ok(Some(path));
                     }
                     let file_type = entry.file_type().map_err(|error| {
@@ -1510,6 +1591,7 @@ fn scan_tree_for_secret_entries(
                             roots,
                             allow_cargo_registry,
                             approved_root,
+                            env_roots,
                         )?;
                         continue;
                     }
@@ -1558,6 +1640,17 @@ fn validate_host_mapped_path(
     role: &str,
     allow_cargo_exception: bool,
 ) -> Result<PathBuf, SandboxError> {
+    let env_roots = CredentialEnvRoots::from_env();
+    validate_host_mapped_path_with_roots(path, host_home, role, allow_cargo_exception, &env_roots)
+}
+
+fn validate_host_mapped_path_with_roots(
+    path: &Path,
+    host_home: &Path,
+    role: &str,
+    allow_cargo_exception: bool,
+    env_roots: &CredentialEnvRoots,
+) -> Result<PathBuf, SandboxError> {
     let normalized = normalize_abs_path(path)?;
     let home = normalize_abs_path(host_home)?;
 
@@ -1582,7 +1675,8 @@ fn validate_host_mapped_path(
             ),
         ));
     }
-    if let Some(denied) = secret_entry_hit_with_cargo(&normalized, allow_cargo_exception) {
+    if let Some(denied) = secret_entry_hit_with_roots(&normalized, allow_cargo_exception, env_roots)
+    {
         return Err(invalid_path(
             &normalized,
             format!("{role} crosses denied credential entry '{denied}'"),
@@ -1616,7 +1710,7 @@ fn validate_host_mapped_path(
             ));
         }
         if let Some(denied) =
-            secret_entry_hit_with_cargo(&candidate_resolved, allow_cargo_exception)
+            secret_entry_hit_with_roots(&candidate_resolved, allow_cargo_exception, env_roots)
         {
             return Err(invalid_path(
                 &normalized,
@@ -1633,6 +1727,7 @@ fn validate_host_mapped_path(
                 &protected,
                 allow_cargo_exception,
                 Some(&candidate_resolved),
+                env_roots,
             )?
         {
             return Err(invalid_path(
@@ -1822,9 +1917,10 @@ pub(crate) fn audit_gate_bind_source_with_mode(
     // symlink containment; for a symlink-to-directory this follows the link
     // to the same `target_resolved` used for the tree scan below.
     let approved_root = src_canon.clone();
+    let env_roots = CredentialEnvRoots::from_env();
 
     for form in [&src_norm, &src_canon] {
-        if let Some(denied) = secret_entry_hit_with_cargo(form, check_cargo_exception) {
+        if let Some(denied) = secret_entry_hit_with_roots(form, check_cargo_exception, &env_roots) {
             return Err(invalid_path(
                 form,
                 format!(
@@ -1887,7 +1983,13 @@ pub(crate) fn audit_gate_bind_source_with_mode(
                 // audited with NO approved root; only symlinks encountered
                 // INSIDE the verified target tree get `Some(&target_resolved)`
                 // below.
-                check_symlink_target_safe_roots(&src_norm, &roots, check_cargo_exception, None)?;
+                check_symlink_target_safe_roots(
+                    &src_norm,
+                    &roots,
+                    check_cargo_exception,
+                    None,
+                    &env_roots,
+                )?;
                 // Classify the link target without descending the link itself.
                 match std::fs::metadata(&src_norm) {
                     Ok(target_meta) if target_meta.is_dir() => {
@@ -1898,6 +2000,7 @@ pub(crate) fn audit_gate_bind_source_with_mode(
                             &roots,
                             check_cargo_exception,
                             Some(&target_resolved),
+                            &env_roots,
                         )? {
                             return Err(credential_tree_error(&src_norm, &hit));
                         }
@@ -1929,6 +2032,7 @@ pub(crate) fn audit_gate_bind_source_with_mode(
                     &roots,
                     check_cargo_exception,
                     Some(&approved_root),
+                    &env_roots,
                 )?
             {
                 return Err(credential_tree_error(&src_norm, &hit));
@@ -1974,9 +2078,14 @@ pub(crate) fn rescan_directory_credentials(
     allow_cargo_exception: bool,
 ) -> Result<(), SandboxError> {
     let roots = gate_audit_protected_roots(shield_roots);
-    if let Some(hit) =
-        scan_tree_for_secret_entries(src, &roots, allow_cargo_exception, approved_root)?
-    {
+    let env_roots = CredentialEnvRoots::from_env();
+    if let Some(hit) = scan_tree_for_secret_entries(
+        src,
+        &roots,
+        allow_cargo_exception,
+        approved_root,
+        &env_roots,
+    )? {
         return Err(invalid_path(
             src,
             format!(
@@ -2425,5 +2534,95 @@ mod r7_profile_tests {
         assert!(audit_gate_bind_source(&link, dst, &[], false).is_err());
 
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod audit57_credential_tests {
+    use std::path::{Path, PathBuf};
+
+    use super::{
+        CredentialEnvRoots, secret_entry_hit_with_roots, validate_host_mapped_path_with_roots,
+    };
+
+    #[test]
+    fn audit57_added_credential_stores_and_entries_are_denied() {
+        let roots = CredentialEnvRoots::default();
+        let cases: &[(&str, &str)] = &[
+            ("/home/owner/.bundle/config", ".bundle"),
+            ("/home/owner/.yarnrc.yml", ".yarnrc.yml"),
+            ("/home/owner/.terraformrc", ".terraformrc"),
+            (
+                "/home/owner/.terraform.d/credentials.tfrc.json",
+                ".terraform.d",
+            ),
+            ("/home/owner/.config/hub", ".config/hub"),
+            ("/home/owner/.ssh/id_ed25519_sk", ".ssh"),
+            ("/work/id_ed25519_sk", "id_ed25519_sk"),
+            ("/work/id_ecdsa_sk", "id_ecdsa_sk"),
+            ("/work/id_xmss", "id_xmss"),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(
+                secret_entry_hit_with_roots(Path::new(path), true, &roots),
+                Some(*expected),
+                "path {path} must be denied as {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn audit57_env_credential_roots_are_denied() {
+        let roots = CredentialEnvRoots {
+            xdg_config_home: Some(PathBuf::from("/custom/xdg")),
+            gh_config_dir: Some(PathBuf::from("/custom/ghcfg")),
+            cloudsdk_config: Some(PathBuf::from("/custom/gcloud")),
+            azure_config_dir: Some(PathBuf::from("/custom/azure")),
+        };
+        let cases: &[(&str, &str)] = &[
+            ("/custom/xdg/gh/hosts.yml", "XDG_CONFIG_HOME/gh"),
+            (
+                "/custom/xdg/gcloud/credentials.db",
+                "XDG_CONFIG_HOME/gcloud",
+            ),
+            ("/custom/xdg/hub", "XDG_CONFIG_HOME/hub"),
+            ("/custom/ghcfg/hosts.yml", "GH_CONFIG_DIR"),
+            ("/custom/ghcfg", "GH_CONFIG_DIR"),
+            ("/custom/gcloud/credentials.db", "CLOUDSDK_CONFIG"),
+            ("/custom/azure/msal_token_cache.json", "AZURE_CONFIG_DIR"),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(
+                secret_entry_hit_with_roots(Path::new(path), false, &roots),
+                Some(*expected),
+                "path {path} must be denied as {expected}"
+            );
+        }
+        assert_eq!(
+            secret_entry_hit_with_roots(Path::new("/custom/xdg/nvim/init.lua"), false, &roots),
+            None,
+            "unrelated XDG config paths must stay allowed"
+        );
+
+        let home = Path::new("/home/owner");
+        for (path, needle) in [
+            ("/custom/xdg/gh/hosts.yml", "XDG_CONFIG_HOME/gh"),
+            ("/custom/ghcfg/hosts.yml", "GH_CONFIG_DIR"),
+            ("/custom/gcloud/credentials.db", "CLOUDSDK_CONFIG"),
+            ("/custom/azure/msal_token_cache.json", "AZURE_CONFIG_DIR"),
+        ] {
+            let err = validate_host_mapped_path_with_roots(
+                Path::new(path),
+                home,
+                "workspace",
+                false,
+                &roots,
+            )
+            .expect_err("env credential root must be rejected by bind validation");
+            assert!(
+                err.to_string().contains(needle),
+                "error for {path} must name {needle}: {err}"
+            );
+        }
     }
 }
