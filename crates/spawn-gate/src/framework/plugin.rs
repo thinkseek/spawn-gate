@@ -53,6 +53,13 @@ pub const DEFAULT_CAPTURE_LIMIT_BYTES: usize = 256 * 1024;
 /// even if an unkilled descendant holds a pipe fd open.
 const DRAIN_JOIN_GRACE: Duration = Duration::from_millis(800);
 
+/// Bounded settle window after a leader exits normally while inherited pipe
+/// write ends are still open. Gives a just-spawned descendant that is calling
+/// `setsid(2)` time to leave the leader's process group before post-exit group
+/// cleanup runs (so escaping descendants still surface as drain stalls), while
+/// stages with no lingering pipe holder finish immediately.
+const LEADER_EXIT_SETTLE_GRACE: Duration = Duration::from_millis(500);
+
 /// Strict line prefixes identifying a bwrap/sandbox-wrapper startup failure
 /// that exited before the guest command ran (Round 4 Fix 7). Matching is
 /// line-prefix based after trimming leading whitespace, and ONLY consulted for
@@ -1434,7 +1441,20 @@ impl SubprocessStageExecutor {
         // signalled KILL so surviving descendants that inherited the process
         // group and the pipe fds (e.g. a backgrounded grandchild) are reaped
         // before drain finalize. The timeout path already killed the group.
+        // Before signalling, wait briefly only while inherited pipes are
+        // still open: stages with no lingering pipe holder finish immediately,
+        // while a just-spawned `setsid` descendant gets bounded time to leave
+        // the process group so this cleanup cannot race its detach and mask a
+        // genuine drain stall (CannotJudge).
         if !wait_timed_out {
+            let drains_finished =
+                |out: &JoinHandle<Result<(), String>>, err: &JoinHandle<Result<(), String>>| {
+                    out.is_finished() && err.is_finished()
+                };
+            let settle_deadline = Instant::now() + LEADER_EXIT_SETTLE_GRACE;
+            while !drains_finished(&out_drain, &err_drain) && Instant::now() < settle_deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
             kill_child_process_group(&mut child);
         }
 
