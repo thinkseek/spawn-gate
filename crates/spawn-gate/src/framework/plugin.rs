@@ -1381,13 +1381,13 @@ impl SubprocessStageExecutor {
     /// Run a child with piped bounded drains and a wall-clock timeout.
     ///
     /// On timeout the child's ENTIRE process group is killed with
-    /// `/bin/kill -KILL -<pgid>` (the direct executor spawns with
-    /// `process_group(0)`, so the child is a group leader and descendants
-    /// that inherited the group — e.g. a backgrounded `sleep` grandchild —
-    /// are reaped too), with `Child::kill` as fallback. Pipe-drain joins
-    /// are bounded so a descendant that still holds a pipe fd can never
-    /// block the wait past the drain grace; such a drain timeout marks the
-    /// result `truncated`.
+    /// `rustix::process::kill_process_group` (`kill(-pgid, SIGKILL)`; the
+    /// direct executor spawns with `process_group(0)`, so the child is a
+    /// group leader and descendants that inherited the group — e.g. a
+    /// backgrounded `sleep` grandchild — are reaped too), with `Child::kill`
+    /// as fallback. Pipe-drain joins are bounded so a descendant that still
+    /// holds a pipe fd can never block the wait past the drain grace; such a
+    /// drain timeout marks the result `truncated`.
     fn capture_child(
         &self,
         mut child: Child,
@@ -1524,7 +1524,7 @@ impl SubprocessStageExecutor {
         }
         // Put the child in its own process group (pgid == child pid) so a
         // timeout or leader-exit cleanup can kill the whole descendant tree
-        // with one `kill -KILL -<pgid>`; the safe std API requires no unsafe.
+        // with one kill(-pgid, SIGKILL); the safe std API requires no unsafe.
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -1750,24 +1750,30 @@ fn lock_buffer(buffer: &Arc<Mutex<Vec<u8>>>) -> Vec<u8> {
 
 /// Kill the entire process group of `child` (the direct executor spawns with
 /// `process_group(0)`, so `child.id()` is the group id) using the safe
-/// `/bin/kill -KILL -<pgid>` interface, then fall back to killing the direct
-/// child handle. The caller reaps with `child.wait()`.
+/// `rustix::process::kill_process_group` syscall wrapper, then fall back to
+/// killing the direct child handle. The caller reaps with `child.wait()`.
+///
+/// Never shells out to `kill(1)`: procps-ng 4.x mis-parses `-KILL -<pgid>`
+/// as a short option cluster and signals the wrong pid (or fails), leaving
+/// background descendants alive.
 fn kill_child_process_group(child: &mut Child) {
-    let pgid = child.id();
-    // The direct executor spawns with `process_group(0)`, so `child.id()` is
-    // the group id and this kills the whole descendant tree (including
-    // backgrounded grandchildren that inherited the group).
-    for kill_bin in ["/bin/kill", "/usr/bin/kill"] {
-        if Path::new(kill_bin).is_file() {
-            let _ = Command::new(kill_bin)
-                .args(["-KILL", &format!("-{pgid}")])
-                .status();
-            break;
+    #[cfg(unix)]
+    {
+        let pgid = child.id();
+        // The direct executor spawns with `process_group(0)`, so `child.id()`
+        // is the group id and this kills the whole descendant tree (including
+        // backgrounded grandchildren that inherited the group).
+        if let Some(pid) = i32::try_from(pgid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
         }
     }
-    // Always signal the direct child as a fallback (no `/bin/kill`, or the
-    // group id does not exist for a sandbox child); `kill` on an already-dead
-    // pid is ignored by the OS. The caller reaps with `child.wait()`.
+    // Always signal the direct child as a fallback (group id does not exist
+    // for an already-reaped leader, or the group kill was unavailable);
+    // `kill` on an already-dead pid is ignored by the OS. The caller reaps
+    // with `child.wait()`.
     let _ = child.kill();
 }
 
