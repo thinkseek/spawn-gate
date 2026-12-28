@@ -100,19 +100,9 @@ fn audit_rust_tests_filtered(
     source: &str,
     touched_ranges: Option<&[(usize, usize)]>,
 ) -> Vec<Diagnostic> {
-    let parsed = match syn::parse_file(source) {
+    let parsed = match crate::parse_rust_source(path, source) {
         Ok(file) => file,
-        Err(err) => {
-            let start = err.span().start();
-            return vec![Diagnostic::new(
-                path,
-                start.line,
-                start.column + 1,
-                Severity::Error,
-                CheckKind::ParseError,
-                format!("failed to parse Rust file: {err}"),
-            )];
-        }
+        Err(diag) => return vec![diag],
     };
 
     let mut visitor = TestFileVisitor {

@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path as StdPath, PathBuf};
 
-use proc_macro2::{TokenStream, TokenTree};
+use proc_macro2::{Span, TokenStream, TokenTree};
 use syn::__private::quote::ToTokens;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
@@ -54,33 +54,22 @@ fn meta_path_last_is(path: &Path, name: &str) -> bool {
         .is_some_and(|segment| ident_name(&segment.ident) == name)
 }
 
-/// Limit for recursive macro token-stream scanning (both token-tree group
-/// nesting and nested `macro_rules!` RHS bodies).
-const MAX_MACRO_SCAN_DEPTH: usize = 32;
-
 /// Audit a `spawn-core` source file to ensure production code avoids host IO
 /// (filesystem, child processes, standard-library networking, env vars, `SystemTime::now`,
 /// `Instant::now`).
 pub fn audit_core_purity(path: &str, source: &str) -> Vec<Diagnostic> {
-    let parsed = match syn::parse_file(source) {
+    let parsed = match crate::parse_rust_source(path, source) {
         Ok(file) => file,
-        Err(err) => {
-            let start = err.span().start();
-            return vec![Diagnostic::new(
-                path,
-                start.line,
-                start.column + 1,
-                Severity::Error,
-                CheckKind::ParseError,
-                format!("failed to parse Rust file: {err}"),
-            )];
-        }
+        Err(diag) => return vec![diag],
     };
 
     let mut visitor = PurityVisitor {
         path,
         diagnostics: Vec::new(),
         aliases: BTreeMap::new(),
+        module_exports: BTreeMap::new(),
+        inline_mod_depth: 0,
+        clock_locals: BTreeMap::new(),
     };
     visitor.visit_file(&parsed);
     visitor.diagnostics
@@ -401,10 +390,30 @@ struct PurityVisitor<'a> {
     /// Expression/glob resolution checks EVERY stored expansion and flags a
     /// forbidden route through any of them.
     aliases: BTreeMap<String, BTreeSet<Vec<String>>>,
+    /// Exported aliases of inline modules (module name -> exported local name
+    /// -> canonical `std` prefixes), for cross-module `pub use` / `pub type`
+    /// resolution (Audit 67 P2-2).
+    module_exports: BTreeMap<String, BTreeMap<String, BTreeSet<Vec<String>>>>,
+    /// Nesting depth of inline `mod` bodies currently being visited. File-scope
+    /// `pub use` / `pub type` re-exports of `std` roots and clocks are diagnosed
+    /// at depth 0 (cross-file re-export boundary, Audit 67 P2-2).
+    inline_mod_depth: usize,
+    /// Local variable bindings whose type/initializer resolves to a clock
+    /// (`SystemTime` / `Instant`), used to flag `<local>.elapsed()` (Audit 67
+    /// P2-2).
+    clock_locals: BTreeMap<String, &'static str>,
 }
 
 impl<'ast> Visit<'ast> for PurityVisitor<'_> {
     fn visit_file(&mut self, node: &'ast syn::File) {
+        // Audit 67 P2-2: pre-collect inline module exports before prescanning
+        // the file scope so `use m::s;` resolves even when `mod m` is declared
+        // later in source order.
+        for item in &node.items {
+            if let syn::Item::Mod(module) = item {
+                self.precollect_module_exports(module);
+            }
+        }
         // R4 P2-4: build the file-scope alias map order-independently before
         // any expression path is resolved, so a chained `use s::fs as myfs;`
         // may precede `use std as s;`. Import diagnostics are emitted later in
@@ -443,16 +452,93 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
             // order-independent as well.
             let item_refs: Vec<&'ast syn::Item> = items.iter().collect();
             self.prescan_scope(&uses, &item_refs);
+            let exports = self.collect_module_exports(items);
+            if !exports.is_empty() {
+                self.module_exports.insert(ident_name(&node.ident), exports);
+            }
         }
+        self.inline_mod_depth += 1;
         visit::visit_item_mod(self, node);
+        self.inline_mod_depth -= 1;
         self.aliases = parent_aliases;
+    }
+
+    fn visit_item_type(&mut self, node: &'ast syn::ItemType) {
+        // Audit 67 P2-2: a file-scope `pub type S = ...` can be imported by
+        // another audited file as `use crate::S;`, bypassing single-file alias
+        // tracking. Diagnose clock-type / std-root re-exports at the boundary.
+        if self.inline_mod_depth == 0
+            && is_public_export(&node.vis)
+            && use_attrs_may_be_active_in_production(&node.attrs)
+            && let Some(segments) = type_path_segments(&node.ty)
+        {
+            let canonicals = self.canonicalize_segments_all(&segments);
+            let effective: Vec<Vec<String>> = canonicals
+                .into_iter()
+                .map(|canonical| strip_trailing_self(&canonical))
+                .collect();
+            if let Some(found) = effective
+                .iter()
+                .find_map(|canonical| reexport_dangerous(canonical))
+            {
+                let start = node.ident.span().start();
+                self.diagnostics.push(Diagnostic::new(
+                    self.path,
+                    start.line,
+                    start.column + 1,
+                    Severity::Error,
+                    CheckKind::ImpureCoreIo,
+                    format!("disallowed host IO/clock re-export `{found}` in pure core module"),
+                ));
+            }
+        }
+        visit::visit_item_type(self, node);
     }
 
     fn visit_item_fn(&mut self, node: &'ast ItemFn) {
         if has_cfg_test(&node.attrs) {
             return;
         }
+        let parent_clocks = std::mem::take(&mut self.clock_locals);
+        for input in &node.sig.inputs {
+            if let syn::FnArg::Typed(pat_type) = input
+                && let Some(clock) = self.type_clock(&pat_type.ty)
+                && let syn::Pat::Ident(pat_ident) = &*pat_type.pat
+                && pat_ident.subpat.is_none()
+            {
+                self.clock_locals
+                    .insert(ident_name(&pat_ident.ident), clock);
+            }
+        }
         visit::visit_item_fn(self, node);
+        self.clock_locals = parent_clocks;
+    }
+
+    fn visit_local(&mut self, node: &'ast syn::Local) {
+        let (pat_ident, annotation_clock) = match &node.pat {
+            syn::Pat::Ident(pat_ident) if pat_ident.subpat.is_none() => (Some(pat_ident), None),
+            syn::Pat::Type(pat_type) => match &*pat_type.pat {
+                syn::Pat::Ident(pat_ident) if pat_ident.subpat.is_none() => {
+                    (Some(pat_ident), self.type_clock(&pat_type.ty))
+                }
+                _ => (None, None),
+            },
+            _ => (None, None),
+        };
+        if let Some(pat_ident) = pat_ident {
+            let clock = node
+                .init
+                .as_ref()
+                .and_then(|init| self.receiver_clock_type(&init.expr))
+                .or(annotation_clock);
+            let name = ident_name(&pat_ident.ident);
+            if let Some(clock) = clock {
+                self.clock_locals.insert(name, clock);
+            } else {
+                self.clock_locals.remove(&name);
+            }
+        }
+        visit::visit_local(self, node);
     }
 
     fn visit_block(&mut self, node: &'ast Block) {
@@ -462,6 +548,7 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
         // to a fixed point, traverse, then restore so block-local bindings
         // never leak into sibling functions or later blocks.
         let parent_aliases = self.aliases.clone();
+        let parent_clocks = self.clock_locals.clone();
         let uses: Vec<&'ast ItemUse> = node
             .stmts
             .iter()
@@ -479,8 +566,16 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
             })
             .collect();
         self.prescan_scope(&uses, &direct_items);
+        for stmt in &node.stmts {
+            if let Stmt::Macro(macro_stmt) = stmt
+                && use_attrs_may_be_active_in_production(&macro_stmt.attrs)
+            {
+                self.scan_macro_token_stream_emit(&macro_stmt.mac.tokens, false);
+            }
+        }
         visit::visit_block(self, node);
         self.aliases = parent_aliases;
+        self.clock_locals = parent_clocks;
     }
 
     fn visit_item_use(&mut self, node: &'ast ItemUse) {
@@ -499,12 +594,32 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
         let may_active = use_attrs_may_be_active_in_production(&node.attrs);
         let must_active = use_attrs_must_be_active_in_production(&node.attrs);
         self.register_use_tree(&node.tree, &[], true, may_active, must_active);
+        if self.inline_mod_depth == 0
+            && may_active
+            && is_public_export(&node.vis)
+            && let Some((span, found)) = self.find_pub_reexport(&node.tree, &[])
+        {
+            let start = span.start();
+            self.diagnostics.push(Diagnostic::new(
+                self.path,
+                start.line,
+                start.column + 1,
+                Severity::Error,
+                CheckKind::ImpureCoreIo,
+                format!("disallowed host IO/clock re-export `{found}` in pure core module"),
+            ));
+        }
         visit::visit_item_use(self, node);
     }
 
     fn visit_expr_path(&mut self, node: &'ast ExprPath) {
-        if let Some(forbidden) = self.resolve_forbidden_path(&node.path) {
-            let start = node.path.span().start();
+        if let Some(forbidden) = self.resolve_forbidden_qself_path(node.qself.as_ref(), &node.path)
+        {
+            let start = node
+                .qself
+                .as_ref()
+                .map_or_else(|| node.path.span(), |qself| qself.ty.span())
+                .start();
             self.diagnostics.push(Diagnostic::new(
                 self.path,
                 start.line,
@@ -518,8 +633,13 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
     }
 
     fn visit_type_path(&mut self, node: &'ast syn::TypePath) {
-        if let Some(forbidden) = self.resolve_forbidden_path(&node.path) {
-            let start = node.path.span().start();
+        if let Some(forbidden) = self.resolve_forbidden_qself_path(node.qself.as_ref(), &node.path)
+        {
+            let start = node
+                .qself
+                .as_ref()
+                .map_or_else(|| node.path.span(), |qself| qself.ty.span())
+                .start();
             self.diagnostics.push(Diagnostic::new(
                 self.path,
                 start.line,
@@ -530,6 +650,26 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
             ));
         }
         visit::visit_type_path(self, node);
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        // Audit 67 P2-2: `.elapsed()` on a `SystemTime` / `Instant` receiver is
+        // a wall-clock/monotonic-clock read even when the receiver is the
+        // `SystemTime::UNIX_EPOCH` constant rather than a `::now()` call.
+        if node.method == "elapsed"
+            && let Some(clock) = self.receiver_clock_type(&node.receiver)
+        {
+            let start = node.method.span().start();
+            self.diagnostics.push(Diagnostic::new(
+                self.path,
+                start.line,
+                start.column + 1,
+                Severity::Error,
+                CheckKind::ImpureCoreIo,
+                format!("disallowed host IO/clock method `{clock}::elapsed` in pure core module"),
+            ));
+        }
+        visit::visit_expr_method_call(self, node);
     }
 
     fn visit_item_extern_crate(&mut self, node: &'ast syn::ItemExternCrate) {
@@ -546,17 +686,17 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
         // Other item macro invocations are opaque to syn and get the full
         // bounded token-stream scan.
         if node.ident.is_some() {
-            self.scan_macro_rules_rhs(&node.mac.tokens, 0);
+            self.scan_macro_rules_rhs_emit(&node.mac.tokens, true);
         } else {
-            self.scan_macro_token_stream(&node.mac.tokens, 0);
+            self.scan_macro_token_stream_emit(&node.mac.tokens, true);
         }
     }
 
     fn visit_macro(&mut self, node: &'ast syn::Macro) {
         // Expression/statement macro invocations (`assert!`, `format!`,
         // `vec!`, ...) are opaque to syn, so inspect the full token stream
-        // recursively with a bounded depth.
-        self.scan_macro_token_stream(&node.tokens, 0);
+        // iteratively (no silent depth cutoff).
+        self.scan_macro_token_stream_emit(&node.tokens, true);
         visit::visit_macro(self, node);
     }
 }
@@ -564,14 +704,17 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
 impl PurityVisitor<'_> {
     /// Order-independent fixed-point prescan of the DIRECT items of one scope
     /// (file root, inline module body, or block): `use` declarations,
-    /// `extern crate` aliases, `type` aliases, and local item shadows. Each
-    /// round applies bind-only walks (`emit = false`); a chained alias whose
-    /// root binding is declared later in source order resolves once the
-    /// earlier link has been bound in a previous round. Convergence is
-    /// detected by comparing the alias map before/after a full round; the
-    /// 32-round cap bounds work on pathological chains.
+    /// `extern crate` aliases, `type` aliases, macro-declared aliases, and
+    /// local item shadows. Each round applies bind-only walks (`emit = false`);
+    /// a chained alias whose root binding is declared later in source order
+    /// resolves once the earlier link has been bound in a previous round.
+    /// Convergence is detected by comparing the alias map before/after a full
+    /// round; the round cap scales with scope size (Audit 67 P2-1) and a
+    /// non-convergent scan fails closed with a diagnostic.
     fn prescan_scope(&mut self, uses: &[&ItemUse], items: &[&syn::Item]) {
-        for _ in 0..32 {
+        let max_rounds = (uses.len() + items.len() + 2).max(33);
+        let mut converged = false;
+        for _ in 0..max_rounds {
             let snapshot = self.aliases.clone();
             for use_item in uses {
                 let may_active = use_attrs_may_be_active_in_production(&use_item.attrs);
@@ -588,6 +731,20 @@ impl PurityVisitor<'_> {
                     syn::Item::ExternCrate(extern_item) => {
                         self.register_extern_crate(extern_item);
                     }
+                    syn::Item::Macro(macro_item) => {
+                        if !use_attrs_may_be_active_in_production(&macro_item.attrs) {
+                            continue;
+                        }
+                        // Audit 67 P1-1: aliases declared inside macro token
+                        // streams are registered order-independently in the
+                        // scope fixed point (bind-only; visit_item_macro emits
+                        // the source-order diagnostics).
+                        if macro_item.ident.is_some() {
+                            self.scan_macro_rules_rhs_emit(&macro_item.mac.tokens, false);
+                        } else {
+                            self.scan_macro_token_stream_emit(&macro_item.mac.tokens, false);
+                        }
+                    }
                     other => {
                         // R5 P2-6: direct item declarations shadow same-named
                         // outer aliases; cfg-gated items only shadow in their
@@ -602,8 +759,35 @@ impl PurityVisitor<'_> {
                 }
             }
             if self.aliases == snapshot {
+                converged = true;
                 break;
             }
+        }
+        if !converged {
+            let (line, column) = uses
+                .first()
+                .map(|use_item| {
+                    let start = use_item.span().start();
+                    (start.line, start.column + 1)
+                })
+                .or_else(|| {
+                    items.first().map(|item| {
+                        let start = item.span().start();
+                        (start.line, start.column + 1)
+                    })
+                })
+                .unwrap_or((0, 0));
+            self.diagnostics.push(Diagnostic::new(
+                self.path,
+                line,
+                column,
+                Severity::Error,
+                CheckKind::ImpureCoreIo,
+                format!(
+                    "disallowed host IO/clock alias resolution did not converge within \
+                     {max_rounds} rounds in pure core module"
+                ),
+            ));
         }
     }
 
@@ -658,94 +842,401 @@ impl PurityVisitor<'_> {
         }
     }
 
-    /// Recursively scan a macro invocation token stream for forbidden paths.
-    /// Recursion depth is bounded by [`MAX_MACRO_SCAN_DEPTH`].
-    fn scan_macro_token_stream(&mut self, stream: &TokenStream, depth: usize) {
-        if depth > MAX_MACRO_SCAN_DEPTH {
-            return;
-        }
-        let tokens: Vec<TokenTree> = stream.clone().into_iter().collect();
-        let mut idx = 0usize;
-        while idx < tokens.len() {
-            match &tokens[idx] {
+    /// Scan a macro invocation token stream for forbidden paths and alias
+    /// declarations using an explicit iterative worklist (Audit 67 P1-2: no
+    /// silent depth cutoff; nested groups are traversed to arbitrary depth in
+    /// token order).
+    #[allow(clippy::too_many_lines)]
+    fn scan_macro_token_stream_emit(&mut self, stream: &TokenStream, emit: bool) {
+        let mut stack: Vec<(Vec<TokenTree>, usize)> =
+            vec![(stream.clone().into_iter().collect(), 0)];
+        while let Some((tokens, idx)) = stack.last_mut() {
+            if *idx >= tokens.len() {
+                stack.pop();
+                continue;
+            }
+            let token = tokens[*idx].clone();
+            match token {
                 TokenTree::Group(group) => {
-                    self.scan_macro_token_stream(&group.stream(), depth + 1);
-                    idx += 1;
+                    *idx += 1;
+                    stack.push((group.stream().clone().into_iter().collect(), 0));
+                }
+                TokenTree::Punct(punct) if punct.as_char() == '<' => {
+                    if let Some((next_idx, segments)) = parse_qualified_path_tokens(tokens, *idx) {
+                        let canonical = self.canonicalize_segments_all(&segments);
+                        if emit {
+                            if let Some(forbidden) = canonical
+                                .iter()
+                                .find_map(|segs| forbidden_path_segments(segs))
+                            {
+                                self.push_macro_path_diag(punct.span(), &forbidden);
+                            } else if is_elapsed_following(tokens, next_idx)
+                                && let Some(clock) = canonical
+                                    .iter()
+                                    .find_map(|segs| clock_receiver_segments(segs))
+                            {
+                                self.push_clock_elapsed_diag(punct.span(), clock);
+                            }
+                        }
+                        *idx = next_idx;
+                    } else {
+                        *idx += 1;
+                    }
                 }
                 TokenTree::Ident(ident) => {
-                    let span = ident.span();
-                    let mut segments = vec![normalize_ident(&ident.to_string())];
-                    let mut next = idx + 1;
-                    while next + 2 < tokens.len()
-                        && is_double_colon(&tokens[next], &tokens[next + 1])
-                    {
-                        if let TokenTree::Ident(segment_ident) = &tokens[next + 2] {
-                            segments.push(normalize_ident(&segment_ident.to_string()));
-                            next += 3;
-                        } else {
-                            break;
+                    let raw = ident.to_string();
+                    let current_idx = *idx;
+                    match raw.as_str() {
+                        "use" => {
+                            let rest: Vec<TokenTree> = tokens[current_idx + 1..].to_vec();
+                            self.handle_macro_use_decl(&rest, emit);
+                            *idx = current_idx + 1;
+                        }
+                        "type" => {
+                            let rest: Vec<TokenTree> = tokens[current_idx + 1..].to_vec();
+                            self.handle_macro_type_decl(&rest, emit);
+                            *idx = current_idx + 1;
+                        }
+                        "extern" => {
+                            if let Some(TokenTree::Ident(next_ident)) = tokens.get(current_idx + 1)
+                                && *next_ident == "crate"
+                            {
+                                let rest: Vec<TokenTree> = tokens[current_idx + 2..].to_vec();
+                                self.handle_macro_extern_crate_decl(&rest, emit);
+                            }
+                            *idx = current_idx + 1;
+                        }
+                        _ => {
+                            let span = ident.span();
+                            let mut segments = vec![normalize_ident(&raw)];
+                            let mut next = current_idx + 1;
+                            while next + 2 < tokens.len()
+                                && is_double_colon(&tokens[next], &tokens[next + 1])
+                            {
+                                if let TokenTree::Ident(segment_ident) = &tokens[next + 2] {
+                                    segments.push(normalize_ident(&segment_ident.to_string()));
+                                    next += 3;
+                                } else {
+                                    break;
+                                }
+                            }
+                            let canonical = self.canonicalize_segments_all(&segments);
+                            if emit {
+                                if let Some(forbidden) = canonical
+                                    .iter()
+                                    .find_map(|segs| forbidden_path_segments(segs))
+                                {
+                                    self.push_macro_path_diag(span, &forbidden);
+                                } else if is_elapsed_following(tokens, next)
+                                    && let Some(clock) = canonical
+                                        .iter()
+                                        .find_map(|segs| clock_receiver_segments(segs))
+                                {
+                                    self.push_clock_elapsed_diag(span, clock);
+                                }
+                            }
+                            *idx = next;
                         }
                     }
-                    let canonical = self.canonicalize_segments_all(&segments);
-                    if let Some(forbidden) = canonical
-                        .iter()
-                        .find_map(|segs| forbidden_path_segments(segs))
-                    {
-                        let start = span.start();
-                        self.diagnostics.push(Diagnostic::new(
-                            self.path,
-                            start.line,
-                            start.column + 1,
-                            Severity::Error,
-                            CheckKind::ImpureCoreIo,
-                            format!(
-                                "disallowed host IO/clock path `{forbidden}` in pure core module"
-                            ),
-                        ));
-                    }
-                    idx = next;
                 }
-                _ => idx += 1,
+                _ => *idx += 1,
             }
         }
     }
 
-    /// Scan only the RHS token trees following `=>` in a `macro_rules!`
-    /// definition, recursively (SC-1).
-    fn scan_macro_rules_rhs(&mut self, stream: &TokenStream, depth: usize) {
-        if depth > MAX_MACRO_SCAN_DEPTH {
-            return;
-        }
+    /// Scan only the RHS token sequences following `=>` in a `macro_rules!`
+    /// definition (SC-1), without any silent depth cutoff.
+    fn scan_macro_rules_rhs_emit(&mut self, stream: &TokenStream, emit: bool) {
         let tokens: Vec<TokenTree> = stream.clone().into_iter().collect();
         let mut idx = 0usize;
-        let mut on_rhs = false;
         while idx < tokens.len() {
             if idx + 1 < tokens.len()
                 && is_punct(&tokens[idx], '=')
                 && is_punct(&tokens[idx + 1], '>')
             {
-                on_rhs = true;
-                idx += 2;
-                continue;
-            }
-            if on_rhs {
-                match &tokens[idx] {
-                    TokenTree::Punct(punct) if punct.as_char() == ';' => {
-                        on_rhs = false;
+                let start = idx + 2;
+                let mut end = tokens.len();
+                let mut cursor = start;
+                while cursor < tokens.len() {
+                    if is_punct(&tokens[cursor], ';') {
+                        end = cursor;
+                        break;
                     }
-                    TokenTree::Group(group) => {
-                        self.scan_macro_token_stream(&group.stream(), depth + 1);
-                    }
-                    other => {
-                        // RHS tokens are normally a single delimited group;
-                        // scan a bare ident/path defensively as well.
-                        let single: TokenStream = std::iter::once(other.clone()).collect();
-                        self.scan_macro_token_stream(&single, depth + 1);
-                    }
+                    cursor += 1;
                 }
+                let rhs: TokenStream = tokens[start..end].iter().cloned().collect();
+                self.scan_macro_token_stream_emit(&rhs, emit);
+                idx = if end < tokens.len() { end + 1 } else { end };
+                continue;
             }
             idx += 1;
         }
+    }
+
+    /// Token-level `use ... as ...;` declaration inside a macro token stream
+    /// (Audit 67 P1-1). Registers conservative additive aliases and fails
+    /// closed on metavariable binding positions.
+    fn handle_macro_use_decl(&mut self, rest: &[TokenTree], emit: bool) {
+        let end = rest
+            .iter()
+            .position(|tree| is_punct(tree, ';'))
+            .unwrap_or(rest.len());
+        let statement = &rest[..end];
+        if statement.is_empty() {
+            return;
+        }
+        self.parse_macro_use_tree(statement, &[], emit);
+    }
+
+    /// Token-level `type X = path;` declaration inside a macro token stream
+    /// (Audit 67 P1-1).
+    fn handle_macro_type_decl(&mut self, rest: &[TokenTree], emit: bool) {
+        let end = rest
+            .iter()
+            .position(|tree| is_punct(tree, ';'))
+            .unwrap_or(rest.len());
+        let statement = &rest[..end];
+        let Some(first) = statement.first() else {
+            return;
+        };
+        let name = match first {
+            TokenTree::Ident(ident) => normalize_ident(&ident.to_string()),
+            TokenTree::Punct(punct) if punct.as_char() == '$' => {
+                if emit {
+                    self.push_macro_metavar_diag(punct.span());
+                }
+                return;
+            }
+            _ => return,
+        };
+        let mut i = 1usize;
+        let mut angle = 0usize;
+        while i < statement.len() {
+            match &statement[i] {
+                TokenTree::Punct(punct) if punct.as_char() == '<' => {
+                    angle += 1;
+                    i += 1;
+                }
+                TokenTree::Punct(punct) if punct.as_char() == '>' => {
+                    angle = angle.saturating_sub(1);
+                    i += 1;
+                }
+                TokenTree::Punct(punct) if punct.as_char() == '=' && angle == 0 => {
+                    i += 1;
+                    break;
+                }
+                TokenTree::Punct(punct) if punct.as_char() == '$' => {
+                    if emit {
+                        self.push_macro_metavar_diag(punct.span());
+                    }
+                    return;
+                }
+                _ => i += 1,
+            }
+        }
+        if i >= statement.len() {
+            return;
+        }
+        let mut segments = Vec::new();
+        let mut j = i;
+        loop {
+            if j >= statement.len() {
+                break;
+            }
+            match &statement[j] {
+                TokenTree::Ident(ident) => {
+                    let raw = ident.to_string();
+                    if matches!(
+                        raw.as_str(),
+                        "fn" | "impl" | "dyn" | "for" | "unsafe" | "extern"
+                    ) {
+                        return;
+                    }
+                    segments.push(normalize_ident(&raw));
+                    j += 1;
+                    if j + 1 < statement.len() && is_double_colon(&statement[j], &statement[j + 1])
+                    {
+                        j += 2;
+                        continue;
+                    }
+                    break;
+                }
+                _ => return,
+            }
+        }
+        if j < statement.len() || segments.is_empty() {
+            return;
+        }
+        self.bind_macro_alias(&segments, &name);
+    }
+
+    /// Token-level `extern crate ... as ...;` declaration inside a macro token
+    /// stream (Audit 67 P1-1).
+    fn handle_macro_extern_crate_decl(&mut self, rest: &[TokenTree], emit: bool) {
+        let end = rest
+            .iter()
+            .position(|tree| is_punct(tree, ';'))
+            .unwrap_or(rest.len());
+        let statement = &rest[..end];
+        let Some(first) = statement.first() else {
+            return;
+        };
+        let crate_name = match first {
+            TokenTree::Ident(ident) => normalize_ident(&ident.to_string()),
+            TokenTree::Punct(punct) if punct.as_char() == '$' => {
+                if emit {
+                    self.push_macro_metavar_diag(punct.span());
+                }
+                return;
+            }
+            _ => return,
+        };
+        let mut bound_name = crate_name.clone();
+        if let Some(TokenTree::Ident(as_ident)) = statement.get(1)
+            && *as_ident == "as"
+        {
+            match statement.get(2) {
+                Some(TokenTree::Ident(alias)) => {
+                    bound_name = normalize_ident(&alias.to_string());
+                }
+                Some(TokenTree::Punct(punct)) if punct.as_char() == '$' => {
+                    if emit {
+                        self.push_macro_metavar_diag(punct.span());
+                    }
+                    return;
+                }
+                _ => return,
+            }
+        }
+        if crate_name == "std" {
+            self.bind_alias_prefixes_all(&bound_name, vec![vec!["std".to_string()]], true, false);
+        }
+    }
+
+    /// Parse one token-level `use` tree (possibly recursing into a group)
+    /// and register aliases conservatively (Audit 67 P1-1).
+    fn parse_macro_use_tree(&mut self, tokens: &[TokenTree], prefix: &[String], emit: bool) {
+        let mut idx = 0usize;
+        let mut segments = prefix.to_vec();
+        if tokens.len() >= 2 && is_double_colon(&tokens[0], &tokens[1]) {
+            idx = 2;
+        }
+        let mut parsed_path = false;
+        loop {
+            if idx >= tokens.len() {
+                break;
+            }
+            match &tokens[idx] {
+                TokenTree::Ident(ident) => {
+                    let raw = ident.to_string();
+                    segments.push(normalize_ident(&raw));
+                    parsed_path = true;
+                    idx += 1;
+                    if idx + 1 < tokens.len() && is_double_colon(&tokens[idx], &tokens[idx + 1]) {
+                        idx += 2;
+                        continue;
+                    }
+                    break;
+                }
+                TokenTree::Punct(punct) if punct.as_char() == '$' => {
+                    if let Some(TokenTree::Ident(next_ident)) = tokens.get(idx + 1)
+                        && *next_ident == "crate"
+                    {
+                        // `$crate::...` is the current crate root, never `std`.
+                        return;
+                    }
+                    if emit {
+                        self.push_macro_metavar_diag(punct.span());
+                    }
+                    return;
+                }
+                _ => break,
+            }
+        }
+        if !parsed_path && segments.is_empty() {
+            return;
+        }
+        match tokens.get(idx) {
+            Some(TokenTree::Ident(ident)) if *ident == "as" => match tokens.get(idx + 1) {
+                Some(TokenTree::Ident(alias)) => {
+                    let local = normalize_ident(&alias.to_string());
+                    self.bind_macro_alias(&segments, &local);
+                }
+                Some(TokenTree::Punct(punct)) if punct.as_char() == '$' && emit => {
+                    self.push_macro_metavar_diag(punct.span());
+                }
+                _ => {}
+            },
+            Some(TokenTree::Group(group)) => {
+                let inner: Vec<TokenTree> = group.stream().clone().into_iter().collect();
+                for chunk in split_macro_token_chunks(&inner) {
+                    if !chunk.is_empty() {
+                        self.parse_macro_use_tree(chunk, &segments, emit);
+                    }
+                }
+            }
+            Some(TokenTree::Punct(punct)) if punct.as_char() == '*' => {
+                let _ = punct;
+            }
+            _ => {
+                if let Some(last) = segments.last() {
+                    let bound = if normalize_ident(last) == "self" && segments.len() >= 2 {
+                        segments[segments.len() - 2].clone()
+                    } else {
+                        last.clone()
+                    };
+                    self.bind_macro_alias(&segments, &bound);
+                }
+            }
+        }
+    }
+
+    /// Conservatively bind a macro-declared alias additively (never erasing an
+    /// enclosing alias).
+    fn bind_macro_alias(&mut self, raw_segments: &[String], local_name: &str) {
+        let canonicals = self.canonicalize_segments_all(raw_segments);
+        let effective: Vec<Vec<String>> = canonicals
+            .into_iter()
+            .map(|canonical| strip_trailing_self(&canonical))
+            .collect();
+        self.bind_alias_prefixes_all(local_name, effective, true, false);
+    }
+
+    fn push_macro_path_diag(&mut self, span: Span, forbidden: &str) {
+        let start = span.start();
+        self.diagnostics.push(Diagnostic::new(
+            self.path,
+            start.line,
+            start.column + 1,
+            Severity::Error,
+            CheckKind::ImpureCoreIo,
+            format!("disallowed host IO/clock path `{forbidden}` in pure core module"),
+        ));
+    }
+
+    fn push_macro_metavar_diag(&mut self, span: Span) {
+        let start = span.start();
+        self.diagnostics.push(Diagnostic::new(
+            self.path,
+            start.line,
+            start.column + 1,
+            Severity::Error,
+            CheckKind::ImpureCoreIo,
+            "disallowed host IO/clock alias binding via macro metavariable in pure core module"
+                .to_string(),
+        ));
+    }
+
+    fn push_clock_elapsed_diag(&mut self, span: Span, clock: &str) {
+        let start = span.start();
+        self.diagnostics.push(Diagnostic::new(
+            self.path,
+            start.line,
+            start.column + 1,
+            Severity::Error,
+            CheckKind::ImpureCoreIo,
+            format!("disallowed host IO/clock method `{clock}::elapsed` in pure core module"),
+        ));
     }
 
     /// Walk a `use` tree, accumulating canonical path segments from the root
@@ -844,14 +1335,196 @@ impl PurityVisitor<'_> {
         }
     }
 
+    /// Pre-collect the exported aliases of one inline module into
+    /// `module_exports` without disturbing the enclosing scope's alias map
+    /// (Audit 67 P2-2).
+    fn precollect_module_exports(&mut self, node: &ItemMod) {
+        if has_cfg_test(&node.attrs) {
+            return;
+        }
+        if let Some((_, items)) = &node.content {
+            let saved_aliases = std::mem::take(&mut self.aliases);
+            let uses: Vec<&ItemUse> = items
+                .iter()
+                .filter_map(|item| match item {
+                    syn::Item::Use(use_item) => Some(use_item),
+                    _ => None,
+                })
+                .collect();
+            let item_refs: Vec<&syn::Item> = items.iter().collect();
+            self.prescan_scope(&uses, &item_refs);
+            let exports = self.collect_module_exports(items);
+            self.aliases = saved_aliases;
+            if !exports.is_empty() {
+                self.module_exports.insert(ident_name(&node.ident), exports);
+            }
+            for item in items {
+                if let syn::Item::Mod(inner) = item {
+                    self.precollect_module_exports(inner);
+                }
+            }
+        }
+    }
+
+    /// Collect `pub use` / `pub type` / `pub extern crate` bindings of a
+    /// module body that resolve to a `std`-rooted canonical prefix.
+    fn collect_module_exports(
+        &self,
+        items: &[syn::Item],
+    ) -> BTreeMap<String, BTreeSet<Vec<String>>> {
+        let mut exports: BTreeMap<String, BTreeSet<Vec<String>>> = BTreeMap::new();
+        for item in items {
+            match item {
+                syn::Item::Use(use_item)
+                    if is_public_export(&use_item.vis)
+                        && use_attrs_may_be_active_in_production(&use_item.attrs) =>
+                {
+                    self.collect_use_export_leaves(&use_item.tree, &[], &mut exports);
+                }
+                syn::Item::Type(type_item)
+                    if is_public_export(&type_item.vis)
+                        && use_attrs_may_be_active_in_production(&type_item.attrs) =>
+                {
+                    if let Some(segments) = type_path_segments(&type_item.ty) {
+                        let canonicals = self.canonicalize_segments_all(&segments);
+                        let std_prefixes: BTreeSet<Vec<String>> = canonicals
+                            .into_iter()
+                            .map(|canonical| strip_trailing_self(&canonical))
+                            .filter(|canonical| {
+                                canonical.first().is_some_and(|first| first == "std")
+                            })
+                            .collect();
+                        if !std_prefixes.is_empty() {
+                            exports
+                                .entry(ident_name(&type_item.ident))
+                                .or_default()
+                                .extend(std_prefixes);
+                        }
+                    }
+                }
+                syn::Item::ExternCrate(extern_item)
+                    if is_public_export(&extern_item.vis)
+                        && use_attrs_may_be_active_in_production(&extern_item.attrs)
+                        && ident_name(&extern_item.ident) == "std" =>
+                {
+                    let bound = extern_item
+                        .rename
+                        .as_ref()
+                        .map_or_else(|| "std".to_string(), |(_, rename)| ident_name(rename));
+                    exports
+                        .entry(bound)
+                        .or_default()
+                        .insert(vec!["std".to_string()]);
+                }
+                _ => {}
+            }
+        }
+        exports
+    }
+
+    fn collect_use_export_leaves(
+        &self,
+        tree: &UseTree,
+        prefix: &[String],
+        out: &mut BTreeMap<String, BTreeSet<Vec<String>>>,
+    ) {
+        match tree {
+            UseTree::Path(path) => {
+                let mut next = prefix.to_vec();
+                next.push(ident_name(&path.ident));
+                self.collect_use_export_leaves(&path.tree, &next, out);
+            }
+            UseTree::Name(name) => {
+                let mut canonical = prefix.to_vec();
+                canonical.push(ident_name(&name.ident));
+                self.insert_export_leaf(&canonical, &ident_name(&name.ident), out);
+            }
+            UseTree::Rename(rename) => {
+                let mut canonical = prefix.to_vec();
+                canonical.push(ident_name(&rename.ident));
+                self.insert_export_leaf(&canonical, &ident_name(&rename.rename), out);
+            }
+            UseTree::Group(group) => {
+                for item in &group.items {
+                    self.collect_use_export_leaves(item, prefix, out);
+                }
+            }
+            UseTree::Glob(_) => {}
+        }
+    }
+
+    fn insert_export_leaf(
+        &self,
+        raw_canonical: &[String],
+        local_name: &str,
+        out: &mut BTreeMap<String, BTreeSet<Vec<String>>>,
+    ) {
+        let canonicals = self.canonicalize_segments_all(raw_canonical);
+        let std_prefixes: BTreeSet<Vec<String>> = canonicals
+            .into_iter()
+            .map(|canonical| strip_trailing_self(&canonical))
+            .filter(|canonical| canonical.first().is_some_and(|first| first == "std"))
+            .collect();
+        if std_prefixes.is_empty() {
+            return;
+        }
+        let bound_name = if raw_canonical
+            .last()
+            .is_some_and(|segment| normalize_ident(segment) == "self")
+            && raw_canonical.len() >= 2
+        {
+            normalize_ident(&raw_canonical[raw_canonical.len() - 2])
+        } else {
+            normalize_ident(local_name)
+        };
+        out.entry(bound_name).or_default().extend(std_prefixes);
+    }
+
+    /// Find the first leaf of a `pub use` tree that re-exports a dangerous
+    /// `std` root / clock alias (file-scope cross-file boundary diag).
+    fn find_pub_reexport(&self, tree: &UseTree, prefix: &[String]) -> Option<(Span, String)> {
+        match tree {
+            UseTree::Path(path) => {
+                let mut next = prefix.to_vec();
+                next.push(ident_name(&path.ident));
+                self.find_pub_reexport(&path.tree, &next)
+            }
+            UseTree::Name(name) => {
+                let mut canonical = prefix.to_vec();
+                canonical.push(ident_name(&name.ident));
+                let canonicals = self.canonicalize_segments_all(&canonical);
+                canonicals
+                    .iter()
+                    .map(|c| strip_trailing_self(c))
+                    .find_map(|c| reexport_dangerous(&c))
+                    .map(|found| (name.ident.span(), found))
+            }
+            UseTree::Rename(rename) => {
+                let mut canonical = prefix.to_vec();
+                canonical.push(ident_name(&rename.ident));
+                let canonicals = self.canonicalize_segments_all(&canonical);
+                canonicals
+                    .iter()
+                    .map(|c| strip_trailing_self(c))
+                    .find_map(|c| reexport_dangerous(&c))
+                    .map(|found| (rename.rename.span(), found))
+            }
+            UseTree::Group(group) => group
+                .items
+                .iter()
+                .find_map(|item| self.find_pub_reexport(item, prefix)),
+            UseTree::Glob(_) => None,
+        }
+    }
+
     /// Rewrite a raw path's leading segment through EVERY prefix stored for
     /// that alias key, returning one fully canonical segment list per possible
     /// resolution (Codex High R10 P2-2). Only the FIRST segment is an alias
     /// key in Rust path resolution (`s::fs::read`); each stored prefix is
     /// already canonical because every binding is stored through
-    /// [`Self::bind_alias_prefix`]. When the leading segment is not an alias
-    /// (or its set is empty), the raw segments are returned as the sole
-    /// expansion.
+    /// [`Self::bind_alias_prefix`]. Inline module re-exports are resolved next
+    /// (`m::s`, `crate::m::s`, `super::m::s`). When nothing matches, the raw
+    /// segments are returned as the sole expansion.
     fn canonicalize_segments_all(&self, segments: &[String]) -> Vec<Vec<String>> {
         let segments: Vec<String> = segments
             .iter()
@@ -860,21 +1533,43 @@ impl PurityVisitor<'_> {
         let Some(first) = segments.first() else {
             return vec![Vec::new()];
         };
-        let Some(prefixes) = self.aliases.get(first) else {
-            return vec![segments.clone()];
-        };
-        if prefixes.is_empty() {
-            return vec![segments.clone()];
+        if let Some(prefixes) = self.aliases.get(first)
+            && !prefixes.is_empty()
+        {
+            let rest = &segments[1..];
+            return prefixes
+                .iter()
+                .map(|prefix| {
+                    let mut canonical = prefix.clone();
+                    canonical.extend(rest.iter().cloned());
+                    canonical
+                })
+                .collect();
         }
-        let rest = &segments[1..];
-        prefixes
-            .iter()
-            .map(|prefix| {
-                let mut canonical = prefix.clone();
-                canonical.extend(rest.iter().cloned());
-                canonical
-            })
-            .collect()
+        // Cross-module re-export resolution: `m::s`, `crate::m::s`,
+        // `self::m::s`, `super::m::s`.
+        let (module_name, export_idx) = match first.as_str() {
+            "crate" | "self" | "super" if segments.len() >= 3 => (&segments[1], 2usize),
+            _ if segments.len() >= 2 => (first, 1usize),
+            _ => return vec![segments.clone()],
+        };
+        if let Some(export_prefixes) = self
+            .module_exports
+            .get(module_name)
+            .and_then(|exports| exports.get(&segments[export_idx]))
+            && !export_prefixes.is_empty()
+        {
+            let rest = &segments[export_idx + 1..];
+            return export_prefixes
+                .iter()
+                .map(|prefix| {
+                    let mut canonical = prefix.clone();
+                    canonical.extend(rest.iter().cloned());
+                    canonical
+                })
+                .collect();
+        }
+        vec![segments.clone()]
     }
 
     /// Apply the R10 P2-2 activity-aware alias write for a use leaf whose raw
@@ -1098,6 +1793,76 @@ impl PurityVisitor<'_> {
         self.canonicalize_segments_all(&segments)
             .iter()
             .find_map(|canonical| forbidden_path_segments(canonical))
+    }
+
+    /// Resolve an expression/type path, folding a qualified-self
+    /// (`<std::time::SystemTime>::now()`, `<S>::now()`) into the canonical
+    /// path route when there is no `as Trait` split (`qself.position == 0`,
+    /// Audit 67 P1-3).
+    fn resolve_forbidden_qself_path(
+        &self,
+        qself: Option<&syn::QSelf>,
+        path: &Path,
+    ) -> Option<String> {
+        if let Some(qself) = qself
+            && qself.position == 0
+            && let Some(mut segments) = type_path_segments(&qself.ty)
+        {
+            segments.extend(
+                path.segments
+                    .iter()
+                    .map(|segment| ident_name(&segment.ident)),
+            );
+            let canonical = self.canonicalize_segments_all(&segments);
+            if let Some(forbidden) = canonical
+                .iter()
+                .find_map(|segs| forbidden_path_segments(segs))
+            {
+                return Some(forbidden);
+            }
+        }
+        self.resolve_forbidden_path(path)
+    }
+
+    fn expr_path_clock(&self, node: &ExprPath) -> Option<&'static str> {
+        let segments = expr_path_segments(node);
+        self.canonicalize_segments_all(&segments)
+            .iter()
+            .find_map(|canonical| clock_receiver_segments(canonical))
+    }
+
+    /// Classify a `.elapsed()` receiver expression as `SystemTime` / `Instant`
+    /// when its path resolves to a clock type or `UNIX_EPOCH` (Audit 67 P2-2).
+    fn type_clock(&self, ty: &syn::Type) -> Option<&'static str> {
+        let segments = type_path_segments(ty)?;
+        self.canonicalize_segments_all(&segments)
+            .iter()
+            .find_map(|canonical| clock_receiver_segments(canonical))
+    }
+
+    fn receiver_clock_type(&self, expr: &Expr) -> Option<&'static str> {
+        match expr {
+            Expr::Path(path) => {
+                if path.qself.is_none()
+                    && path.path.segments.len() == 1
+                    && let Some(segment) = path.path.segments.first()
+                    && let Some(clock) = self.clock_locals.get(&ident_name(&segment.ident))
+                {
+                    return Some(*clock);
+                }
+                self.expr_path_clock(path)
+            }
+            Expr::Paren(paren) => self.receiver_clock_type(&paren.expr),
+            Expr::Group(group) => self.receiver_clock_type(&group.expr),
+            Expr::Reference(reference) => self.receiver_clock_type(&reference.expr),
+            Expr::Field(field) => self.receiver_clock_type(&field.base),
+            Expr::Try(try_expr) => self.receiver_clock_type(&try_expr.expr),
+            Expr::Call(call) => match &*call.func {
+                Expr::Path(path) => self.expr_path_clock(path),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 }
 
@@ -1421,6 +2186,156 @@ fn item_bound_ident(item: &syn::Item) -> Option<String> {
     Some(ident.to_string())
 }
 
+fn strip_trailing_self(segments: &[String]) -> Vec<String> {
+    if segments.len() >= 2
+        && segments
+            .last()
+            .is_some_and(|segment| normalize_ident(segment) == "self")
+    {
+        segments[..segments.len() - 1].to_vec()
+    } else {
+        segments.to_vec()
+    }
+}
+
+fn is_public_export(vis: &syn::Visibility) -> bool {
+    !matches!(vis, syn::Visibility::Inherited)
+}
+
+/// Dangerous cross-module re-export targets: the whole `std` root, the
+/// `std::time` module, and clock types (`SystemTime` / `Instant`).
+fn reexport_dangerous(segments: &[String]) -> Option<String> {
+    let segments: Vec<String> = segments
+        .iter()
+        .map(|segment| normalize_ident(segment))
+        .collect();
+    if segments.len() == 1 && segments[0] == "std" {
+        return Some("std".to_string());
+    }
+    if segments.len() == 2 && segments[0] == "std" && segments[1] == "time" {
+        return Some("std::time".to_string());
+    }
+    if segments
+        .iter()
+        .any(|segment| segment == "SystemTime" || segment == "Instant")
+    {
+        return Some(segments.join("::"));
+    }
+    None
+}
+
+/// Segments of an `ExprPath`, folding a leading qualified-self type.
+fn expr_path_segments(node: &ExprPath) -> Vec<String> {
+    if let Some(qself) = &node.qself
+        && qself.position == 0
+        && let Some(mut segments) = type_path_segments(&qself.ty)
+    {
+        segments.extend(
+            node.path
+                .segments
+                .iter()
+                .map(|segment| ident_name(&segment.ident)),
+        );
+        return segments;
+    }
+    node.path
+        .segments
+        .iter()
+        .map(|segment| ident_name(&segment.ident))
+        .collect()
+}
+
+/// Classify canonical bound segments as a clock receiver type.
+fn clock_receiver_segments(segments: &[String]) -> Option<&'static str> {
+    let segments: Vec<String> = segments
+        .iter()
+        .map(|segment| normalize_ident(segment))
+        .collect();
+    if segments
+        .last()
+        .is_some_and(|segment| segment == "UNIX_EPOCH")
+    {
+        return Some("SystemTime");
+    }
+    if segments.iter().any(|segment| segment == "SystemTime") {
+        return Some("SystemTime");
+    }
+    if segments.iter().any(|segment| segment == "Instant") {
+        return Some("Instant");
+    }
+    None
+}
+
+fn split_macro_token_chunks(tokens: &[TokenTree]) -> Vec<&[TokenTree]> {
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    for (idx, tree) in tokens.iter().enumerate() {
+        if is_punct(tree, ',') {
+            chunks.push(&tokens[start..idx]);
+            start = idx + 1;
+        }
+    }
+    if start < tokens.len() {
+        chunks.push(&tokens[start..]);
+    }
+    chunks
+}
+
+/// Whether the tokens immediately following `next` are `. elapsed`.
+fn is_elapsed_following(tokens: &[TokenTree], next: usize) -> bool {
+    if next >= tokens.len() || !is_punct(&tokens[next], '.') {
+        return false;
+    }
+    matches!(tokens.get(next + 1), Some(TokenTree::Ident(ident)) if *ident == "elapsed")
+}
+
+/// Parse a macro token-level `<path>::segment` qualified path starting at the
+/// `<` at `start`, returning the index after the final segment.
+fn parse_qualified_path_tokens(tokens: &[TokenTree], start: usize) -> Option<(usize, Vec<String>)> {
+    if !tokens.get(start).is_some_and(|tree| is_punct(tree, '<')) {
+        return None;
+    }
+    let mut idx = start + 1;
+    let mut segments = Vec::new();
+    loop {
+        match tokens.get(idx)? {
+            TokenTree::Ident(ident) => {
+                segments.push(normalize_ident(&ident.to_string()));
+                idx += 1;
+            }
+            _ => return None,
+        }
+        if idx + 1 < tokens.len() && is_double_colon(&tokens[idx], &tokens[idx + 1]) {
+            idx += 2;
+            continue;
+        }
+        break;
+    }
+    match tokens.get(idx)? {
+        TokenTree::Punct(punct) if punct.as_char() == '>' => idx += 1,
+        _ => return None,
+    }
+    if idx + 1 >= tokens.len() || !is_double_colon(&tokens[idx], &tokens[idx + 1]) {
+        return None;
+    }
+    idx += 2;
+    loop {
+        match tokens.get(idx)? {
+            TokenTree::Ident(ident) => {
+                segments.push(normalize_ident(&ident.to_string()));
+                idx += 1;
+            }
+            _ => return None,
+        }
+        if idx + 1 < tokens.len() && is_double_colon(&tokens[idx], &tokens[idx + 1]) {
+            idx += 2;
+            continue;
+        }
+        break;
+    }
+    Some((idx, segments))
+}
+
 fn forbidden_std_sub(ident: &str) -> Option<String> {
     matches!(ident, "fs" | "process" | "net" | "env").then(|| format!("std::{ident}"))
 }
@@ -1476,19 +2391,9 @@ fn is_double_colon(first: &TokenTree, second: &TokenTree) -> bool {
 /// Flag functions that compare commit-like identifiers directly (`==` / `!=`)
 /// without invoking any commit-map resolution helper in the same function.
 pub fn audit_commit_map_usage(path: &str, source: &str) -> Vec<Diagnostic> {
-    let parsed = match syn::parse_file(source) {
+    let parsed = match crate::parse_rust_source(path, source) {
         Ok(file) => file,
-        Err(err) => {
-            let start = err.span().start();
-            return vec![Diagnostic::new(
-                path,
-                start.line,
-                start.column + 1,
-                Severity::Error,
-                CheckKind::ParseError,
-                format!("failed to parse Rust file: {err}"),
-            )];
-        }
+        Err(diag) => return vec![diag],
     };
 
     let mut visitor = CommitMapFileVisitor {

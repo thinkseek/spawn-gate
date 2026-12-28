@@ -296,7 +296,6 @@ fn validate_shell_cli_args(mode: &str, opts: &ShellCacheKeyArgs) -> Result<(), S
     }
     if mode == "objective"
         && let Some(blob) = opts.scenario_blob.as_deref()
-        && !blob.is_empty()
     {
         let valid_blob_len = blob.len() == 40 || blob.len() == 64;
         if !valid_blob_len || !blob.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -768,6 +767,29 @@ mod tests {
         let list_probe = build_listing_shell_envelope("b", "t", "l", "a", "b", "g", b"x");
         let list_gate = build_listing_shell_envelope("b", "t", "l", "a", "b", "gx", b"");
         assert_ne!(sha256_hex(&list_probe), sha256_hex(&list_gate));
+    }
+
+    #[test]
+    fn objective_shell_rejects_empty_scenario_blob() {
+        // Audit 67 P2-8: an empty `--scenario-blob` must fail closed in
+        // objective mode instead of bypassing hex-shape validation.
+        let opts = ShellCacheKeyArgs {
+            base: Some("0".repeat(40)),
+            scenario_blob: Some(String::new()),
+            ..ShellCacheKeyArgs::default()
+        };
+        let err = validate_shell_cli_args("objective", &opts)
+            .expect_err("empty scenario blob must be rejected");
+        assert!(err.contains("--scenario-blob"), "{err}");
+        // Listing mode does not use --scenario-blob and accepts an empty value.
+        assert!(validate_shell_cli_args("listing", &opts).is_ok());
+        // A well-formed 40-hex blob id is still accepted.
+        let ok_opts = ShellCacheKeyArgs {
+            base: Some("0".repeat(40)),
+            scenario_blob: Some("a".repeat(40)),
+            ..ShellCacheKeyArgs::default()
+        };
+        assert!(validate_shell_cli_args("objective", &ok_opts).is_ok());
     }
 
     #[test]

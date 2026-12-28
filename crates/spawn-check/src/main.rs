@@ -387,10 +387,36 @@ fn collect_rust_files_strict(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), 
     Ok(())
 }
 
+/// Strip a leading raw-identifier prefix (`r#cfg` -> `cfg`).
+fn normalize_ident(raw: &str) -> String {
+    raw.strip_prefix("r#").unwrap_or(raw).to_string()
+}
+
+/// Whether `path` is an unqualified single-segment identifier named `name`,
+/// ignoring a raw-identifier prefix.
+fn attr_path_is_named(path: &syn::Path, name: &str) -> bool {
+    path.leading_colon.is_none()
+        && path.segments.len() == 1
+        && path
+            .segments
+            .last()
+            .is_some_and(|segment| normalize_ident(&segment.ident.to_string()) == name)
+}
+
+/// Whether a meta path is the single identifier `name` (raw-aware).
+fn meta_path_is_named(path: &syn::Path, name: &str) -> bool {
+    path.leading_colon.is_none()
+        && path.segments.len() == 1
+        && path
+            .segments
+            .last()
+            .is_some_and(|segment| normalize_ident(&segment.ident.to_string()) == name)
+}
+
 /// Extract an explicit `#[path = "..."]` value from a module's attributes.
 fn path_attr_value(attrs: &[syn::Attribute]) -> Option<String> {
     for attr in attrs {
-        if !attr.path().is_ident("path") {
+        if !attr_path_is_named(attr.path(), "path") {
             continue;
         }
         if let syn::Meta::NameValue(nv) = &attr.meta
@@ -440,14 +466,14 @@ fn parse_cfg_meta_entries(tokens: &proc_macro2::TokenStream) -> Result<Vec<syn::
 /// - anything else (name-values, unknown lists) -> `false`.
 fn cfg_requires_test(meta: &syn::Meta) -> bool {
     match meta {
-        syn::Meta::Path(path) => path.is_ident("test"),
+        syn::Meta::Path(path) => meta_path_is_named(path, "test"),
         syn::Meta::NameValue(_) => false,
         syn::Meta::List(list) => {
             let name = list
                 .path
                 .segments
                 .last()
-                .map(|segment| segment.ident.to_string());
+                .map(|segment| normalize_ident(&segment.ident.to_string()));
             match name.as_deref() {
                 Some("all") => parse_cfg_meta_entries(&list.tokens)
                     .is_ok_and(|arms| arms.iter().any(cfg_requires_test)),
@@ -468,16 +494,14 @@ fn cfg_requires_test(meta: &syn::Meta) -> bool {
 /// layer before evaluating the predicate.
 fn cfg_attrs_require_test(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
-        if !attr.path().is_ident("cfg") {
+        if !attr_path_is_named(attr.path(), "cfg") {
             return false;
         }
         match &attr.meta {
             syn::Meta::List(outer)
-                if outer
-                    .path
-                    .segments
-                    .last()
-                    .is_some_and(|segment| segment.ident == "cfg") =>
+                if outer.path.segments.last().is_some_and(|segment| {
+                    normalize_ident(&segment.ident.to_string()) == "cfg"
+                }) =>
             {
                 match syn::parse2::<syn::Meta>(outer.tokens.clone()) {
                     Ok(predicate) => cfg_requires_test(&predicate),
@@ -881,10 +905,11 @@ fn cfg_test_excluded_paths(files: &[PathBuf], roots: &[PathBuf]) -> BTreeSet<Str
     for path in files {
         let key = audit_abs_key(path);
         keys.push(key.clone());
-        let Ok(src) = fs::read_to_string(path) else {
+        let path_text = path.to_string_lossy();
+        let Ok(src) = read_regular_file_bounded(&path_text) else {
             continue;
         };
-        let Ok(file) = syn::parse_file(&src) else {
+        let Ok(file) = spawn_check::parse_rust_source(&path_text, &src) else {
             // Unparseable files are left to audit_core_purity's parse
             // diagnostic; never exclude them here.
             continue;
@@ -1389,18 +1414,19 @@ fn cmd_audit_core(args: &[String]) -> ExitCode {
     let mut failed = false;
     let mut baselined_total = 0usize;
     for path in &files {
-        let path_str = path.to_string_lossy().replace('\\', "/");
+        let path_lossy = path.to_string_lossy();
+        let path_str = path_lossy.replace('\\', "/");
         // R5 P2-3: exclusion keys are absolute-normalized; compare against the
         // same key so relative and absolute audit invocations agree.
         if excluded.contains(&audit_abs_key(path)) {
             continue;
         }
-        let Ok(src) = fs::read_to_string(path) else {
-            eprintln!(
-                "cannot read {}",
-                escape_control_bytes(&path.to_string_lossy())
-            );
-            return ExitCode::from(2);
+        let src = match read_regular_file_bounded(&path_lossy) {
+            Ok(src) => src,
+            Err(err) => {
+                eprintln!("{}", escape_control_bytes(&err));
+                return ExitCode::from(2);
+            }
         };
         // R4 P2-5 reconciliation: the strict walker/cfg exclusion is the fix;
         // the eight pre-existing sanctioned host-boundary sites in spawn-core
