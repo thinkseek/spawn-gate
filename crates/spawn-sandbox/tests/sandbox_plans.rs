@@ -774,6 +774,7 @@ fn direct_bwrap_backend() -> BwrapBackend {
         systemd_run_program: PathBuf::from("systemd-run"),
         systemd_scope: false,
         systemd_user_env: BTreeMap::default(),
+        keyctl_program: None,
     }
 }
 
@@ -2970,6 +2971,41 @@ fn r2_p2_3_firecracker_bundle_rejects_non_utf8_paths_with_clean_error() {
     );
 }
 
+#[test]
+fn sg5_microvm_profile_name_rejects_path_escape_shapes() {
+    let profile = SandboxProfile::gate_scenario(
+        Path::new("/tmp/gate/candidate"),
+        Path::new("/home/owner"),
+        &[],
+        None,
+        None,
+        vec!["/bin/true".into()],
+    )
+    .expect("profile");
+    let vm = MicroVmBackend {
+        config: r2_firecracker_config(),
+    };
+    for bad in ["../escape", "a/b", "a\\b", "a\0b", "..", ".hidden", ""] {
+        let mut bad_profile = profile.clone();
+        bad_profile.name = bad.to_string();
+        let err = vm
+            .build_firecracker_config(&bad_profile)
+            .expect_err(&format!("profile name {bad:?} must be rejected"));
+        assert!(
+            matches!(err, SandboxError::BackendValidation(_)),
+            "{bad:?}: unexpected error {err:?}"
+        );
+    }
+    // A safe name still builds and lands directly under /tmp.
+    let mut ok = profile.clone();
+    ok.name = "spawn-safe-name".to_string();
+    let bundle = vm.build_firecracker_config(&ok).expect("safe name builds");
+    assert_eq!(
+        bundle.config_path,
+        PathBuf::from("/tmp/spawn-safe-name.vm.json")
+    );
+}
+
 // ---------------------------------------------------------------------------
 // R3 Codex High findings: recursive secret scan + `.cargo` state machine,
 // shield-covering validators, socket-in-tree audit/coverage, identity pins,
@@ -3155,23 +3191,7 @@ fn r3_p1_2_socket_in_mounted_tree_rejected_but_later_tmpfs_covers() {
     let socket_path = sock_dir.join("pg.sock");
     let listener = r2_bind_short_socket(&socket_path);
 
-    let isolation = IsolationPolicy {
-        unshare_pid: true,
-        die_with_parent: true,
-        userns: UserNamespacePolicy::Disabled,
-        // R4 P1-3: mask_host_sockets + Inherited networking is now rejected
-        // (abstract host sockets stay reachable); this test exercises the
-        // pathname socket tree audit, so it uses LoopbackOnly.
-        network: NetworkPolicy::LoopbackOnly,
-        landlock: LandlockPolicy::default(),
-        seccomp: SeccompProfile::Disabled,
-        socket_mask: SocketMaskPolicy {
-            mask_host_sockets: true,
-            allow_sockets: vec![],
-        },
-        undumpable: false,
-        new_session: false,
-    };
+    let isolation = gate_isolation(true);
     let base_profile = || SandboxProfile {
         kind: SandboxKind::GateScenario,
         name: "r3-socket-audit".to_string(),
@@ -3445,6 +3465,109 @@ fn r3_p1_7_gate_argv_carries_new_session_but_engine_and_probe_do_not() {
     );
 }
 
+#[test]
+fn sg1_gate_profiles_emit_host_ipc_uts_and_cgroup_namespaces() {
+    let gate_plan = BwrapBackend::default()
+        .plan(&gate_build_fixture())
+        .expect("gate build plan");
+    for flag in ["--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try"] {
+        assert!(
+            argv_has(&gate_plan.argv, flag),
+            "gate build argv must carry {flag}: {:?}",
+            gate_plan.argv
+        );
+    }
+    // Engine profiles keep host IPC/UTS/cgroup context.
+    let engine = SandboxProfile::engine_view(
+        "codex",
+        Path::new("/tmp/ws/worker-sg1"),
+        &[],
+        &[],
+        vec!["codex".into()],
+    );
+    let engine_plan = BwrapBackend::default()
+        .plan(&engine)
+        .expect("engine view plan");
+    for flag in ["--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try"] {
+        assert!(
+            !argv_has(&engine_plan.argv, flag),
+            "engine view must not emit {flag}: {:?}",
+            engine_plan.argv
+        );
+    }
+}
+
+#[test]
+fn sg2_optional_keyctl_wraps_non_engine_workloads_only_when_configured() {
+    // Default backend stays portable (no keyctl requirement on musl CI).
+    let default_plan = BwrapBackend::default()
+        .plan(&gate_build_fixture())
+        .expect("default gate plan");
+    assert!(
+        !default_plan
+            .argv
+            .iter()
+            .any(|arg| arg == OsStr::new("keyctl")),
+        "default plans must not require keyctl: {:?}",
+        default_plan.argv
+    );
+    let configured = BwrapBackend::default().with_keyctl_program("/usr/bin/keyctl");
+    let plan = configured
+        .plan(&gate_build_fixture())
+        .expect("configured gate plan");
+    let sep = plan
+        .argv
+        .iter()
+        .rposition(|arg| arg == OsStr::new("--"))
+        .expect("workload separator");
+    let tail: Vec<&str> = plan.argv[sep + 1..]
+        .iter()
+        .filter_map(|arg| arg.to_str())
+        .collect();
+    assert_eq!(&tail[..4], ["/usr/bin/keyctl", "session", "-", "cargo"]);
+}
+
+#[test]
+fn sg4_gate_profiles_fail_closed_when_required_isolation_is_disabled() {
+    type Mutator = fn(&mut IsolationPolicy);
+    let cases: [(&str, Mutator); 6] = [
+        ("unshare_pid", |i| i.unshare_pid = false),
+        ("die_with_parent", |i| i.die_with_parent = false),
+        ("new_session", |i| i.new_session = false),
+        ("network", |i| i.network = NetworkPolicy::Inherited),
+        ("userns", |i| i.userns = UserNamespacePolicy::Disabled),
+        ("mask_host_sockets", |i| {
+            i.socket_mask.mask_host_sockets = false;
+        }),
+    ];
+    for (label, mutate) in cases {
+        let mut profile = gate_build_fixture();
+        mutate(&mut profile.isolation);
+        let err = BwrapBackend::default()
+            .plan(&profile)
+            .expect_err(&format!("gate profile disabling {label} must fail closed"));
+        assert!(
+            matches!(err, SandboxError::UnsupportedOnHost(_)),
+            "{label}: unexpected error {err:?}"
+        );
+    }
+    // Same fail-closed rule applies to GateScenario.
+    let mut scenario = SandboxProfile::gate_scenario(
+        Path::new("/tmp/gate/candidate-sg4"),
+        Path::new("/home/owner"),
+        &[],
+        None,
+        None,
+        vec!["/bin/true".into()],
+    )
+    .expect("scenario profile");
+    scenario.isolation.socket_mask.mask_host_sockets = false;
+    let err = BwrapBackend::default()
+        .plan(&scenario)
+        .expect_err("GateScenario with mask disabled must fail closed");
+    assert!(matches!(err, SandboxError::UnsupportedOnHost(_)), "{err:?}");
+}
+
 // ===========================================================================
 // Codex High R4 (PR #410): sequential mount-layout state machine, kernel-order
 // symlink resolution, final gate-bind re-audit, and post-plan mutation checks.
@@ -3468,6 +3591,29 @@ fn r4_isolation(mask_host_sockets: bool, network: NetworkPolicy) -> IsolationPol
         },
         undumpable: false,
         new_session: false,
+    }
+}
+
+/// Gate-compliant isolation policy for GateBuild/GateScenario fixtures that
+/// must pass the SG-4 fail-closed checks (PID/parent-death/new-session/user
+/// namespace/loopback/mask all enabled).
+fn gate_isolation(mask_host_sockets: bool) -> IsolationPolicy {
+    IsolationPolicy {
+        unshare_pid: true,
+        die_with_parent: true,
+        userns: UserNamespacePolicy::UnprivilegedMap {
+            inside_uid: 1000,
+            inside_gid: 1000,
+        },
+        network: NetworkPolicy::LoopbackOnly,
+        landlock: LandlockPolicy::default(),
+        seccomp: SeccompProfile::Disabled,
+        socket_mask: SocketMaskPolicy {
+            mask_host_sockets,
+            allow_sockets: Vec::new(),
+        },
+        undumpable: false,
+        new_session: true,
     }
 }
 
@@ -3610,7 +3756,7 @@ fn r4_p1_2_mutated_gate_bind_with_credential_entries_rejected() {
                 dst: root.to_path_buf(),
             }],
             env: EnvPolicy::default(),
-            isolation: r4_isolation(false, NetworkPolicy::LoopbackOnly),
+            isolation: gate_isolation(true),
             limits: ResourceLimits::default(),
             command: vec!["/bin/true".to_string()],
         };
@@ -3644,7 +3790,7 @@ fn r4_p1_2_credential_planted_after_plan_fails_verify_and_prepare() {
             dst: root.to_path_buf(),
         }],
         env: EnvPolicy::default(),
-        isolation: r4_isolation(true, NetworkPolicy::LoopbackOnly),
+        isolation: gate_isolation(true),
         limits: ResourceLimits::default(),
         command: vec!["/bin/true".to_string()],
     };
@@ -3868,7 +4014,7 @@ fn r4_p1_3_new_socket_after_plan_caught_by_prepare_launch() {
             dst: root.to_path_buf(),
         }],
         env: EnvPolicy::default(),
-        isolation: r4_isolation(true, NetworkPolicy::LoopbackOnly),
+        isolation: gate_isolation(true),
         limits: ResourceLimits::default(),
         command: vec!["/bin/true".to_string()],
     };
@@ -4935,7 +5081,7 @@ fn r5_gate_profile(name: &str, mounts: Vec<MountSpec>) -> SandboxProfile {
         workdir: None,
         mounts,
         env: EnvPolicy::default(),
-        isolation: r4_isolation(true, NetworkPolicy::LoopbackOnly),
+        isolation: gate_isolation(true),
         limits: ResourceLimits::default(),
         command: vec!["/bin/true".to_string()],
     }
@@ -5401,7 +5547,7 @@ fn r5_p1_5_canonical_same_path_etc_robind_try_is_the_only_exempt_shape() {
     // and the r5/r6 audit matrices). With masking off a GateBuild profile
     // still classifies and records every NON-exempt generic bind.
     let root = r2_scratch("r5-p1-5-etc-exempt");
-    let profile = r6_gate_profile_mask_off(
+    let profile = r4_engine_profile(
         "r5-p1-5-canonical-etc",
         vec![
             MountSpec::RoBindTry {
@@ -5413,10 +5559,11 @@ fn r5_p1_5_canonical_same_path_etc_robind_try_is_the_only_exempt_shape() {
                 size_bytes: None,
             },
         ],
+        r4_isolation(false, NetworkPolicy::LoopbackOnly),
     );
     let plan = BwrapBackend::default()
         .plan(&profile)
-        .expect("canonical same-path /etc RoBindTry is the narrow exempt shape");
+        .expect("canonical same-path /etc RoBindTry is accepted");
     assert!(
         pair_index(&plan.argv, "--ro-bind-try", "/etc").is_some(),
         "the /etc try-bind words must be emitted: {:?}",
@@ -6851,9 +6998,8 @@ fn r6_rich_tree(label: &str) -> R6RichTree {
     }
 }
 
-/// A GateBuild-kind profile with the socket mask explicitly OFF. R6 P1-4:
-/// gate profiles still record every generic bind with `check_sockets=false`
-/// so launch identity/credential rechecks run even without a plan-time walk.
+/// A GateBuild-kind profile with valid SG-4 isolation (mask ON) used by the
+/// R6 record/credential/cargo-bind regression fixtures.
 fn r6_gate_profile_mask_off(name: &str, mounts: Vec<MountSpec>) -> SandboxProfile {
     SandboxProfile {
         kind: SandboxKind::GateBuild,
@@ -6861,7 +7007,7 @@ fn r6_gate_profile_mask_off(name: &str, mounts: Vec<MountSpec>) -> SandboxProfil
         workdir: None,
         mounts,
         env: EnvPolicy::default(),
-        isolation: r4_isolation(false, NetworkPolicy::LoopbackOnly),
+        isolation: gate_isolation(true),
         limits: ResourceLimits::default(),
         command: vec!["/bin/true".to_string()],
     }
@@ -7242,7 +7388,7 @@ fn r6_p1_4_gate_mask_off_records_without_socket_walk() {
 
     let ro_rec = r6_record_for(&plan, &ro_dir);
     assert!(ro_rec.is_gate);
-    assert!(!ro_rec.check_sockets, "mask off => no socket-walk flag");
+    assert!(ro_rec.check_sockets, "mask on => socket walk was performed");
     assert!(ro_rec.known_sockets.is_empty());
     assert!(
         ro_rec.allow_cargo_exception == Some(true),
@@ -7256,7 +7402,7 @@ fn r6_p1_4_gate_mask_off_records_without_socket_walk() {
 
     let rw_rec = r6_record_for(&plan, &rw_dir);
     assert!(rw_rec.is_gate);
-    assert!(!rw_rec.check_sockets);
+    assert!(rw_rec.check_sockets);
     assert!(rw_rec.known_sockets.is_empty());
     assert_eq!(
         rw_rec.allow_cargo_exception,
@@ -7267,8 +7413,8 @@ fn r6_p1_4_gate_mask_off_records_without_socket_walk() {
     let file_rec = r6_record_for(&plan, &file_src);
     assert!(file_rec.is_gate);
     assert!(
-        !file_rec.check_sockets,
-        "mask off => the file record carries false"
+        file_rec.check_sockets,
+        "mask on => directory/file binds carry the socket-walk flag"
     );
     assert!(file_rec.known_sockets.is_empty());
     assert_eq!(file_rec.allow_cargo_exception, Some(true));

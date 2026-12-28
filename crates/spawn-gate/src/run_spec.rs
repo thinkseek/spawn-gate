@@ -100,6 +100,7 @@ impl ExecutorConfig {
             systemd_run_program: self.systemd_run_program.clone(),
             systemd_scope: self.systemd_scope,
             systemd_user_env: BTreeMap::new(),
+            keyctl_program: None,
         };
         ProcessExecutor {
             base_dir: self.base_dir.clone(),

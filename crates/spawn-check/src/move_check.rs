@@ -1016,7 +1016,7 @@ fn mod_outer_header_signature(
 ) -> Vec<String> {
     let mut signature = Vec::new();
     for attr in attrs {
-        if attr.path().is_ident("doc") || attr.path().is_ident("path") {
+        if attr_path_is(attr, "doc") || attr_path_is(attr, "path") {
             continue;
         }
         if matches!(attr.style, syn::AttrStyle::Outer) {
@@ -1033,9 +1033,7 @@ fn mod_outer_header_signature(
 fn mod_inner_attr_signature(source: &str, attrs: &[Attribute]) -> Vec<String> {
     attrs
         .iter()
-        .filter(|attr| {
-            matches!(attr.style, syn::AttrStyle::Inner(_)) && !attr.path().is_ident("doc")
-        })
+        .filter(|attr| matches!(attr.style, syn::AttrStyle::Inner(_)) && !attr_path_is(attr, "doc"))
         .map(|attr| render_attr_normalized(source, attr))
         .collect()
 }
@@ -1052,7 +1050,7 @@ pub fn file_inner_attr_signature(source: &str) -> Result<Vec<String>, MoveViolat
     Ok(file
         .attrs
         .iter()
-        .filter(|attr| !attr.path().is_ident("doc"))
+        .filter(|attr| !attr_path_is(attr, "doc"))
         .map(|attr| render_attr_normalized(source, attr))
         .collect())
 }
@@ -1102,7 +1100,7 @@ fn collect_cfg_attr_path_violations(
 /// meta anywhere in its (possibly nested) payload.
 fn module_attrs_contain_cfg_attr_path(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attr| {
-        if !attr.path().is_ident("cfg_attr") {
+        if !attr_path_is(attr, "cfg_attr") {
             return false;
         }
         let Meta::List(list) = &attr.meta else {
@@ -1117,9 +1115,9 @@ fn module_attrs_contain_cfg_attr_path(attrs: &[Attribute]) -> bool {
 fn meta_contains_path(meta: &Meta) -> bool {
     match meta {
         Meta::Path(_) => false,
-        Meta::NameValue(nv) => nv.path.is_ident("path"),
+        Meta::NameValue(nv) => path_is_named(&nv.path, "path"),
         Meta::List(list) => {
-            if list.path.is_ident("path") {
+            if path_is_named(&list.path, "path") {
                 return true;
             }
             // Nested `cfg_attr(...)` payloads.
@@ -1140,10 +1138,10 @@ fn meta_contains_path(meta: &Meta) -> bool {
 /// the payload may never be applied.
 pub fn cfg_is_provably_false(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attr| {
-        if attr.path().is_ident("cfg") {
+        if attr_path_is(attr, "cfg") {
             return matches!(&attr.meta, Meta::List(list) if cfg_predicate_is_false(&list.tokens));
         }
-        if attr.path().is_ident("cfg_attr") {
+        if attr_path_is(attr, "cfg_attr") {
             return cfg_attr_applies_dead_cfg(&attr.meta);
         }
         false
@@ -1158,12 +1156,7 @@ fn cfg_attr_applies_dead_cfg(meta: &Meta) -> bool {
     let Meta::List(list) = meta else {
         return false;
     };
-    if list
-        .path
-        .segments
-        .last()
-        .is_none_or(|segment| segment.ident != "cfg_attr")
-    {
+    if !meta_path_last_is(&list.path, "cfg_attr") {
         return false;
     }
     let Ok(entries) = crate::lints::parse_meta_entries(&list.tokens) else {
@@ -1176,13 +1169,9 @@ fn cfg_attr_applies_dead_cfg(meta: &Meta) -> bool {
     if cfg_predicate_value(&pred.to_token_stream()) != Some(true) {
         return false;
     }
-    for applied in &entries[1..] {
+    for applied in entries.iter().skip(1) {
         if let Meta::List(applied_list) = applied
-            && applied_list
-                .path
-                .segments
-                .last()
-                .is_some_and(|segment| segment.ident == "cfg")
+            && meta_path_last_is(&applied_list.path, "cfg")
             && cfg_predicate_is_false(&applied_list.tokens)
         {
             return true;
@@ -1223,10 +1212,10 @@ pub fn has_any_cfg_attr(attrs: &[Attribute]) -> bool {
 }
 
 fn attr_introduces_cfg_gate(attr: &Attribute) -> bool {
-    if attr.path().is_ident("cfg") {
+    if attr_path_is(attr, "cfg") {
         return true;
     }
-    if attr.path().is_ident("cfg_attr") {
+    if attr_path_is(attr, "cfg_attr") {
         return cfg_attr_meta_has_cfg_payload(&attr.meta);
     }
     false
@@ -1254,7 +1243,7 @@ fn cfg_attr_meta_has_cfg_payload(meta: &Meta) -> bool {
     }
     // entries[0] is the condition predicate; the remaining entries are the
     // attributes applied when the predicate holds.
-    entries[1..].iter().any(cfg_payload_meta_is_gate)
+    entries.iter().skip(1).any(cfg_payload_meta_is_gate)
 }
 
 /// Whether a single `cfg_attr` payload meta is a nested `cfg(...)` gate or a
@@ -1263,19 +1252,11 @@ fn cfg_payload_meta_is_gate(meta: &Meta) -> bool {
     let Meta::List(list) = meta else {
         return false;
     };
-    let is_cfg = list
-        .path
-        .segments
-        .last()
-        .is_some_and(|segment| segment.ident == "cfg");
+    let is_cfg = meta_path_last_is(&list.path, "cfg");
     if is_cfg {
         return true;
     }
-    let is_cfg_attr = list
-        .path
-        .segments
-        .last()
-        .is_some_and(|segment| segment.ident == "cfg_attr");
+    let is_cfg_attr = meta_path_last_is(&list.path, "cfg_attr");
     if is_cfg_attr {
         return cfg_attr_meta_has_cfg_payload(meta);
     }
@@ -1311,9 +1292,9 @@ fn cfg_payload_meta_is_gate(meta: &Meta) -> bool {
 pub(crate) fn cfg_atom_set(attrs: &[Attribute]) -> BTreeSet<String> {
     let mut atoms = BTreeSet::new();
     for attr in attrs {
-        if attr.path().is_ident("cfg") {
+        if attr_path_is(attr, "cfg") {
             collect_cfg_attr_atoms(&attr.meta, &mut atoms);
-        } else if attr.path().is_ident("cfg_attr") {
+        } else if attr_path_is(attr, "cfg_attr") {
             collect_cfg_attr_nested_cfg_atoms(&attr.meta, &mut atoms);
         }
     }
@@ -1327,12 +1308,7 @@ fn collect_cfg_attr_nested_cfg_atoms(meta: &Meta, out: &mut BTreeSet<String>) {
     let Meta::List(list) = meta else {
         return;
     };
-    if list
-        .path
-        .segments
-        .last()
-        .is_none_or(|segment| segment.ident != "cfg_attr")
-    {
+    if !meta_path_last_is(&list.path, "cfg_attr") {
         return;
     }
     let Ok(entries) = crate::lints::parse_meta_entries(&list.tokens) else {
@@ -1342,19 +1318,11 @@ fn collect_cfg_attr_nested_cfg_atoms(meta: &Meta, out: &mut BTreeSet<String>) {
         return;
     };
     let pred_render = render_tokens_normalized(&pred.to_token_stream());
-    for applied in &entries[1..] {
+    for applied in entries.iter().skip(1) {
         let is_nested_cfg = matches!(applied, Meta::List(applied_list)
-            if applied_list
-                .path
-                .segments
-                .last()
-                .is_some_and(|segment| segment.ident == "cfg"));
+            if meta_path_last_is(&applied_list.path, "cfg"));
         let is_nested_cfg_attr = matches!(applied, Meta::List(applied_list)
-            if applied_list
-                .path
-                .segments
-                .last()
-                .is_some_and(|segment| segment.ident == "cfg_attr"));
+            if meta_path_last_is(&applied_list.path, "cfg_attr"));
         if is_nested_cfg {
             out.insert(format!(
                 "cfg_attr({pred_render},{})",
@@ -1401,7 +1369,7 @@ fn render_meta_canonical(meta: &Meta) -> String {
                 .path
                 .segments
                 .last()
-                .map(|segment| segment.ident.to_string())
+                .map(|segment| ident_normalized(&segment.ident))
                 .unwrap_or_default();
             format!("{name}({})", render_tokens_normalized(&list.tokens))
         }
@@ -1417,11 +1385,7 @@ fn render_meta_canonical(meta: &Meta) -> String {
 /// split `all(...)`.
 fn collect_cfg_attr_atoms(meta: &Meta, out: &mut BTreeSet<String>) {
     if let Meta::List(list) = meta
-        && list
-            .path
-            .segments
-            .last()
-            .is_some_and(|segment| segment.ident == "cfg")
+        && meta_path_last_is(&list.path, "cfg")
     {
         match syn::parse2::<Meta>(list.tokens.clone()) {
             Ok(predicate) => collect_cfg_predicate_atoms(&predicate, out),
@@ -1448,7 +1412,7 @@ fn collect_cfg_predicate_atoms(meta: &Meta, out: &mut BTreeSet<String>) {
                 .path
                 .segments
                 .last()
-                .map(|segment| segment.ident.to_string());
+                .map(|segment| ident_normalized(&segment.ident));
             if name.as_deref() == Some("all") {
                 // `all(...)` splits into the union of its arm atoms. A parse
                 // failure falls back to the opaque whole predicate.
@@ -1509,7 +1473,11 @@ fn eval_cfg_expr(expr: &Expr) -> Option<bool> {
             eval_cfg_expr(&unary.expr).map(|value| !value)
         }
         Expr::Path(path) => {
-            let ident = path.path.segments.last()?.ident.to_string();
+            let ident = path
+                .path
+                .segments
+                .last()
+                .map(|seg| ident_normalized(&seg.ident))?;
             match ident.as_str() {
                 "true" => Some(true),
                 "false" => Some(false),
@@ -1520,7 +1488,11 @@ fn eval_cfg_expr(expr: &Expr) -> Option<bool> {
             let Expr::Path(callee_path) = &*call.func else {
                 return None;
             };
-            let name = callee_path.path.segments.last()?.ident.to_string();
+            let name = callee_path
+                .path
+                .segments
+                .last()
+                .map(|seg| ident_normalized(&seg.ident))?;
             let args: Vec<&Expr> = call.args.iter().collect();
             match name.as_str() {
                 "not" if args.len() == 1 => eval_cfg_expr(args[0]).map(|v| !v),
@@ -5584,7 +5556,10 @@ fn classify_inline_children(
     let mut boundary_count = 0usize;
     for sub in content {
         let rank = boundary_count;
-        if matches!(sub, Item::Macro(m) if m.ident.is_some()) {
+        let is_macro_rules = matches!(sub, Item::Macro(m) if m.ident.is_some());
+        let is_macro_use_mod =
+            matches!(sub, Item::Mod(module) if has_macro_use_attr(&module.attrs).0);
+        if is_macro_rules || is_macro_use_mod {
             boundary_count += 1;
         }
         if let Item::Mod(sub_mod) = sub {
@@ -5945,11 +5920,44 @@ impl BoundaryEntry {
     }
 }
 
+/// Strip a leading raw-identifier prefix (`r#path` -> `path`).
+fn strip_raw_ident(raw: &str) -> &str {
+    raw.strip_prefix("r#").unwrap_or(raw)
+}
+
+/// Normalized spelling of an identifier for attribute-name matching.
+fn ident_normalized(ident: &syn::Ident) -> String {
+    strip_raw_ident(&ident.to_string()).to_string()
+}
+
+/// Whether `path` is an unqualified single-segment identifier named `name`,
+/// ignoring any `r#` raw-identifier prefix (SC-6).
+fn path_is_named(path: &syn::Path, name: &str) -> bool {
+    path.leading_colon.is_none()
+        && path.segments.len() == 1
+        && path
+            .segments
+            .first()
+            .is_some_and(|segment| ident_normalized(&segment.ident) == name)
+}
+
+/// Whether an attribute path is the unqualified identifier `name`.
+fn attr_path_is(attr: &Attribute, name: &str) -> bool {
+    path_is_named(attr.path(), name)
+}
+
+/// Whether the last segment of `path` is named `name` (raw-aware).
+fn meta_path_last_is(path: &syn::Path, name: &str) -> bool {
+    path.segments
+        .last()
+        .is_some_and(|segment| ident_normalized(&segment.ident) == name)
+}
+
 /// Strip the raw-identifier prefix from a macro name spelling. `r#stringify!`
 /// refers to the same `macro_rules! stringify` binding as `stringify!`
 /// (Codex High R14 P1-2).
 fn normalize_macro_ident(name: &str) -> &str {
-    name.strip_prefix("r#").unwrap_or(name)
+    strip_raw_ident(name)
 }
 
 /// Normalize a `proc_macro2::Ident` macro/rule name (the `Display` spelling of
@@ -5967,14 +5975,14 @@ fn has_macro_use_attr(attrs: &[Attribute]) -> (bool, bool) {
     let mut present = false;
     let mut conditional = false;
     for attr in attrs {
-        if attr.path().is_ident("macro_use") {
+        if attr_path_is(attr, "macro_use") {
             present = true;
-        } else if attr.path().is_ident("cfg_attr") {
+        } else if attr_path_is(attr, "cfg_attr") {
             if meta_contains_macro_use(&attr.meta) {
                 present = true;
                 conditional = true;
             }
-        } else if attr.path().is_ident("cfg") {
+        } else if attr_path_is(attr, "cfg") {
             conditional = true;
         }
     }
@@ -5985,14 +5993,14 @@ fn has_macro_use_attr(attrs: &[Attribute]) -> (bool, bool) {
 /// `cfg_attr` payload chain.
 fn meta_contains_macro_use(meta: &Meta) -> bool {
     match meta {
-        Meta::Path(path) => path.is_ident("macro_use"),
+        Meta::Path(path) => path_is_named(path, "macro_use"),
         Meta::List(list) => {
-            if list.path.is_ident("macro_use") {
+            if path_is_named(&list.path, "macro_use") {
                 return true;
             }
-            if list.path.is_ident("cfg_attr") {
+            if path_is_named(&list.path, "cfg_attr") {
                 match crate::lints::parse_meta_entries(&list.tokens) {
-                    Ok(entries) => entries[1..].iter().any(meta_contains_macro_use),
+                    Ok(entries) => entries.iter().skip(1).any(meta_contains_macro_use),
                     // Malformed meta: fall back to the raw spelling so a
                     // `macro_use` payload is never silently missed.
                     Err(_) => list.tokens.to_string().contains("macro_use"),
@@ -6469,7 +6477,7 @@ impl<'ast> Visit<'ast> for MacroInvocationNameCollector {
         // A `macro_rules! name { ... }` item DEFINES a rule in the active
         // lexical frame. Its arm RHS transcribers are scanned for indirect
         // invocations (Codex High R14 P1-4a); the LHS matchers are templates.
-        if !item_mac.mac.path.is_ident("macro_rules") {
+        if !path_is_named(&item_mac.mac.path, "macro_rules") {
             visit::visit_item_macro(self, item_mac);
             return;
         }
@@ -6783,7 +6791,7 @@ fn build_rhs_deps_by_provider(
     let mut map: BTreeMap<(usize, String), Vec<String>> = BTreeMap::new();
     for (b_idx, item) in base_file.items.iter().enumerate() {
         match item {
-            Item::Macro(mac_item) if mac_item.mac.path.is_ident("macro_rules") => {
+            Item::Macro(mac_item) if path_is_named(&mac_item.mac.path, "macro_rules") => {
                 if cfg_is_provably_false(&mac_item.attrs) {
                     continue;
                 }
@@ -6825,7 +6833,7 @@ fn collect_inline_macro_rhs_deps(
     };
     for item in items {
         match item {
-            Item::Macro(mac_item) if mac_item.mac.path.is_ident("macro_rules") => {
+            Item::Macro(mac_item) if path_is_named(&mac_item.mac.path, "macro_rules") => {
                 if cfg_is_provably_false(&mac_item.attrs) {
                     continue;
                 }
@@ -7425,11 +7433,11 @@ fn item_use_has_glob(tree: &syn::UseTree) -> bool {
 fn collect_non_test_attrs(source: &str, attrs: &[syn::Attribute]) -> Vec<String> {
     let mut out = Vec::new();
     for attr in attrs {
-        if attr.path().is_ident("doc") {
+        if attr_path_is(attr, "doc") {
             continue;
         }
-        let is_cfg_test = attr.path().is_ident("cfg")
-            && matches!(&attr.meta, syn::Meta::List(list) if list.tokens.to_string().trim() == "test");
+        let is_cfg_test = attr_path_is(attr, "cfg")
+            && matches!(&attr.meta, syn::Meta::List(list) if strip_raw_ident(list.tokens.to_string().trim()) == "test");
         if !is_cfg_test {
             let rendered = crate::slice_span(source, attr.span()).map_or_else(
                 || "#[...]".to_string(),
@@ -7455,7 +7463,7 @@ fn item_use_summary(source: &str, item: &syn::ItemUse) -> String {
 /// when no explicit path is present).
 fn extract_path_attr(attrs: &[syn::Attribute]) -> Option<String> {
     for attr in attrs {
-        if !attr.path().is_ident("path") {
+        if !attr_path_is(attr, "path") {
             continue;
         }
         match &attr.meta {
@@ -11224,5 +11232,70 @@ mod r15_f1x_moved;
             "a conditional-only local rule is popped after its RHS scan, so the \
              trailing sibling call is collected: {names:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod audit47_move_check_tests {
+    use super::*;
+
+    fn fn_attrs(src: &str) -> Vec<Attribute> {
+        syn::parse_str::<syn::ItemFn>(src).expect("fn parses").attrs
+    }
+
+    #[test]
+    fn sc6_raw_identifier_attributes_are_recognized() {
+        let attrs = fn_attrs("#[r#cfg(any())] fn f() {}");
+        assert!(has_any_cfg_attr(&attrs), "raw r#cfg must be a gate");
+        assert!(
+            cfg_is_provably_false(&attrs),
+            "raw r#cfg(any()) must be provably false"
+        );
+
+        let item: syn::ItemMod = syn::parse_str("#[r#path = \"x.rs\"] mod m;").expect("mod parses");
+        assert_eq!(extract_path_attr(&item.attrs).as_deref(), Some("x.rs"));
+
+        let raw_cfg_attr: syn::ItemMod =
+            syn::parse_str("#[r#cfg_attr(all(), path = \"x.rs\")] mod m;").expect("mod parses");
+        assert!(
+            module_attrs_contain_cfg_attr_path(&raw_cfg_attr.attrs),
+            "raw cfg_attr path hijack must be detected"
+        );
+
+        let raw_macro_use: syn::ItemMod =
+            syn::parse_str("#[r#cfg_attr(all(), r#macro_use)] mod m {}")
+                .expect("raw macro_use mod parses");
+        assert!(
+            has_macro_use_attr(&raw_macro_use.attrs).0,
+            "raw cfg_attr(macro_use) must be recognized"
+        );
+    }
+
+    #[test]
+    fn sc7_inline_macro_use_mod_increments_boundary_rank() {
+        let source = "mod outer { #[macro_use] mod a {} mod b; }";
+        let file = syn::parse_file(source).expect("source parses");
+        let Item::Mod(outer) = &file.items[0] else {
+            panic!("outer module");
+        };
+        let (_, content) = outer.content.as_ref().expect("inline content");
+        let (child_mods, _) = classify_inline_children(source, content);
+        let b = child_mods
+            .iter()
+            .find(|m| m.name == "b")
+            .expect("mod b child decl");
+        assert_eq!(
+            b.macro_rank, 1,
+            "#[macro_use] inline module must increment boundary rank"
+        );
+    }
+
+    #[test]
+    fn sc9_empty_cfg_attr_does_not_panic_in_macro_use_walk() {
+        let meta: Meta = syn::parse_str("cfg_attr()").expect("empty cfg_attr parses");
+        assert!(!meta_contains_macro_use(&meta));
+        let meta_attr: Meta =
+            syn::parse_str("r#cfg_attr(all(), r#macro_use)").expect("raw cfg_attr parses");
+        assert!(meta_contains_macro_use(&meta_attr));
     }
 }

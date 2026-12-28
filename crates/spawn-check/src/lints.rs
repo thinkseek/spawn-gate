@@ -80,7 +80,9 @@ pub fn audit_cargo_manifest(path: &str, toml_source: &str, is_new_crate: bool) -
     check_lib_proc_macro(table, path, &mut diagnostics);
     let (saw_lints_section, saw_workspace_lints_true) =
         check_lints_table(table, path, &mut diagnostics);
-    check_workspace_lints(table, path, &mut diagnostics);
+    if !manifest_is_workspace_root(path) {
+        check_workspace_lints(table, path, &mut diagnostics);
+    }
 
     if is_new_crate && has_package && (!saw_lints_section || !saw_workspace_lints_true) {
         diagnostics.push(Diagnostic::new(
@@ -206,6 +208,48 @@ fn check_lints_table(
         }
     }
     (true, saw_workspace_true)
+}
+
+/// Whether `path` names the repository-root `Cargo.toml` (a top-level
+/// relative `Cargo.toml`, or an absolute manifest with no ancestor
+/// `Cargo.toml` above its directory). The root workspace legitimately owns
+/// `[workspace.lints]`; nested candidate manifests must not define it (SC-15).
+fn manifest_is_workspace_root(path: &str) -> bool {
+    let candidate = std::path::Path::new(path);
+    if candidate.file_name().and_then(|name| name.to_str()) != Some("Cargo.toml") {
+        return false;
+    }
+    if !candidate.is_absolute() {
+        let components: Vec<std::ffi::OsString> = candidate
+            .components()
+            .filter_map(|component| match component {
+                std::path::Component::CurDir => None,
+                other => Some(other.as_os_str().to_owned()),
+            })
+            .collect();
+        if components.len() == 1 {
+            return true;
+        }
+    }
+    let absolute = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(candidate),
+            Err(_) => return false,
+        }
+    };
+    let Some(parent) = absolute.parent() else {
+        return false;
+    };
+    let mut ancestor = parent.parent();
+    while let Some(dir) = ancestor {
+        if dir.join("Cargo.toml").is_file() {
+            return false;
+        }
+        ancestor = dir.parent();
+    }
+    true
 }
 
 /// Reject a candidate manifest defining `[workspace.lints]` (or the dotted
@@ -368,14 +412,26 @@ fn root_has_unconditional_forbid_unsafe(attrs: &[Attribute]) -> bool {
         let Meta::List(list) = &attr.meta else {
             return false;
         };
-        if !list.path.is_ident("forbid") {
+        if !path_is_named(&list.path, "forbid") {
             return false;
         }
         let Ok(metas) = parse_meta_entries(&list.tokens) else {
             return false;
         };
-        metas.len() == 1 && matches!(&metas[0], Meta::Path(path) if path.is_ident("unsafe_code"))
+        metas.len() == 1
+            && matches!(&metas[0], Meta::Path(path) if path_is_named(path, "unsafe_code"))
     })
+}
+
+/// Whether `path` is an unqualified single-segment identifier named `name`,
+/// ignoring a raw-identifier prefix (`r#forbid` matches `forbid`).
+fn path_is_named(path: &syn::Path, name: &str) -> bool {
+    path.leading_colon.is_none()
+        && path.segments.len() == 1
+        && path.segments.iter().next().is_some_and(|segment| {
+            let raw = segment.ident.to_string();
+            raw.strip_prefix("r#").unwrap_or(&raw) == name
+        })
 }
 
 struct LintAttrInspector<'a> {
@@ -413,7 +469,10 @@ impl LintAttrInspector<'_> {
             .path
             .segments
             .last()
-            .map(|segment| segment.ident.to_string())
+            .map(|segment| {
+                let raw = segment.ident.to_string();
+                raw.strip_prefix("r#").unwrap_or(&raw).to_string()
+            })
             .unwrap_or_default();
         match directive.as_str() {
             "forbid" | "deny" | "allow" | "expect" => self.inspect_lint_list(&directive, list),
@@ -447,7 +506,10 @@ impl LintAttrInspector<'_> {
             let segments: Vec<String> = path
                 .segments
                 .iter()
-                .map(|segment| segment.ident.to_string())
+                .map(|segment| {
+                    let raw = segment.ident.to_string();
+                    raw.strip_prefix("r#").unwrap_or(&raw).to_string()
+                })
                 .collect();
             let lint_name = segments.join("::");
             if directive == "allow" || directive == "expect" {
@@ -469,5 +531,32 @@ impl LintAttrInspector<'_> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod audit47_lint_tests {
+    use super::*;
+
+    #[test]
+    fn sc4_raw_identifier_lint_attributes_are_flagged() {
+        let src = "#![forbid(unsafe_code)]\n#![r#allow(dead_code)]\n";
+        let diags = audit_crate_lint_attrs("crates/x/src/lib.rs", src, true);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.kind == CheckKind::DisallowedCrateAllow),
+            "raw allow attr must be caught: {diags:?}"
+        );
+
+        let cfg_attr_src =
+            "#![forbid(unsafe_code)]\n#[r#cfg_attr(all(), r#allow(dead_code))]\nmod m {}\n";
+        let diags = audit_crate_lint_attrs("crates/x/src/lib.rs", cfg_attr_src, true);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.kind == CheckKind::DisallowedCrateAllow),
+            "raw cfg_attr allow payload must be caught: {diags:?}"
+        );
     }
 }

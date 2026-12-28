@@ -46,6 +46,12 @@ pub struct BwrapBackend {
     /// inner bwrap workload gets `--unsetenv` for the two bus keys unless the
     /// profile sets them.
     pub systemd_user_env: BTreeMap<String, OsString>,
+    /// Optional `keyctl` program used to isolate the sandboxed workload in a
+    /// fresh session keyring (SG-2). `None` (the default) leaves the host
+    /// keyring inheritance untouched so portable plans never depend on a
+    /// `keyctl` binary that may be absent from musl/CI images. When set, every
+    /// non-Engine workload is prefixed with `keyctl session - <command...>`.
+    pub keyctl_program: Option<PathBuf>,
 }
 
 impl Default for BwrapBackend {
@@ -55,6 +61,7 @@ impl Default for BwrapBackend {
             systemd_run_program: PathBuf::from("systemd-run"),
             systemd_scope: true,
             systemd_user_env: BTreeMap::new(),
+            keyctl_program: None,
         }
     }
 }
@@ -68,6 +75,14 @@ impl BwrapBackend {
     #[must_use]
     pub fn with_systemd_user_env(mut self, env: BTreeMap<String, OsString>) -> Self {
         self.systemd_user_env = env;
+        self
+    }
+
+    /// Configure the optional `keyctl` binary used to join a fresh session
+    /// keyring for non-Engine workloads (SG-2).
+    #[must_use]
+    pub fn with_keyctl_program(mut self, program: impl Into<PathBuf>) -> Self {
+        self.keyctl_program = Some(program.into());
         self
     }
 
@@ -134,6 +149,13 @@ impl SandboxBackend for BwrapBackend {
         // P2-2 (Codex R4): the outer systemd-run connection env is a strict
         // key allowlist; validate it before compiling anything.
         self.validate_systemd_user_env()?;
+        if let Some(keyctl) = &self.keyctl_program
+            && (keyctl.as_os_str().is_empty() || keyctl.as_os_str().as_encoded_bytes().contains(&0))
+        {
+            return Err(SandboxError::BackendValidation(
+                "keyctl_program must be a non-empty NUL-free program path".to_string(),
+            ));
+        }
         let workdir = match &profile.workdir {
             Some(dir) => Some(normalize_abs_path(dir)?),
             None => None,
@@ -238,6 +260,15 @@ impl SandboxBackend for BwrapBackend {
             bwrap_args.push(dir.as_os_str().to_owned());
         }
         bwrap_args.push(OsString::from("--"));
+        let is_engine = matches!(profile.kind, crate::profile::SandboxKind::Engine { .. });
+        if let Some(keyctl) = &self.keyctl_program
+            && !is_engine
+        {
+            // SG-2: join a fresh session keyring before exec'ing the workload.
+            bwrap_args.push(keyctl.as_os_str().to_owned());
+            bwrap_args.push(OsString::from("session"));
+            bwrap_args.push(OsString::from("-"));
+        }
         bwrap_args.extend(profile.command.iter().cloned().map(OsString::from));
 
         let (program, argv) = wrap_with_systemd(
@@ -277,6 +308,57 @@ impl SandboxBackend for BwrapBackend {
 /// plan fails closed with [`SandboxError::UnsupportedOnHost`].
 fn ensure_isolation_supported(profile: &SandboxProfile) -> Result<(), SandboxError> {
     let isolation = &profile.isolation;
+    // SG-4: GateBuild/GateScenario profiles are the gate's security boundary.
+    // Refuse any profile that disables a mandatory isolation control instead
+    // of silently planning a weaker sandbox after post-construction mutation.
+    let is_gate = matches!(
+        profile.kind,
+        crate::profile::SandboxKind::GateBuild | crate::profile::SandboxKind::GateScenario
+    );
+    if is_gate {
+        if !isolation.unshare_pid {
+            return Err(SandboxError::UnsupportedOnHost(format!(
+                "gate profile `{}` disables required isolation flag `unshare_pid` \
+                 (PID namespace isolation is mandatory for GateBuild/GateScenario)",
+                profile.name
+            )));
+        }
+        if !isolation.die_with_parent {
+            return Err(SandboxError::UnsupportedOnHost(format!(
+                "gate profile `{}` disables required isolation flag `die_with_parent`",
+                profile.name
+            )));
+        }
+        if !isolation.new_session {
+            return Err(SandboxError::UnsupportedOnHost(format!(
+                "gate profile `{}` disables required isolation flag `new_session`",
+                profile.name
+            )));
+        }
+        if isolation.network == NetworkPolicy::Inherited {
+            return Err(SandboxError::UnsupportedOnHost(format!(
+                "gate profile `{}` requests NetworkPolicy::Inherited; GateBuild/GateScenario \
+                 require a private network namespace",
+                profile.name
+            )));
+        }
+        if matches!(
+            isolation.userns,
+            crate::isolation::UserNamespacePolicy::Disabled
+        ) {
+            return Err(SandboxError::UnsupportedOnHost(format!(
+                "gate profile `{}` disables required user-namespace isolation \
+                 (userns must not be Disabled)",
+                profile.name
+            )));
+        }
+        if !isolation.socket_mask.mask_host_sockets {
+            return Err(SandboxError::UnsupportedOnHost(format!(
+                "gate profile `{}` disables required isolation flag `mask_host_sockets`",
+                profile.name
+            )));
+        }
+    }
     if isolation.landlock.enabled {
         return Err(SandboxError::UnsupportedOnHost(
             "Landlock rules are not compiled into the bwrap plan; use a backend \
@@ -2795,6 +2877,18 @@ fn append_isolation_args(profile: &SandboxProfile, args: &mut Vec<OsString>) {
             OsString::from(inside_uid.to_string()),
             OsString::from("--gid"),
             OsString::from(inside_gid.to_string()),
+        ]);
+    }
+    // SG-1: host SysV IPC, UTS hostname/domain, and cgroup namespaces are
+    // isolated for every non-Engine (Gate/Tool/DeployBuild) workload. The
+    // interactive Engine view keeps sharing the host IPC/UTS/cgroup context
+    // for its native spawn-host launch parity.
+    let is_engine = matches!(profile.kind, crate::profile::SandboxKind::Engine { .. });
+    if !is_engine {
+        args.extend([
+            OsString::from("--unshare-ipc"),
+            OsString::from("--unshare-uts"),
+            OsString::from("--unshare-cgroup-try"),
         ]);
     }
 }

@@ -1,14 +1,10 @@
 //! Deterministic SHA-256 base cache key computation matching the dimensions
 //! of `objective_key` in `scripts/rsi/gate.sh`.
 //!
-//! The shell key is the SHA-256 of a length-free text envelope
-//! (`base %s\nscenario %s\n%s\ntoolchain %s\nscenarios %s\nbinds %s\n`
-//! plus an optional `runs alone` line and the `depends_on` file contents).
-//! The Rust key uses explicit u64-LE length prefixes for every field so that
-//! field boundaries cannot be confused by embedded newlines or NUL bytes, and
-//! uses the `spawn-gate-base-v2` domain label so v1 keys (which only covered
-//! commit, scenario name/bytes, one build hook and a gate version) can never
-//! collide with v2 entries.
+//! Both the shell-compatible and native keys use explicit u64-LE length
+//! prefixes for every field so that field boundaries cannot be confused by
+//! embedded newlines, `--` separators, or NUL bytes, and use distinct domain
+//! labels so objective/listing and v1/v2 keys can never collide.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -47,8 +43,8 @@ pub struct BaseCacheKeyInputs<'a> {
     /// `runs alone` line when `runs_alone "$scenario"` succeeds).
     pub runs_alone: bool,
     /// Controller files the scenario depends on, as `(name, bytes)` pairs.
-    /// The pairs are sorted by name internally, so callers may pass them in
-    /// any order.
+    /// The pairs are sorted by `(name, bytes)` internally, so callers may pass
+    /// them in any order, including duplicate names with different bytes.
     pub depends_on: &'a [(&'a str, &'a [u8])],
 }
 
@@ -94,7 +90,7 @@ impl BaseCacheKey {
         // envelope itself appends `depends_on` output in filesystem order;
         // the Rust contract makes the key independent of caller ordering.
         let mut deps: Vec<(&str, &[u8])> = inputs.depends_on.to_vec();
-        deps.sort_by(|a, b| a.0.cmp(b.0));
+        deps.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
         hash_field(&mut hasher, b"depends-on");
         hash_field(&mut hasher, &(deps.len() as u64).to_le_bytes());
         for (name, bytes) in deps {
@@ -135,25 +131,19 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     encode_hex(&Sha256::digest(bytes))
 }
 
-/// Build the exact legacy `objective_key` envelope byte stream that
-/// `scripts/rsi/gate.sh` hashes with `sha256sum`:
+/// Append one u64-LE length-prefixed byte string to an envelope stream.
+fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+/// Build the `objective_key` envelope byte stream hashed with SHA-256
+/// (GT-4 hardened v2 format).
 ///
-/// ```text
-/// base <base>\n
-/// scenario <scenario-blob>\n
-/// <gate-key>\n
-/// toolchain <toolchain-key>\n
-/// scenarios <scenarios-key>\n
-/// binds <binds-key>\n
-/// [runs alone\n]
-/// <depends-file raw bytes>
-/// ```
-///
-/// The six header lines are the `printf '…'` format with `%s` arguments;
-/// argument bytes are inserted verbatim (printf does not re-interpret
-/// escapes in arguments). `depends_bytes` is the redirected stdout of the
-/// shell `depends_on` helper (sorted `<blob> <name>` / `missing <name>`
-/// lines, each LF-terminated).
+/// Every field is independently u64-LE length-prefixed after the domain label
+/// `spawn-gate-objective-shell-v2`, so embedded newlines, spaces, `--`
+/// separators, or `runs alone` lines inside any input can never shift field
+/// boundaries or collide with another input combination.
 #[allow(clippy::too_many_arguments)]
 pub fn build_objective_shell_envelope(
     base: &str,
@@ -166,33 +156,29 @@ pub fn build_objective_shell_envelope(
     depends_bytes: &[u8],
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(256 + depends_bytes.len());
-    out.extend_from_slice(format!("base {base}\n").as_bytes());
-    out.extend_from_slice(format!("scenario {scenario_blob}\n").as_bytes());
-    out.extend_from_slice(format!("{gate_key}\n").as_bytes());
-    out.extend_from_slice(format!("toolchain {toolchain_key}\n").as_bytes());
-    out.extend_from_slice(format!("scenarios {scenarios_key}\n").as_bytes());
-    out.extend_from_slice(format!("binds {binds_key}\n").as_bytes());
-    if runs_alone {
-        out.extend_from_slice(b"runs alone\n");
+    push_len_prefixed(&mut out, b"spawn-gate-objective-shell-v2");
+    for field in [
+        base.as_bytes(),
+        scenario_blob.as_bytes(),
+        gate_key.as_bytes(),
+        toolchain_key.as_bytes(),
+        scenarios_key.as_bytes(),
+        binds_key.as_bytes(),
+    ] {
+        push_len_prefixed(&mut out, field);
     }
-    out.extend_from_slice(depends_bytes);
+    out.push(u8::from(runs_alone));
+    push_len_prefixed(&mut out, depends_bytes);
     out
 }
 
-/// Build the exact legacy `listing_key` envelope byte stream:
+/// Build the `listing_key` envelope byte stream hashed with SHA-256
+/// (GT-4 hardened v2 format).
 ///
-/// ```text
-/// spawn gate tests listing v1\n
-/// base <base>\n
-/// tree <tree>\n
-/// Cargo.lock <lock-sha|none>\n
-/// cargo <cargo-args> -- <libtest-args>\n
-/// <gate-key>\n
-/// <listing-probe raw bytes>
-/// ```
-///
-/// `probe_bytes` is the raw `$work/listing-probe` capture (tool versions and
-/// sorted environment from the real bwrap probe).
+/// Every field (including `cargo_args` and `libtest_args` separately) is
+/// u64-LE length-prefixed after the domain label
+/// `spawn-gate-listing-shell-v2`, eliminating the legacy
+/// `cargo <args> -- <libtest-args>` separator ambiguity.
 pub fn build_listing_shell_envelope(
     base: &str,
     tree: &str,
@@ -203,13 +189,18 @@ pub fn build_listing_shell_envelope(
     probe_bytes: &[u8],
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(256 + probe_bytes.len());
-    out.extend_from_slice(b"spawn gate tests listing v1\n");
-    out.extend_from_slice(format!("base {base}\n").as_bytes());
-    out.extend_from_slice(format!("tree {tree}\n").as_bytes());
-    out.extend_from_slice(format!("Cargo.lock {lock}\n").as_bytes());
-    out.extend_from_slice(format!("cargo {cargo_args} -- {libtest_args}\n").as_bytes());
-    out.extend_from_slice(format!("{gate_key}\n").as_bytes());
-    out.extend_from_slice(probe_bytes);
+    push_len_prefixed(&mut out, b"spawn-gate-listing-shell-v2");
+    for field in [
+        base.as_bytes(),
+        tree.as_bytes(),
+        lock.as_bytes(),
+        cargo_args.as_bytes(),
+        libtest_args.as_bytes(),
+        gate_key.as_bytes(),
+    ] {
+        push_len_prefixed(&mut out, field);
+    }
+    push_len_prefixed(&mut out, probe_bytes);
     out
 }
 
@@ -671,7 +662,7 @@ mod tests {
         );
         assert_eq!(
             sha256_hex(&env),
-            "ec15f34fc3442518079ec334a8f5fe709679493cb29a65982ec4299da3e577ae"
+            "e730757ce26e0d988833cc9dddb0c2601e29ed73c3a120a2271c96409a79c475"
         );
 
         // obj-alone-deps: runs alone + sorted depends_on lines.
@@ -690,7 +681,7 @@ mod tests {
         );
         assert_eq!(
             sha256_hex(&env),
-            "8711964eac0f9d52713476b4ca3af2b8f7f8dd8dd7599bb8c21b010e2ca7bcb9"
+            "80e36f3d104d8388f02e1f943db9eacfb7825492b50bdb241a6c4a65b052f9c6"
         );
 
         // obj-dash-commit: the solved-key seed call passes literal base `-`.
@@ -706,7 +697,7 @@ mod tests {
         );
         assert_eq!(
             sha256_hex(&env),
-            "440ba2dd06ac569d3071c5753ec949c08bdbb6f2690bdbbc8d1aacce7f3edc1f"
+            "284800b473d0ed565a55ca2010e72cf8134506b50e31282500c9fce2d7426def"
         );
     }
 
@@ -738,7 +729,7 @@ mod tests {
         );
         assert_eq!(
             sha256_hex(&env),
-            "cc1331f8106f90986fa33dd4e1f02fb151c468f0ebe5e2b8511ca46feec2ad5a"
+            "d6a8a193f6c8b5c81d16e914a8f3e780b18e44da4eeb87b9c95ff03689f0a5e3"
         );
 
         let env = build_listing_shell_envelope(
@@ -752,7 +743,45 @@ mod tests {
         );
         assert_eq!(
             sha256_hex(&env),
-            "13a638640d8e65b489d6a125767f2b027d80e897ada2b3d547b9caabb0512f27"
+            "bcc809c89a8bdeaca2cf7ad366243338a528a05d2266292d70a5e991dc779548"
+        );
+    }
+
+    #[test]
+    fn gt4_shell_envelopes_are_collision_free() {
+        // Objective: runs_alone + deps boundary cannot be forged by deps text.
+        let obj_a =
+            build_objective_shell_envelope("b", "c", "g", "t", "s", "k", false, b"runs alone\nX");
+        let obj_b = build_objective_shell_envelope("b", "c", "g", "t", "s", "k", true, b"X");
+        assert_ne!(sha256_hex(&obj_a), sha256_hex(&obj_b));
+
+        // Embedded line breaks in any field cannot forge another field.
+        let obj_nl = build_objective_shell_envelope("b\ngate", "c", "g", "t", "s", "k", false, b"");
+        let obj_plain =
+            build_objective_shell_envelope("b", "c", "g", "t", "s", "k", false, b"gate");
+        assert_ne!(sha256_hex(&obj_nl), sha256_hex(&obj_plain));
+
+        // Listing: the legacy `-- ` separator ambiguity is gone.
+        let list_left = build_listing_shell_envelope("b", "t", "l", "a -- b", "c", "g", b"");
+        let list_right = build_listing_shell_envelope("b", "t", "l", "a", "b -- c", "g", b"");
+        assert_ne!(sha256_hex(&list_left), sha256_hex(&list_right));
+        let list_probe = build_listing_shell_envelope("b", "t", "l", "a", "b", "g", b"x");
+        let list_gate = build_listing_shell_envelope("b", "t", "l", "a", "b", "gx", b"");
+        assert_ne!(sha256_hex(&list_probe), sha256_hex(&list_gate));
+    }
+
+    #[test]
+    fn gt10_duplicate_dependency_names_sort_by_name_and_bytes() {
+        let deps_a: &[(&str, &[u8])] = &[("dup.sh", b"aaa"), ("dup.sh", b"bbb")];
+        let deps_b: &[(&str, &[u8])] = &[("dup.sh", b"bbb"), ("dup.sh", b"aaa")];
+        let mut i1 = base_inputs();
+        i1.depends_on = deps_a;
+        let mut i2 = base_inputs();
+        i2.depends_on = deps_b;
+        assert_eq!(
+            BaseCacheKey::compute_v2(&i1).as_str(),
+            BaseCacheKey::compute_v2(&i2).as_str(),
+            "duplicate dependency names must be order-independent"
         );
     }
 }

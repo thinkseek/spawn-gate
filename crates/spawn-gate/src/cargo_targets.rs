@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Kind of a discovered Cargo crate root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,7 +235,7 @@ pub fn discover_crate_targets(root: &Path) -> Result<Vec<CrateTarget>, String> {
 
     // Library targets: explicit [lib] wins over the implicit autolib root.
     if let Some(lib_path) = lib_path {
-        let path = resolve_manifest_relative(&root, &lib_path);
+        let path = resolve_manifest_relative(&root, &lib_path)?;
         let name = lib_name.unwrap_or_else(|| {
             if package_name.is_empty() {
                 "lib".to_string()
@@ -346,7 +346,7 @@ pub fn discover_crate_targets(root: &Path) -> Result<Vec<CrateTarget>, String> {
         if let Some(rel) = path {
             add(
                 &mut targets,
-                resolve_manifest_relative(&root, &rel),
+                resolve_manifest_relative(&root, &rel)?,
                 CrateTargetKind::Bin,
                 name,
             );
@@ -408,6 +408,33 @@ fn workspace_package_edition(table: &toml::Table) -> Option<&str> {
 /// `[workspace.package].edition` when present. A missing/unreadable/unparseable
 /// manifest is a hard error so callers fail closed.
 fn read_workspace_package_edition(manifest_path: &Path) -> Result<Option<String>, String> {
+    if manifest_path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(format!(
+            "workspace manifest path {} must not contain `..` traversal",
+            manifest_path.display()
+        ));
+    }
+    let meta = fs::symlink_metadata(manifest_path).map_err(|err| {
+        format!(
+            "cannot read workspace manifest {}: {err}",
+            manifest_path.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "workspace manifest {} must not be a symlink",
+            manifest_path.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "workspace manifest {} is not a regular file",
+            manifest_path.display()
+        ));
+    }
     let text = fs::read_to_string(manifest_path).map_err(|err| {
         format!(
             "cannot read workspace manifest {}: {err}",
@@ -431,17 +458,92 @@ fn read_workspace_package_edition(manifest_path: &Path) -> Result<Option<String>
 /// naming a directory gets `Cargo.toml` appended; a pointer naming a file
 /// is used verbatim. Relative pointers resolve against the package's
 /// absolute directory.
-fn package_workspace_manifest(root: &Path, workspace_rel: &str) -> PathBuf {
-    let candidate = PathBuf::from(workspace_rel);
-    let joined = if candidate.is_absolute() {
-        candidate
-    } else {
-        root.join(candidate)
-    };
-    if joined.is_dir() {
+fn package_workspace_manifest(root: &Path, workspace_rel: &str) -> Result<PathBuf, String> {
+    if workspace_rel.is_empty() {
+        return Err("[package] workspace pointer must not be empty".to_string());
+    }
+    let candidate = Path::new(workspace_rel);
+    if candidate.is_absolute() {
+        return Err(format!(
+            "[package] workspace pointer `{workspace_rel}` must be a relative path"
+        ));
+    }
+    let root_abs = normalize_lexical(root);
+    let boundary = workspace_pointer_boundary(&root_abs);
+    let canon_boundary = fs::canonicalize(&boundary).unwrap_or_else(|_| boundary.clone());
+    let joined = normalize_lexical(&root_abs.join(candidate));
+    if !joined.starts_with(&boundary) {
+        return Err(format!(
+            "[package] workspace pointer `{workspace_rel}` escapes the crate/workspace root {}",
+            boundary.display()
+        ));
+    }
+    let target = if joined.is_dir() {
         joined.join("Cargo.toml")
     } else {
         joined
+    };
+    let target = normalize_lexical(&target);
+    if !target.starts_with(&boundary) {
+        return Err(format!(
+            "[package] workspace pointer `{workspace_rel}` escapes the crate/workspace root {}",
+            boundary.display()
+        ));
+    }
+    ensure_within_root(
+        &canon_boundary,
+        &target,
+        "[package] workspace pointer",
+        workspace_rel,
+    )?;
+    Ok(target)
+}
+
+/// Determine the directory that bounds a `[package] workspace = "..."` pointer:
+/// the nearest ancestor directory containing a `Cargo.toml` (a real workspace
+/// root), or the crate root's parent when no ancestor manifest exists (the
+/// common standalone `pkg` + sibling `../workspace` layout).
+fn workspace_pointer_boundary(crate_root: &Path) -> PathBuf {
+    let mut dir = crate_root.parent();
+    while let Some(current) = dir {
+        if current.join("Cargo.toml").is_file() {
+            return normalize_lexical(current);
+        }
+        dir = current.parent();
+    }
+    crate_root
+        .parent()
+        .map_or_else(|| crate_root.to_path_buf(), normalize_lexical)
+}
+
+/// Verify that `candidate` (lexically already inside the allowed root) has no
+/// symlink component that resolves outside `canon_root`. Checks the nearest
+/// existing path prefix so dangling targets inside the root are still handled
+/// by the caller's regular-file validation.
+fn ensure_within_root(
+    canon_root: &Path,
+    candidate: &Path,
+    label: &str,
+    raw: &str,
+) -> Result<(), String> {
+    let mut probe = candidate.to_path_buf();
+    loop {
+        if let Ok(canon) = fs::canonicalize(&probe) {
+            if !canon.starts_with(canon_root) {
+                return Err(format!(
+                    "{label} `{raw}` resolves via symlink outside the allowed root {}: {}",
+                    canon_root.display(),
+                    canon.display()
+                ));
+            }
+            return Ok(());
+        }
+        if !probe.pop() {
+            return Err(format!(
+                "{label} `{raw}` escapes the allowed root {}",
+                canon_root.display()
+            ));
+        }
     }
 }
 
@@ -551,7 +653,7 @@ fn resolve_inherited_edition(
     // consulted: a missing/unreadable target or one without
     // [workspace.package].edition is a hard error.
     if let Some(workspace_rel) = package.get("workspace").and_then(toml::Value::as_str) {
-        let manifest_path = package_workspace_manifest(root, workspace_rel);
+        let manifest_path = package_workspace_manifest(root, workspace_rel)?;
         let edition = read_workspace_package_edition(&manifest_path)?.ok_or_else(|| {
             format!(
                 "cannot resolve edition for package at {}: [package] workspace = {workspace_rel:?} \
@@ -852,15 +954,66 @@ pub fn discover_crate_root_paths(root: &Path) -> Result<Vec<PathBuf>, String> {
         .collect())
 }
 
-/// Resolve an explicit manifest-relative target path. Paths are taken
-/// verbatim relative to the manifest directory; absolute paths pass through.
-fn resolve_manifest_relative(manifest_dir: &Path, rel: &str) -> PathBuf {
-    let candidate = PathBuf::from(rel);
-    if candidate.is_absolute() {
-        candidate
-    } else {
-        manifest_dir.join(candidate)
+/// Resolve an explicit manifest-relative target path (`[lib].path` /
+/// `[[bin]].path`). Rejects absolute paths, `..` traversal, symlink escapes
+/// outside the crate root, and targets that do not resolve to a regular file
+/// inside the crate root (GT-1).
+fn resolve_manifest_relative(manifest_dir: &Path, rel: &str) -> Result<PathBuf, String> {
+    if rel.is_empty() {
+        return Err("explicit Cargo target path must not be empty".to_string());
     }
+    let candidate = Path::new(rel);
+    if candidate.is_absolute() {
+        return Err(format!(
+            "explicit Cargo target path `{rel}` must not be absolute"
+        ));
+    }
+    if candidate.components().any(|component| {
+        matches!(
+            component,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    }) {
+        return Err(format!(
+            "explicit Cargo target path `{rel}` must not contain `..` traversal"
+        ));
+    }
+    let root_abs = normalize_lexical(manifest_dir);
+    let canon_root = fs::canonicalize(&root_abs).map_err(|err| {
+        format!(
+            "cannot canonicalize crate root {} for explicit target `{rel}`: {err}",
+            manifest_dir.display()
+        )
+    })?;
+    let joined = normalize_lexical(&root_abs.join(candidate));
+    if !joined.starts_with(&root_abs) {
+        return Err(format!(
+            "explicit Cargo target path `{rel}` escapes the crate root {}",
+            manifest_dir.display()
+        ));
+    }
+    ensure_within_root(&canon_root, &joined, "explicit Cargo target path", rel)?;
+    let canon_target = fs::canonicalize(&joined).map_err(|err| {
+        format!(
+            "explicit Cargo target path `{rel}` in {} does not resolve to a regular file: {err}",
+            manifest_dir.display()
+        )
+    })?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err(format!(
+            "explicit Cargo target path `{rel}` resolves via symlink outside the crate root {}",
+            manifest_dir.display()
+        ));
+    }
+    let meta = fs::metadata(&canon_target)
+        .map_err(|err| format!("cannot stat explicit Cargo target path `{rel}`: {err}"))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "explicit Cargo target path `{rel}` in {} is not a regular file",
+            manifest_dir.display()
+        ));
+    }
+    Ok(joined)
 }
 
 /// Determine whether an explicitly named `.rs` file is a crate root of the
@@ -989,8 +1142,25 @@ fn classify_ancestor_manifest(file: &Path) -> Result<Option<bool>, String> {
     while let Some(current) = dir {
         let manifest = current.join("Cargo.toml");
         if manifest.is_file() {
-            let targets = discover_crate_targets(&current)?;
-            return Ok(Some(file_matches_resolved_target(file, &targets)));
+            // GT-2: a stray non-package `Cargo.toml` (for example a decoy
+            // planted at `crates/new/src/Cargo.toml`) is not a crate manifest
+            // and must not downgrade a real crate-root file to Submodule mode.
+            // Skip it and continue the ancestor walk.
+            let text = fs::read_to_string(&manifest)
+                .map_err(|err| format!("cannot read manifest {}: {err}", manifest.display()))?;
+            let value = toml::from_str::<toml::Value>(&text).map_err(|err| {
+                format!(
+                    "failed to parse Cargo manifest {}: {err}",
+                    manifest.display()
+                )
+            })?;
+            let has_package = value
+                .as_table()
+                .is_some_and(|table| table.get("package").is_some_and(toml::Value::is_table));
+            if has_package {
+                let targets = discover_crate_targets(&current)?;
+                return Ok(Some(file_matches_resolved_target(file, &targets)));
+            }
         }
         dir = current.parent().map(Path::to_path_buf);
     }
@@ -2751,6 +2921,121 @@ mod tests {
             explicit_file_is_crate_root(&demo.join("src/bin/tool.rs"))
                 .expect("real spelling classification"),
             "demo/src/bin/tool.rs is a crate root"
+        );
+    }
+
+    #[test]
+    fn gt1_explicit_target_paths_reject_escape_and_non_regular_targets() {
+        let tmp = TempDir::new("gt1-explicit-escape");
+        let root = tmp.path();
+        let crate_dir = root.join("demo");
+        write(&crate_dir, "src/lib.rs", b"pub fn x() {}\n");
+        write(root, "outside.rs", b"fn main() {}\n");
+        write(&crate_dir, "src/real.rs", b"pub fn r() {}\n");
+        fs::create_dir_all(crate_dir.join("src/dir_target")).expect("dir target");
+
+        let cases: &[(&str, &str)] = &[
+            (
+                "[package]\nname=\"demo\"\nversion=\"0.1.0\"\n[lib]\npath=\"../outside.rs\"\n",
+                "traversal",
+            ),
+            (
+                "[package]\nname=\"demo\"\nversion=\"0.1.0\"\n[lib]\npath=\"/etc/passwd\"\n",
+                "must not be absolute",
+            ),
+            (
+                "[package]\nname=\"demo\"\nversion=\"0.1.0\"\n[lib]\npath=\"src/missing.rs\"\n",
+                "does not resolve to a regular file",
+            ),
+            (
+                "[package]\nname=\"demo\"\nversion=\"0.1.0\"\n[lib]\npath=\"src/dir_target\"\n",
+                "not a regular file",
+            ),
+            (
+                "[package]\nname=\"demo\"\nversion=\"0.1.0\"\n[[bin]]\nname=\"b\"\npath=\"../outside.rs\"\n",
+                "traversal",
+            ),
+        ];
+        for (toml, needle) in cases {
+            write(&crate_dir, "Cargo.toml", toml.as_bytes());
+            let err = discover_crate_targets(&crate_dir)
+                .expect_err(&format!("manifest must be rejected: {toml}"));
+            assert!(
+                err.contains(needle),
+                "expected `{needle}` in error for {toml}: {err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gt1_symlink_escape_in_explicit_target_and_workspace_pointer_rejected() {
+        let tmp = TempDir::new("gt1-symlink");
+        let root = tmp.path();
+        let crate_dir = root.join("crate");
+        write(root, "outside.rs", b"pub fn out() {}\n");
+        write(&crate_dir, "src/lib.rs", b"pub fn x() {}\n");
+        fs::create_dir_all(crate_dir.join("src")).expect("src dir");
+        symlink(root.join("outside.rs"), crate_dir.join("src/link.rs"))
+            .expect("explicit symlink escape");
+        write(
+            &crate_dir,
+            "Cargo.toml",
+            b"[package]\nname=\"demo\"\nversion=\"0.1.0\"\n[lib]\npath=\"src/link.rs\"\n",
+        );
+        let err = discover_crate_targets(&crate_dir)
+            .expect_err("symlinked explicit target escaping crate root must be rejected");
+        assert!(
+            err.contains("symlink") || err.contains("outside"),
+            "symlink escape diagnostic: {err}"
+        );
+
+        // Workspace pointer: absolute, escaping `../../`, and symlink escape.
+        write(
+            &crate_dir,
+            "Cargo.toml",
+            b"[package]\nname=\"demo\"\nversion=\"0.1.0\"\nedition.workspace = true\nworkspace = \"/tmp/evil-ws\"\nautobins = false\n\n[[bin]]\nname = \"demo\"\n",
+        );
+        write(&crate_dir, "src/main.rs", b"fn main() {}\n");
+        let err = discover_crate_targets(&crate_dir).expect_err("absolute pointer rejected");
+        assert!(err.contains("relative path"), "absolute pointer: {err}");
+
+        write(
+            &crate_dir,
+            "Cargo.toml",
+            b"[package]\nname=\"demo\"\nversion=\"0.1.0\"\nedition.workspace = true\nworkspace = \"../../evil-ws\"\nautobins = false\n\n[[bin]]\nname = \"demo\"\n",
+        );
+        let err = discover_crate_targets(&crate_dir).expect_err("escape pointer rejected");
+        assert!(err.contains("escapes"), "escaping pointer: {err}");
+
+        let outside_ws = TempDir::new("gt1-outside-ws");
+        write(
+            outside_ws.path(),
+            "evil/Cargo.toml",
+            b"[workspace]\nmembers=[]\n\n[workspace.package]\nedition=\"2024\"\n",
+        );
+        symlink(outside_ws.path().join("evil"), root.join("evil-link")).expect("pointer symlink");
+        write(
+            &crate_dir,
+            "Cargo.toml",
+            b"[package]\nname=\"demo\"\nversion=\"0.1.0\"\nedition.workspace = true\nworkspace = \"../evil-link\"\nautobins = false\n\n[[bin]]\nname = \"demo\"\n",
+        );
+        let err = discover_crate_targets(&crate_dir).expect_err("symlink pointer rejected");
+        assert!(err.contains("symlink"), "symlink pointer: {err}");
+    }
+
+    #[test]
+    fn gt2_non_package_decoy_manifest_in_src_does_not_downgrade_lib_root() {
+        let tmp = TempDir::new("gt2-decoy");
+        let crate_dir = tmp.path().join("new");
+        write(&crate_dir, "Cargo.toml", DEMO_PKG_TOML);
+        write(&crate_dir, "src/lib.rs", b"pub fn x() {}\n");
+        // Decoy manifest inside src/ without [package].
+        write(&crate_dir, "src/Cargo.toml", b"[workspace]\nmembers = []\n");
+        assert!(
+            explicit_file_is_crate_root(&crate_dir.join("src/lib.rs"))
+                .expect("classification succeeds"),
+            "decoy non-package manifest must be skipped, real package still claims lib.rs"
         );
     }
 }

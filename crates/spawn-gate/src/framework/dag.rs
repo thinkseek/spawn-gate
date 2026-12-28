@@ -1055,7 +1055,7 @@ fn resolve_action(
                 true,
             );
             Ok(ResolvedAction {
-                fingerprint: format!("scenario:{path}:{}", &sealed.sha256[..16]),
+                fingerprint: format!("scenario:{path}:{}", sealed.sha256),
                 http_judge: false,
                 builtin: None,
                 launch: Some(launch),
@@ -1097,7 +1097,7 @@ fn resolve_action(
                         fingerprint: format!(
                             "plugin-{}-{plugin}:{}:{}",
                             loaded.kind.as_wire(),
-                            &sha[..16],
+                            sha,
                             serde_json::to_string(args).unwrap_or_default()
                         ),
                         http_judge: false,
@@ -2787,5 +2787,91 @@ mod tests {
         assert_eq!(digest, sha256_hex(b"cache-me"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod audit47_dag_tests {
+    use super::*;
+    use crate::framework::ir::StageActionIr;
+    use crate::framework::{Concurrency, StageKind};
+    use std::fs;
+
+    fn scenario_stage(path: &str) -> StageDefIr {
+        StageDefIr {
+            id: "s1".to_string(),
+            kind: StageKind::Scenario,
+            depends_on: Vec::new(),
+            when_changed: Vec::new(),
+            sandbox: SandboxLevel::None,
+            timeout_s: 10,
+            concurrency: Concurrency::Serial,
+            cache_inputs: Vec::new(),
+            env: BTreeMap::new(),
+            action: StageActionIr::Scenario {
+                path: path.to_string(),
+            },
+            policy: Vec::new(),
+            paired_ab: None,
+        }
+    }
+
+    #[test]
+    fn gt13_scenario_fingerprint_uses_full_sha256() {
+        let path = audit47_tmp("gt13-scn");
+        fs::create_dir_all(&path).unwrap();
+        let snapshot = path.join("snap.sh");
+        fs::write(&snapshot, b"#!/bin/sh\n").unwrap();
+        let sha_a = format!("{}0000000000000000", "a".repeat(48));
+        let sha_b = format!("{}0000000000000000", "b".repeat(48));
+        assert_eq!(sha_a.len(), 64);
+        let registry = PluginRegistry::empty();
+        let mut seals = BTreeMap::new();
+        seals.insert(
+            "s1".to_string(),
+            Ok(SealedScript {
+                snapshot_path: snapshot.clone(),
+                logical_path: path.join("scenario.sh"),
+                sha256: sha_a.clone(),
+                dev: 0,
+                ino: 0,
+                sh_flags: None,
+            }),
+        );
+        let action_a = resolve_action(&scenario_stage("scenario.sh"), &path, &registry, &seals)
+            .expect("resolves");
+        seals.insert(
+            "s1".to_string(),
+            Ok(SealedScript {
+                snapshot_path: snapshot,
+                logical_path: path.join("scenario.sh"),
+                sha256: sha_b,
+                dev: 0,
+                ino: 0,
+                sh_flags: None,
+            }),
+        );
+        let action_b = resolve_action(&scenario_stage("scenario.sh"), &path, &registry, &seals)
+            .expect("resolves");
+        assert!(
+            action_a.fingerprint.contains(&sha_a),
+            "fingerprint must include full 64-char SHA: {}",
+            action_a.fingerprint
+        );
+        assert_ne!(action_a.fingerprint, action_b.fingerprint);
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    fn audit47_tmp(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "spawn-gate-audit47-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
     }
 }
