@@ -14,6 +14,7 @@
 //! ecosystem. Speedups are carried as integer basis points where `10_000 bps
 //! == 1.0x` (so `1.05x == 10_500 bps`).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -23,6 +24,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use super::dag::rule_matches_path;
+use super::ir::SandboxLevel;
+use super::plugin::{StageExecRequest, StageExecutor, SubprocessStageExecutor};
 
 // ---------------------------------------------------------------------------
 // Closed wire ADTs
@@ -607,22 +610,55 @@ impl AbViolation {
     }
 }
 
-/// Run a git command capturing output; spawn failures are hard errors.
-struct GitOutput {
-    success: bool,
-    stdout: String,
-    stderr: String,
+/// Inherited git environment variables that must never leak into the gate's
+/// git subprocesses: an operator/candidate `GIT_DIR`, work tree, index file,
+/// or attribute source could redirect diffs or hide production LOC.
+const SCRUBBED_GIT_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_ATTR_SOURCE",
+];
+
+/// Build a `git` command in `workspace` with inherited git-redirect variables
+/// scrubbed. The consolidated helper for every git subprocess in the A/B and
+/// verify paths.
+pub(crate) fn git_command(workspace: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    command.current_dir(workspace).args(args);
+    for var in SCRUBBED_GIT_ENV {
+        command.env_remove(var);
+    }
+    command.env("GIT_PAGER", "cat").env("PAGER", "cat");
+    command
 }
 
-fn git_raw_output(workspace: &Path, args: &[&str]) -> Result<Output, String> {
-    Command::new("git")
-        .current_dir(workspace)
-        .args(args)
+/// Run a git command capturing output; spawn failures are hard errors.
+pub(crate) struct GitOutput {
+    pub(crate) success: bool,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+}
+
+pub(crate) fn git_raw_output_with_env(
+    workspace: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> Result<Output, String> {
+    let mut command = git_command(workspace, args);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command
         .output()
         .map_err(|err| format!("failed to run git {}: {err}", args.join(" ")))
 }
 
-fn git_capture(workspace: &Path, args: &[&str]) -> Result<GitOutput, String> {
+pub(crate) fn git_raw_output(workspace: &Path, args: &[&str]) -> Result<Output, String> {
+    git_raw_output_with_env(workspace, args, &[])
+}
+
+pub(crate) fn git_capture(workspace: &Path, args: &[&str]) -> Result<GitOutput, String> {
     let output = git_raw_output(workspace, args)?;
     Ok(GitOutput {
         success: output.status.success(),
@@ -681,11 +717,202 @@ fn count_text_lines(bytes: &[u8]) -> u64 {
     }
 }
 
+/// Whether `path` is classified as non-production by `cfg.non_prod_globs`.
+fn is_non_prod_path(cfg: &AbPolicyConfig, path: &str) -> bool {
+    cfg.non_prod_globs
+        .iter()
+        .any(|pattern| rule_matches_path(pattern, path))
+}
+
+/// Extensions git normally treats as binary; genuine binary assets are not
+/// counted as production LOC when numstat reports `- -`.
+fn is_known_binary_extension(path: &str) -> bool {
+    let Some((_, ext)) = path.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "ico"
+            | "bmp"
+            | "pdf"
+            | "zip"
+            | "gz"
+            | "bz2"
+            | "xz"
+            | "zst"
+            | "tar"
+            | "7z"
+            | "rar"
+            | "wasm"
+            | "so"
+            | "a"
+            | "o"
+            | "bin"
+            | "exe"
+            | "dll"
+            | "dylib"
+            | "class"
+            | "jar"
+            | "mp3"
+            | "mp4"
+            | "mov"
+            | "wav"
+            | "ogg"
+            | "woff"
+            | "woff2"
+            | "ttf"
+            | "otf"
+            | "eot"
+            | "p12"
+            | "der"
+            | "pfx"
+    )
+}
+
+/// Read a blob at `<merge_base>:<path>` from git; `None` when absent or not a
+/// blob (for example a gitlink/submodule).
+fn read_base_blob(
+    workspace: &Path,
+    merge_base: &str,
+    path: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    let spec = format!("{merge_base}:{path}");
+    let out = git_raw_output(workspace, &["cat-file", "blob", &spec])?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    Ok(Some(out.stdout))
+}
+
+/// Detect production blobs deleted/replaced while the same content (or a
+/// renamed variant) lands under a `non_prod_globs` path. Such a move must not
+/// grant negative production LOC credit that launders new production bloat.
+#[allow(clippy::too_many_lines)]
+fn collect_moved_out_prod_paths(
+    workspace: &Path,
+    merge_base: &str,
+    cfg: &AbPolicyConfig,
+) -> Result<BTreeSet<String>, String> {
+    let mut moved_out = BTreeSet::new();
+    let rename = git_raw_output_with_env(
+        workspace,
+        &[
+            "diff",
+            "--find-renames",
+            "--name-status",
+            "-z",
+            merge_base,
+            "--",
+        ],
+        &[("GIT_ATTR_SOURCE", merge_base)],
+    )?;
+    if !rename.status.success() {
+        return Err(format!(
+            "git diff --find-renames {merge_base} failed: {}",
+            String::from_utf8_lossy(&rename.stderr).trim()
+        ));
+    }
+    let tokens: Vec<&[u8]> = rename
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|token| !token.is_empty())
+        .collect();
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let status = String::from_utf8_lossy(tokens[idx]);
+        if status.starts_with('R') || status.starts_with('C') {
+            if idx + 2 >= tokens.len() {
+                break;
+            }
+            let old_path = String::from_utf8_lossy(tokens[idx + 1]).into_owned();
+            let new_path = String::from_utf8_lossy(tokens[idx + 2]).into_owned();
+            if status.starts_with('R')
+                && !is_non_prod_path(cfg, &old_path)
+                && is_non_prod_path(cfg, &new_path)
+            {
+                moved_out.insert(old_path);
+            }
+            idx += 3;
+        } else {
+            if idx + 1 >= tokens.len() {
+                break;
+            }
+            idx += 2;
+        }
+    }
+
+    // Exact-content moves/copies caught via raw blob OIDs as a fallback when
+    // rename similarity detection is unavailable or below threshold.
+    let raw = git_raw_output_with_env(
+        workspace,
+        &["diff", "--raw", "--no-renames", "-z", merge_base, "--"],
+        &[("GIT_ATTR_SOURCE", merge_base)],
+    )?;
+    if !raw.status.success() {
+        return Err(format!(
+            "git diff --raw {merge_base} failed: {}",
+            String::from_utf8_lossy(&raw.stderr).trim()
+        ));
+    }
+    let mut tokens = raw
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|token| !token.is_empty());
+    let mut deleted_by_blob: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut added_non_prod_blobs: BTreeSet<String> = BTreeSet::new();
+    while let Some(header) = tokens.next() {
+        let Some(path_bytes) = tokens.next() else {
+            break;
+        };
+        let header_str = String::from_utf8_lossy(header);
+        let Some(rest) = header_str.strip_prefix(':') else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let _old_mode = parts.next();
+        let _new_mode = parts.next();
+        let Some(old_sha) = parts.next() else {
+            continue;
+        };
+        let Some(new_sha) = parts.next() else {
+            continue;
+        };
+        let Some(status) = parts.next() else {
+            continue;
+        };
+        let path = String::from_utf8_lossy(path_bytes).into_owned();
+        let is_zero = |sha: &str| sha.bytes().all(|byte| byte == b'0');
+        let non_prod = is_non_prod_path(cfg, &path);
+        if status.starts_with('D') && !is_zero(old_sha) && !non_prod {
+            deleted_by_blob
+                .entry(old_sha.to_string())
+                .or_default()
+                .push(path);
+        }
+        if status.starts_with('A') && !is_zero(new_sha) && non_prod {
+            added_non_prod_blobs.insert(new_sha.to_string());
+        }
+    }
+    for (sha, paths) in deleted_by_blob {
+        if added_non_prod_blobs.contains(&sha) {
+            moved_out.extend(paths);
+        }
+    }
+    Ok(moved_out)
+}
+
 /// Compute the production/test LOC split against the merge base of
 /// `<git_base>` and `HEAD`, plus untracked non-ignored files in the working
 /// tree. Uses `--no-renames` and NUL-delimited numstat output so renames and
 /// quoted paths cannot hide production locally or dodge `non_prod_globs`.
-#[allow(clippy::cast_possible_wrap)]
+/// Diff attributes are anchored to the merge base (`GIT_ATTR_SOURCE`) and any
+/// binary-suppressed text rows are line-counted instead of silently skipped.
+#[allow(clippy::cast_possible_wrap, clippy::too_many_lines)]
 pub fn compute_diff_stats(
     workspace: &Path,
     git_base: &str,
@@ -693,9 +920,11 @@ pub fn compute_diff_stats(
 ) -> Result<DiffStats, String> {
     validate_git_ref(git_base)?;
     let merge_base = resolve_merge_base(workspace, git_base)?;
-    let out = git_raw_output(
+    let moved_out_prod = collect_moved_out_prod_paths(workspace, &merge_base, cfg)?;
+    let out = git_raw_output_with_env(
         workspace,
         &["diff", "--no-renames", "--numstat", "-z", &merge_base, "--"],
+        &[("GIT_ATTR_SOURCE", merge_base.as_str())],
     )?;
     if !out.status.success() {
         return Err(format!(
@@ -711,6 +940,7 @@ pub fn compute_diff_stats(
     let mut prod_del = 0u64;
     let mut test_ins = 0u64;
     let mut test_del = 0u64;
+    let mut binary_rows: Vec<String> = Vec::new();
 
     for record in out.stdout.split(|byte| *byte == 0) {
         if record.is_empty() {
@@ -721,25 +951,70 @@ pub fn compute_diff_stats(
         let del_bytes = fields.next().unwrap_or(b"");
         let path_bytes = fields.next().unwrap_or(b"");
         files_changed += 1;
+        let path = String::from_utf8_lossy(path_bytes).into_owned();
         let (Ok(add_s), Ok(del_s)) = (
             std::str::from_utf8(add_bytes),
             std::str::from_utf8(del_bytes),
         ) else {
+            binary_rows.push(path);
             continue;
         };
-        // Binary / submodule numstat rows use `-` for both counts.
+        // Binary / attribute-suppressed / submodule numstat rows use `-`.
         let (Ok(add), Ok(del)) = (add_s.parse::<u64>(), del_s.parse::<u64>()) else {
+            binary_rows.push(path);
             continue;
         };
         insertions += add;
         deletions += del;
-        let path = String::from_utf8_lossy(path_bytes);
-        let non_prod = cfg
-            .non_prod_globs
-            .iter()
-            .any(|pattern| rule_matches_path(pattern, &path));
-        if non_prod {
+        if is_non_prod_path(cfg, &path) {
             test_ins += add;
+            test_del += del;
+        } else if moved_out_prod.contains(&path) {
+            // Production blob moved into a non-prod glob: no prod_del credit.
+            test_del += del;
+        } else {
+            prod_ins += add;
+            prod_del += del;
+        }
+    }
+
+    // A `- -` numstat row can hide text LOC via `.gitattributes binary` or a
+    // base attribute override. Fall back to line-counting non-binary files;
+    // genuinely binary content (NUL byte under a binary extension) is
+    // skipped, while text content is counted even when an attribute says
+    // "binary" so suppression can never hide production LOC.
+    for path in binary_rows {
+        let working_path = workspace.join(&path);
+        let working_bytes = match fs::symlink_metadata(&working_path) {
+            Ok(metadata) if metadata.is_file() => Some(
+                fs::read(&working_path)
+                    .map_err(|err| format!("read changed path `{path}`: {err}"))?,
+            ),
+            Ok(_) => continue, // directory/submodule/symlink: not a text file
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(format!("stat changed path `{path}`: {err}")),
+        };
+        let base_bytes = read_base_blob(workspace, &merge_base, &path)?;
+        if working_bytes.is_none() && base_bytes.is_none() {
+            continue;
+        }
+        let looks_binary = working_bytes
+            .as_deref()
+            .is_some_and(|bytes| bytes.contains(&0))
+            || base_bytes
+                .as_deref()
+                .is_some_and(|bytes| bytes.contains(&0));
+        if is_known_binary_extension(&path) && looks_binary {
+            continue;
+        }
+        let add = working_bytes.as_deref().map_or(0, count_text_lines);
+        let del = base_bytes.as_deref().map_or(0, count_text_lines);
+        insertions += add;
+        deletions += del;
+        if is_non_prod_path(cfg, &path) {
+            test_ins += add;
+            test_del += del;
+        } else if moved_out_prod.contains(&path) {
             test_del += del;
         } else {
             prod_ins += add;
@@ -947,12 +1222,11 @@ fn classify_ab_policy_auto(
         }
     }
 
-    // An entirely fix(/docs(-prefixed commit set opts out of the path branch.
-    let all_exempt = !lowered.is_empty() && lowered.iter().all(|s| is_exempt_subject(s));
-    if !all_exempt
-        && changed_paths
-            .iter()
-            .any(|path| cfg.paired_paths.iter().any(|g| rule_matches_path(g, path)))
+    // A `fix(`/`docs(` subject never exempts a change that touches a
+    // configured paired_paths glob: the path contract is unconditional.
+    if changed_paths
+        .iter()
+        .any(|path| cfg.paired_paths.iter().any(|g| rule_matches_path(g, path)))
     {
         return AbPolicy::PairedAbRequired {
             reason: AbReason::PolicyOrHotPathRefactor {},
@@ -1093,7 +1367,17 @@ impl WorktreeGuard {
             .map_or(0, |d| d.as_nanos());
         let parent =
             std::env::temp_dir().join(format!("spawn-ab-wt-{}-{seq}-{nanos}", std::process::id()));
-        fs::create_dir_all(&parent)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder
+                .create(&parent)
+                .map_err(|e| format!("create worktree parent {}: {e}", parent.display()))?;
+        }
+        #[cfg(not(unix))]
+        fs::create_dir(&parent)
             .map_err(|e| format!("create worktree parent {}: {e}", parent.display()))?;
         let worktree = parent.join("base");
         let out = git_capture(
@@ -1127,21 +1411,15 @@ impl WorktreeGuard {
 
 impl Drop for WorktreeGuard {
     fn drop(&mut self) {
-        let _ = Command::new("git")
-            .current_dir(&self.workspace)
-            .args([
-                "worktree",
-                "remove",
-                "--force",
-                &self.worktree.display().to_string(),
-            ])
-            .status();
+        let worktree = self.worktree.display().to_string();
+        let _ = git_command(
+            &self.workspace,
+            &["worktree", "remove", "--force", &worktree],
+        )
+        .status();
         let _ = fs::remove_dir_all(&self.worktree);
         let _ = fs::remove_dir_all(&self.parent);
-        let _ = Command::new("git")
-            .current_dir(&self.workspace)
-            .args(["worktree", "prune"])
-            .status();
+        let _ = git_command(&self.workspace, &["worktree", "prune"]).status();
     }
 }
 
@@ -1218,6 +1496,12 @@ pub struct PairedAbRequest<'a> {
     pub prod_net_loc: i64,
     /// Classified policy (drives the low-ROI gate).
     pub policy: AbPolicy,
+    /// Required sandbox level for the benchmark stage.
+    pub sandbox: SandboxLevel,
+    /// Per-stage timeout in seconds.
+    pub timeout_s: u64,
+    /// Operator home used by sandbox path validation/shielding.
+    pub host_home: &'a Path,
 }
 
 /// One timed subprocess invocation.
@@ -1227,22 +1511,32 @@ struct RunOutcome {
     detail: String,
 }
 
-#[allow(clippy::cast_possible_truncation)]
-fn run_argv_once(argv: &[String], cwd: &Path) -> RunOutcome {
+fn run_argv_once(
+    executor: &SubprocessStageExecutor,
+    argv: &[String],
+    cwd: &Path,
+    sandbox: SandboxLevel,
+    timeout_s: u64,
+) -> RunOutcome {
     let started = Instant::now();
-    let result = Command::new(&argv[0])
-        .args(&argv[1..])
-        .current_dir(cwd)
-        .output();
-    let ms = started.elapsed().as_millis() as u64;
-    match result {
-        Ok(output) => {
-            let ok = output.status.success();
+    let request = StageExecRequest {
+        argv: argv.to_vec(),
+        work_dir: cwd.to_path_buf(),
+        env: BTreeMap::new(),
+        timeout_s: timeout_s.max(1),
+        sandbox,
+        ro_binds: Vec::new(),
+        pre_spawn_verify: None,
+    };
+    match executor.execute(&request) {
+        Ok(result) => {
+            let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let ok = result.exit_code == 0 && !result.timed_out && !result.host_fault;
             let detail = if ok {
                 String::new()
             } else {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = result.stderr;
+                let stdout = result.stdout;
                 let tail: String = stderr
                     .trim()
                     .chars()
@@ -1252,9 +1546,15 @@ fn run_argv_once(argv: &[String], cwd: &Path) -> RunOutcome {
                     .iter()
                     .rev()
                     .collect();
+                let status = if result.timed_out {
+                    format!("timed out after {}s", timeout_s.max(1))
+                } else if result.host_fault {
+                    format!("host fault (exit {})", result.exit_code)
+                } else {
+                    format!("exit {}", result.exit_code)
+                };
                 format!(
-                    "exit {:?}: {tail}{}",
-                    output.status.code(),
+                    "{status}: {tail}{}",
                     if stdout.trim().is_empty() {
                         String::new()
                     } else {
@@ -1268,7 +1568,7 @@ fn run_argv_once(argv: &[String], cwd: &Path) -> RunOutcome {
             RunOutcome { ms, ok, detail }
         }
         Err(err) => RunOutcome {
-            ms,
+            ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             ok: false,
             detail: format!("spawn failed: {err}"),
         },
@@ -1289,6 +1589,8 @@ pub fn run_paired_ab_stage(req: &PairedAbRequest<'_>) -> Result<PairedAbResult, 
     let guard = WorktreeGuard::create(req.workspace, req.base_ref)?;
     let base_dir = guard.path().to_path_buf();
     let cand_dir = req.workspace.to_path_buf();
+    let executor =
+        SubprocessStageExecutor::new(super::resolve_bwrap_program(), req.host_home.to_path_buf());
 
     let mut command_failed = false;
     let mut command_detail: Option<String> = None;
@@ -1305,9 +1607,9 @@ pub fn run_paired_ab_stage(req: &PairedAbRequest<'_>) -> Result<PairedAbResult, 
 
     // Discarded warm-up pairs.
     for _ in 0..req.cfg.warmup {
-        let a = run_argv_once(req.cmd, &base_dir);
+        let a = run_argv_once(&executor, req.cmd, &base_dir, req.sandbox, req.timeout_s);
         note_failure("base-warmup", &a);
-        let b = run_argv_once(req.cmd, &cand_dir);
+        let b = run_argv_once(&executor, req.cmd, &cand_dir, req.sandbox, req.timeout_s);
         note_failure("cand-warmup", &b);
     }
 
@@ -1317,17 +1619,17 @@ pub fn run_paired_ab_stage(req: &PairedAbRequest<'_>) -> Result<PairedAbResult, 
         // Alternate which side leads to neutralize order/drift bias while the
         // rounds remain strictly interleaved (A,B,A,B,... or B,A,B,A,...).
         if round % 2 == 0 {
-            let a = run_argv_once(req.cmd, &base_dir);
+            let a = run_argv_once(&executor, req.cmd, &base_dir, req.sandbox, req.timeout_s);
             note_failure("base", &a);
             base_samples.push(a.ms);
-            let b = run_argv_once(req.cmd, &cand_dir);
+            let b = run_argv_once(&executor, req.cmd, &cand_dir, req.sandbox, req.timeout_s);
             note_failure("cand", &b);
             cand_samples.push(b.ms);
         } else {
-            let b = run_argv_once(req.cmd, &cand_dir);
+            let b = run_argv_once(&executor, req.cmd, &cand_dir, req.sandbox, req.timeout_s);
             note_failure("cand", &b);
             cand_samples.push(b.ms);
-            let a = run_argv_once(req.cmd, &base_dir);
+            let a = run_argv_once(&executor, req.cmd, &base_dir, req.sandbox, req.timeout_s);
             note_failure("base", &a);
             base_samples.push(a.ms);
         }
@@ -1575,15 +1877,28 @@ impl GateStage {
     }
 }
 
-/// Escape pipe characters and newlines for a GFM table cell.
+/// Sanitize a value for a GFM table cell.
+///
+/// All control characters (`< 0x20`, including `\r`/`\n`/`\t`, and `0x7f`)
+/// become spaces so a cell cannot break out of its table row. HTML openers,
+/// code spans, link/image brackets, and table pipes are escaped so untrusted
+/// paths/details cannot inject HTML, headings, code, or Markdown links.
 fn cell(value: &str) -> String {
-    value
-        .replace('|', "\\|")
-        .replace('\n', " ")
-        .trim()
-        .chars()
-        .take(240)
-        .collect()
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\u{00}'..='\u{1f}' | '\u{7f}' => out.push(' '),
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\|"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '`' => out.push_str("&#96;"),
+            '[' => out.push_str("&#91;"),
+            ']' => out.push_str("&#93;"),
+            other => out.push(other),
+        }
+    }
+    out.trim().chars().take(240).collect()
 }
 
 fn gfm_table(headers: &[&str], rows: &[Vec<String>]) -> String {
@@ -2068,7 +2383,9 @@ mod tests {
                 None
             )
             .unwrap(),
-            AbPolicy::DirectVerify {}
+            AbPolicy::PairedAbRequired {
+                reason: AbReason::PolicyOrHotPathRefactor {}
+            }
         );
         assert_eq!(
             classify_ab_policy(&cfg, &["feat: w".into()], &["src/x.rs".into()], None).unwrap(),
@@ -2236,6 +2553,31 @@ mod tests {
         assert!(inherited.meta_paths.contains(&"gate.toml".to_string()));
         assert_eq!(inherited.max_prod_net_loc, Some(100));
         assert!(merge_ab_policy_configs(None, None, Some("gate.toml")).is_none());
+    }
+
+    #[test]
+    fn markdown_cell_sanitizes_controls_html_code_and_links() {
+        let nasty = "a|b\r\n<script>alert(1)</script> [link](http://evil.example) `code`\u{0}\u{1b}\t\u{7f}";
+        let escaped = cell(nasty);
+        assert!(!escaped.contains('\r'), "escaped={escaped:?}");
+        assert!(!escaped.contains('\n'), "escaped={escaped:?}");
+        assert!(!escaped.contains('\t'), "escaped={escaped:?}");
+        assert!(!escaped.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}'));
+        assert!(!escaped.contains('<'), "escaped={escaped:?}");
+        assert!(!escaped.contains('>'), "escaped={escaped:?}");
+        assert!(escaped.contains("&lt;script&gt;"), "escaped={escaped:?}");
+        assert!(escaped.contains("\\|"), "escaped={escaped:?}");
+        assert!(!escaped.contains('`'), "escaped={escaped:?}");
+        assert!(escaped.contains("&#96;code&#96;"), "escaped={escaped:?}");
+        assert!(!escaped.contains("]("), "escaped={escaped:?}");
+        assert!(escaped.contains("&#91;link&#93;"), "escaped={escaped:?}");
+        // A preceding backslash must not neutralize the pipe escape.
+        assert_eq!(
+            cell("a\\|b").matches('\\').count(),
+            3,
+            "escaped={:?}",
+            cell("a\\|b")
+        );
     }
 
     #[test]

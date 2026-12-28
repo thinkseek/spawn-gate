@@ -328,9 +328,11 @@ pub fn merge_trust_floor_strongest(a: &TrustFloorIr, b: &TrustFloorIr) -> TrustF
         .into_iter()
         .collect();
     TrustFloorIr {
-        protected_paths,
+        protected_paths: protected_paths.clone(),
         min_sandbox: std::cmp::max(a.min_sandbox, b.min_sandbox),
-        require_static_audit: a.require_static_audit || b.require_static_audit,
+        require_static_audit: a.require_static_audit
+            || b.require_static_audit
+            || !protected_paths.is_empty(),
         forbid_empty_tests: a.forbid_empty_tests || b.forbid_empty_tests,
         max_timeout_s: std::cmp::min(a.max_timeout_s, b.max_timeout_s),
     }

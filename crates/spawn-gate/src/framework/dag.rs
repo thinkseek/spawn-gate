@@ -500,9 +500,9 @@ pub fn protected_rule_matches(rule: &str, path: &str) -> bool {
 
 /// A static-audit violation with the same wire shape as the legacy checker.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct AuditViolation {
-    reason: String,
-    paths: Vec<String>,
+pub(crate) struct AuditViolation {
+    pub(crate) reason: String,
+    pub(crate) paths: Vec<String>,
 }
 
 /// Run the kernel `static_audit` builtin directly against the effective
@@ -517,7 +517,7 @@ struct AuditViolation {
 /// Returns an error when a candidate changed path is unsafe (traversal,
 /// absolute-root, or control bytes); the builtin turns that into a
 /// fail-closed exit-1 result.
-fn audit_changed_paths(
+pub(crate) fn audit_changed_paths(
     rules: &[String],
     changed: &[String],
 ) -> Result<Option<AuditViolation>, String> {

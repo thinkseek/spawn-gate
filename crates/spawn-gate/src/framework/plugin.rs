@@ -1075,22 +1075,11 @@ pub fn verify_sealed_ref(reference: &SealedRef) -> Result<(), PluginError> {
             });
         }
     }
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 64 * 1024];
     let mut handle = &file;
-    loop {
-        let read = handle
-            .read(&mut buffer)
-            .map_err(|err| PluginError::SnapshotVerify {
-                name: reference.path.display().to_string(),
-                detail: format!("read sealed snapshot: {err}"),
-            })?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    let actual = crate::cache::encode_hex(&hasher.finalize());
+    let actual = sha256_reader(&mut handle).map_err(|err| PluginError::SnapshotVerify {
+        name: reference.path.display().to_string(),
+        detail: format!("hash sealed snapshot: {err}"),
+    })?;
     if actual != reference.sha256 {
         return Err(PluginError::SnapshotVerify {
             name: reference.path.display().to_string(),

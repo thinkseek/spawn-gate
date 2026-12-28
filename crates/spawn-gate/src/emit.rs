@@ -275,7 +275,14 @@ pub(crate) fn write_atomic(
         .map_or(0, |d| d.as_nanos());
     let tmp = dir.join(format!(".{file_name}.tmp-{}-{nanos}", std::process::id()));
     {
-        let mut file = fs::File::create(&tmp)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
         file.write_all(content.as_bytes())?;
         if trailing_newline {
             file.write_all(b"\n")?;

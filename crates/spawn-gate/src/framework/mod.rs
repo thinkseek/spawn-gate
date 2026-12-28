@@ -35,7 +35,7 @@ pub use ab::{
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
 pub use dag::{
     AttemptRecord, PipelineOverall, PipelinePlan, PipelineRunOutcome, PlanPlugin, PlanStage,
@@ -51,8 +51,9 @@ pub use ir::{
 };
 pub use manifest::{
     DEFAULT_STAGE_TIMEOUT_S, MANIFEST_SCHEMA_V1, ManifestCompileOptions, ManifestError,
-    ManifestPolicySnapshot, ManifestTrustMode, compile_manifest, compile_manifest_file,
-    parse_manifest_paired_stage_ids, parse_manifest_policy_snapshot,
+    ManifestPolicySnapshot, ManifestStageContract, ManifestTrustMode, compile_manifest,
+    compile_manifest_file, parse_manifest_paired_stage_ids, parse_manifest_policy_snapshot,
+    parse_manifest_stage_contracts, validate_base_anchored_stage_contracts,
 };
 pub use plugin::{
     LoadedPlugin, PluginError, PluginRegistry, PluginSnapshot, RoBind, ScenarioSnapshotVault,
@@ -69,6 +70,8 @@ pub use trust::{
     is_required_static_audit_stage, merge_trust_floor_strongest, merge_trust_overlay, path_covers,
     qualifying_static_audit_stages, validate_floor_contract, verification_stage_ids,
 };
+
+use ab::git_raw_output;
 
 use crate::emit::write_verdict_atomic;
 
@@ -738,19 +741,9 @@ fn parse_verify_args(args: &[String]) -> Result<VerifyCliOpts, String> {
 /// `git_base` (committed diff `<ref>...HEAD`, unstaged, staged, and untracked
 /// non-ignored files). Fails closed if `<ref>` is invalid or git fails.
 fn collect_git_changed_paths(workspace: &Path, git_base: &str) -> Result<Vec<String>, String> {
-    if git_base.is_empty()
-        || git_base.starts_with('-')
-        || git_base.contains('\0')
-        || git_base.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}')
-    {
-        return Err(format!("invalid --git-base ref `{git_base}`"));
-    }
+    validate_git_ref(git_base).map_err(|_| format!("invalid --git-base ref `{git_base}`"))?;
 
-    let verify = Command::new("git")
-        .current_dir(workspace)
-        .args(["rev-parse", "--verify", "--quiet", git_base])
-        .output()
-        .map_err(|err| format!("failed to run git rev-parse: {err}"))?;
+    let verify = git_raw_output(workspace, &["rev-parse", "--verify", "--quiet", git_base])?;
     if !verify.status.success() {
         return Err(format!(
             "invalid --git-base ref `{git_base}` in {}",
@@ -775,11 +768,7 @@ fn collect_git_changed_paths(workspace: &Path, git_base: &str) -> Result<Vec<Str
 
     let mut paths: BTreeSet<String> = BTreeSet::new();
     for argv in commands {
-        let output = Command::new("git")
-            .current_dir(workspace)
-            .args(argv)
-            .output()
-            .map_err(|err| format!("failed to run git {}: {err}", argv.join(" ")))?;
+        let output = git_raw_output(workspace, argv)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(format!(
@@ -844,6 +833,63 @@ fn manifest_workspace_rel_path(workspace: &Path, manifest: &Path) -> Option<Stri
     }
 }
 
+/// Directly evaluate the effective floor's protected/build/cache-dir rules
+/// against the supplied change list, independent of the candidate stage graph.
+/// Returns `Ok(None)` when no protected paths are configured, no change list
+/// was supplied, or every changed path is clear; `Ok(Some(message))` on a
+/// violation and `Err(message)` on an unsafe changed path.
+fn check_direct_protected_paths(
+    floor: &EffectiveTrustFloor,
+    changed: &[String],
+    changed_provided: bool,
+) -> Result<Option<String>, String> {
+    if !changed_provided || floor.protected_paths.is_empty() {
+        return Ok(None);
+    }
+    match dag::audit_changed_paths(&floor.protected_paths, changed)? {
+        Some(violation) => Ok(Some(format!(
+            "{}: {}",
+            violation.reason,
+            violation.paths.join(" ")
+        ))),
+        None => Ok(None),
+    }
+}
+
+/// Force a passed/cannot-judge outcome to `Rejected` when the direct
+/// protected-path audit found a violation that the stage graph failed to
+/// surface (for example, the candidate bypassed its own audit stage).
+fn enforce_direct_rejection(outcome: &mut PipelineRunOutcome, message: &str) {
+    if outcome.overall == PipelineOverall::Rejected {
+        return;
+    }
+    outcome.overall = PipelineOverall::Rejected;
+    outcome
+        .floor_enforcement
+        .push(format!("direct_protected_audit: {message}"));
+    outcome.counts.total += 1;
+    outcome.counts.rejected += 1;
+    let detail = format!("static_audit: {message}");
+    outcome.stages.push(StageRecord {
+        id: "protected_paths".to_string(),
+        kind: "static_audit".to_string(),
+        status: StageStatus::Rejected,
+        verdict: Some(StageStatus::Rejected.code().to_string()),
+        reason: Some(message.to_string()),
+        reasons: Vec::new(),
+        attempts: Vec::new(),
+        exit_code: Some(1),
+        duration_ms: 0,
+        cache_key: String::new(),
+        matched_changed: Vec::new(),
+        stdout_preview: detail,
+        stderr_preview: String::new(),
+        timed_out: false,
+        metrics: Vec::new(),
+        trust_floor_violation: true,
+    });
+}
+
 /// Load the base ref's `[ab_policy]` and `[trust_floor]` projection from
 /// `<base_sha>:<rel_path>` when that manifest exists on the base ref.
 fn load_base_manifest_snapshot(
@@ -852,19 +898,11 @@ fn load_base_manifest_snapshot(
     rel_path: &str,
 ) -> Result<Option<ManifestPolicySnapshot>, String> {
     let spec = format!("{base_sha}:{rel_path}");
-    let probe = Command::new("git")
-        .current_dir(workspace)
-        .args(["cat-file", "-e", &spec])
-        .output()
-        .map_err(|err| format!("failed to run git cat-file: {err}"))?;
+    let probe = git_raw_output(workspace, &["cat-file", "-e", &spec])?;
     if !probe.status.success() {
         return Ok(None);
     }
-    let out = Command::new("git")
-        .current_dir(workspace)
-        .args(["cat-file", "-p", &spec])
-        .output()
-        .map_err(|err| format!("failed to run git cat-file: {err}"))?;
+    let out = git_raw_output(workspace, &["cat-file", "-p", &spec])?;
     if !out.status.success() {
         return Err(format!(
             "git cat-file -p {spec} failed: {}",
@@ -1053,6 +1091,40 @@ fn emit_ab_outputs(
     Ok(())
 }
 
+/// Emit a minimal well-formed rejected JSON verdict/verdict-out for an early
+/// fail-closed rejection (for example a base-anchored manifest contract
+/// violation) that happens before the pipeline/A-B report is built.
+fn emit_early_rejection(
+    opts: &VerifyCliOpts,
+    name: &str,
+    stage: &str,
+    rule: &str,
+    detail: &str,
+) -> Result<(), String> {
+    if !opts.json && opts.verdict_out.is_none() {
+        return Ok(());
+    }
+    let mut value = rejected_scaffold(name);
+    if let Some(obj) = value.as_object_mut() {
+        let violation = AbViolation::new(stage, rule, "gate.toml", detail, None);
+        obj.insert(
+            "violations".to_string(),
+            serde_json::to_value(vec![violation])
+                .map_err(|err| format!("serialize rejection: {err}"))?,
+        );
+    }
+    let json = serde_json::to_string_pretty(&value)
+        .map_err(|err| format!("serialize rejection: {err}"))?;
+    if opts.json {
+        println!("{json}");
+    }
+    if let Some(verdict_path) = &opts.verdict_out {
+        write_verdict_atomic(verdict_path, &json)
+            .map_err(|err| format!("write --verdict-out {}: {err}", verdict_path.display()))?;
+    }
+    Ok(())
+}
+
 /// Build the canonical [`AbReport`] from the gathered A/B state.
 #[allow(clippy::too_many_arguments)]
 fn build_ab_report(
@@ -1230,6 +1302,7 @@ fn run_ab_phase(
             // a SHA, defense in depth).
             (ctx.base_sha.clone(), ctx.base.clone())
         };
+        let host_home = resolve_host_home();
         let request = PairedAbRequest {
             workspace,
             stage_id: &stage.id,
@@ -1240,6 +1313,9 @@ fn run_ab_phase(
             head_sha: &ctx.head_sha,
             prod_net_loc: ctx.stats.prod_net_loc,
             policy: ctx.policy,
+            sandbox: stage.sandbox,
+            timeout_s: stage.timeout_s,
+            host_home: &host_home,
         };
         match run_paired_ab_stage(&request) {
             Ok(result) => {
@@ -1470,30 +1546,43 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
         .clone()
         .unwrap_or_else(|| workspace.join("gate.toml"));
     let manifest_rel_path = manifest_workspace_rel_path(&workspace, &manifest_path);
+    let manifest_text = match std::fs::read_to_string(&manifest_path) {
+        Ok(text) => text,
+        Err(err) => {
+            eprintln!("verify: read manifest {}: {err}", manifest_path.display());
+            return ExitCode::from(2);
+        }
+    };
     let run_all = matches!(&opts.changed_source, VerifyChangedSource::All);
     let compile_opts =
         ManifestCompileOptions::local_verify(opts.profile.as_deref(), &opts.only, run_all);
-    let ir = match compile_manifest_file(&manifest_path, &compile_opts) {
+    let ir = match compile_manifest(&manifest_text, &compile_opts) {
         Ok(ir) => ir,
-        Err(message) => {
-            eprintln!("verify: {message}");
+        Err(err) => {
+            eprintln!("verify: {err}");
             return ExitCode::from(2);
         }
     };
-    let declared_paired_ids = match std::fs::read_to_string(&manifest_path)
-        .map_err(|err| format!("read manifest {}: {err}", manifest_path.display()))
-        .and_then(|text| parse_manifest_paired_stage_ids(&text).map_err(|err| err.to_string()))
-    {
+    let declared_paired_ids = match parse_manifest_paired_stage_ids(&manifest_text) {
         Ok(ids) => ids,
-        Err(message) => {
-            eprintln!("verify: {message}");
+        Err(err) => {
+            eprintln!("verify: {err}");
             return ExitCode::from(2);
         }
     };
+    let candidate_stage_contracts =
+        match parse_manifest_stage_contracts(&manifest_text, ManifestTrustMode::LocalVerify) {
+            Ok(contracts) => contracts,
+            Err(err) => {
+                eprintln!("verify: {err}");
+                return ExitCode::from(2);
+            }
+        };
 
     // Never trust a candidate-authored gate.toml alone: when --git-base is
-    // given and the manifest exists on the base ref, load its [ab_policy] and
-    // [trust_floor] and enforce the monotonic union against the candidate.
+    // given and the manifest exists on the base ref, load its [ab_policy],
+    // [trust_floor], and stage contracts and enforce the monotonic union /
+    // base-anchored stage contract against the candidate.
     let base_manifest = match (pinned_git_base.as_deref(), manifest_rel_path.as_deref()) {
         (Some(base_sha), Some(rel_path)) => {
             match load_base_manifest_snapshot(&workspace, base_sha, rel_path) {
@@ -1506,6 +1595,25 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
         }
         _ => None,
     };
+    if let Some(base) = &base_manifest
+        && let Err(violations) =
+            validate_base_anchored_stage_contracts(&base.stages, &candidate_stage_contracts)
+    {
+        for violation in &violations {
+            eprintln!("verify: base-anchored stage contract violation: {violation}");
+        }
+        if let Err(message) = emit_early_rejection(
+            &opts,
+            &ir.name,
+            "static_audit",
+            "manifest-stage-contract",
+            &violations.join("; "),
+        ) {
+            eprintln!("verify: {message}");
+            return ExitCode::from(3);
+        }
+        return ExitCode::from(1);
+    }
 
     let platform = match load_platform_floor_or(
         opts.trust_floor.as_deref(),
@@ -1541,7 +1649,33 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
             }
         };
 
+    // Enforce the effective floor's protected paths directly against the
+    // change list, independent of whatever stage graph the candidate declared.
+    let direct_protected_violation =
+        check_direct_protected_paths(&effective.floor, &changed, changed_provided);
+    let direct_protected_violation = match direct_protected_violation {
+        Ok(violation) => violation,
+        Err(message) => {
+            eprintln!("verify: static_audit rejected: {message}");
+            if let Err(err) = emit_early_rejection(
+                &opts,
+                &ir.name,
+                "static_audit",
+                "protected-path-unsafe",
+                &message,
+            ) {
+                eprintln!("verify: {err}");
+                return ExitCode::from(3);
+            }
+            return ExitCode::from(1);
+        }
+    };
+
     if opts.dry_run {
+        if let Some(message) = &direct_protected_violation {
+            eprintln!("verify: static_audit rejected: {message}");
+            return ExitCode::from(1);
+        }
         let plan = match build_plan(&ir, &effective.floor, &changed, changed_provided) {
             Ok(plan) => plan,
             Err(PreflightError::Trust(violation)) => {
@@ -1796,7 +1930,7 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
     };
 
     let executor = SubprocessStageExecutor::new(resolve_bwrap_program(), resolve_host_home());
-    let outcome = run_pipeline(
+    let mut outcome = run_pipeline(
         &pipeline_ir,
         &effective.floor,
         &registry,
@@ -1806,6 +1940,9 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
         &baseline,
         &workspace,
     );
+    if let Some(message) = &direct_protected_violation {
+        enforce_direct_rejection(&mut outcome, message);
+    }
 
     for finding in &outcome.floor_enforcement {
         eprintln!("verify: floor enforcement: {finding}");
