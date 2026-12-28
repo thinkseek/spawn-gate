@@ -53,6 +53,206 @@ pub(crate) fn span_byte_range(source: &str, span: Span) -> Option<(usize, usize)
     }
 }
 
+/// Maximum delimiter nesting depth accepted before handing a Rust source file
+/// to `syn::parse_file`.
+///
+/// `syn`/`proc-macro2` recursively parse nested groups, so an adversarial
+/// source with tens of thousands of nested parentheses aborts the process with
+/// a stack overflow (SIGABRT). A linear byte scan that rejects nesting deeper
+/// than this bound before parsing keeps every audit command fail-closed with a
+/// clean [`CheckKind::ParseError`] diagnostic.
+pub(crate) const MAX_PARSE_DELIMITER_DEPTH: usize = 128;
+
+/// 1-based line and 1-based column of `byte_idx` in `source`.
+fn line_col_at_byte(source: &str, byte_idx: usize) -> (usize, usize) {
+    let before = &source[..byte_idx.min(source.len())];
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+    (line, column)
+}
+
+/// Linear byte-scan delimiter-nesting guard (Audit 67 P1-6).
+///
+/// Tracks `()[]{}` nesting outside line/block comments (nested), ordinary and
+/// byte/C strings, character literals, and raw strings (`r"..."`, `r#"..."#`,
+/// `br#"..."#`, `cr#"..."#`). Returns the 1-based `(line, column)` of the
+/// delimiter whose depth first exceeds [`MAX_PARSE_DELIMITER_DEPTH`].
+#[allow(clippy::too_many_lines)]
+pub(crate) fn delimiter_nesting_exceeded(source: &str) -> Option<(usize, usize)> {
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Line comment.
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Nested block comment.
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut block_depth = 1usize;
+            while i < bytes.len() && block_depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    block_depth += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    block_depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Raw string literal (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`).
+        let raw_r = if b == b'r' {
+            Some(i)
+        } else if (b == b'b' || b == b'c') && i + 1 < bytes.len() && bytes[i + 1] == b'r' {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(r_pos) = raw_r {
+            let mut j = r_pos + 1;
+            let mut hashes = 0usize;
+            while j < bytes.len() && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'"' {
+                j += 1;
+                while j < bytes.len() {
+                    if bytes[j] == b'"' {
+                        let mut k = j + 1;
+                        let mut matched = 0usize;
+                        while matched < hashes && k < bytes.len() && bytes[k] == b'#' {
+                            matched += 1;
+                            k += 1;
+                        }
+                        if matched == hashes {
+                            j = k;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+            // Not a raw string (e.g. raw identifier `r#ident`): advance one.
+            i += 1;
+            continue;
+        }
+        // Ordinary (and byte/C) string literal.
+        if b == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Character literal vs lifetime (`'a` / `'static` / `'_`).
+        if b == b'\'' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                let mut j = i + 1;
+                j += 1; // backslash
+                if j < bytes.len() {
+                    j += 1; // escaped char
+                }
+                while j < bytes.len() {
+                    if bytes[j] == b'\\' {
+                        j = (j + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[j] == b'\'' {
+                        j += 1;
+                        break;
+                    }
+                    j += 1;
+                }
+                i = j;
+            } else if i + 1 < bytes.len() {
+                let rest = &source[i + 1..];
+                let mut chars = rest.chars();
+                if let Some(ch) = chars.next() {
+                    if chars.next() == Some('\'') {
+                        i = i + 1 + ch.len_utf8() + 1;
+                    } else {
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        match b {
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                if depth > MAX_PARSE_DELIMITER_DEPTH {
+                    return Some(line_col_at_byte(source, i));
+                }
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Parse a Rust source file after the delimiter-nesting guard, returning a
+/// [`CheckKind::ParseError`] diagnostic on rejection or a `syn` parse failure.
+///
+/// The delimiter guard is a linear byte scan that rejects `()[]{}` nesting
+/// deeper than [`MAX_PARSE_DELIMITER_DEPTH`] before `syn::parse_file` runs, so
+/// adversarial deeply nested sources fail closed instead of aborting with a
+/// stack overflow.
+#[doc(hidden)]
+pub fn parse_rust_source(path: &str, source: &str) -> Result<syn::File, Diagnostic> {
+    if let Some((line, column)) = delimiter_nesting_exceeded(source) {
+        return Err(Diagnostic::new(
+            path,
+            line,
+            column,
+            Severity::Error,
+            CheckKind::ParseError,
+            format!(
+                "failed to parse Rust file: delimiter nesting exceeds limit {MAX_PARSE_DELIMITER_DEPTH}"
+            ),
+        ));
+    }
+    syn::parse_file(source).map_err(|err| {
+        let start = err.span().start();
+        Diagnostic::new(
+            path,
+            start.line,
+            start.column + 1,
+            Severity::Error,
+            CheckKind::ParseError,
+            format!("failed to parse Rust file: {err}"),
+        )
+    })
+}
+
 /// Severity of a static check finding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

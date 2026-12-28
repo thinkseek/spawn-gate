@@ -1132,13 +1132,19 @@ pub fn explicit_file_is_crate_root(file: &Path) -> Result<bool, String> {
     Ok(is_legacy_root)
 }
 
-/// Walk upward from `file`'s parent directory to the nearest `Cargo.toml`,
-/// resolve that package's Cargo targets, and report whether `file` is one of
-/// them. Returns `Ok(None)` when no `Cargo.toml` exists anywhere on the
-/// ancestry; `Ok(Some(is_root))` carries the membership verdict. Target
-/// discovery errors propagate so the caller fails closed (CLI exit 2).
+/// Walk ALL ancestor directories from `file`'s parent upward, resolve each
+/// `[package]` manifest's Cargo targets, and report whether `file` is one of
+/// them. Returns `Ok(Some(true))` as soon as ANY ancestor package claims
+/// `file`; returns `Ok(Some(false))` only after the full walk when at least
+/// one `[package]` manifest was seen and none claimed `file`; `Ok(None)` when
+/// no package manifest exists anywhere on the ancestry. Non-package manifests
+/// are skipped (`GT-2`), and a decoy `[package]` manifest planted inside
+/// `src/` cannot downgrade the real crate-root file (`Audit 67 P1-5`) because
+/// the walk continues to outer package manifests. Target discovery errors
+/// propagate so the caller fails closed (CLI exit 2).
 fn classify_ancestor_manifest(file: &Path) -> Result<Option<bool>, String> {
     let mut dir = file.parent().map(Path::to_path_buf);
+    let mut saw_package = false;
     while let Some(current) = dir {
         let manifest = current.join("Cargo.toml");
         if manifest.is_file() {
@@ -1158,13 +1164,20 @@ fn classify_ancestor_manifest(file: &Path) -> Result<Option<bool>, String> {
                 .as_table()
                 .is_some_and(|table| table.get("package").is_some_and(toml::Value::is_table));
             if has_package {
+                saw_package = true;
                 let targets = discover_crate_targets(&current)?;
-                return Ok(Some(file_matches_resolved_target(file, &targets)));
+                if file_matches_resolved_target(file, &targets) {
+                    return Ok(Some(true));
+                }
             }
         }
         dir = current.parent().map(Path::to_path_buf);
     }
-    Ok(None)
+    if saw_package {
+        Ok(Some(false))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Whether `file` denotes the same crate-root file as one of `targets`.

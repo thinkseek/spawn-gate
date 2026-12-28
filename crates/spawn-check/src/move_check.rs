@@ -1038,12 +1038,22 @@ fn mod_inner_attr_signature(source: &str, attrs: &[Attribute]) -> Vec<String> {
         .collect()
 }
 
+fn parse_rust_source_guarded(source: &str) -> Result<syn::File, String> {
+    if let Some((line, column)) = crate::delimiter_nesting_exceeded(source) {
+        return Err(format!(
+            "delimiter nesting exceeds limit {} at {line}:{column}",
+            crate::MAX_PARSE_DELIMITER_DEPTH
+        ));
+    }
+    syn::parse_file(source).map_err(|err| err.to_string())
+}
+
 /// Render a file's non-doc inner attributes (`#![...]`) as a comparable
 /// signature. Doc comments (`#![doc = "..."]`, `//!`) are ignored so comment-only
 /// updates do not count as policy changes. Whitespace is normalized between
 /// tokens only; literal contents are preserved verbatim.
 pub fn file_inner_attr_signature(source: &str) -> Result<Vec<String>, MoveViolation> {
-    let file = syn::parse_file(source).map_err(|err| MoveViolation {
+    let file = parse_rust_source_guarded(source).map_err(|err| MoveViolation {
         location: "<source>".to_string(),
         message: format!("parse error: {err}"),
     })?;
@@ -1063,7 +1073,7 @@ pub fn file_inner_attr_signature(source: &str) -> Result<Vec<String>, MoveViolat
 /// declarations (Codex High R2 P1-4). Parse failures are left to the regular
 /// extraction path to report.
 fn cfg_attr_path_violations(location: &str, source: &str) -> Vec<MoveViolation> {
-    let Ok(file) = syn::parse_file(source) else {
+    let Ok(file) = parse_rust_source_guarded(source) else {
         return Vec::new();
     };
     let mut violations = Vec::new();
@@ -5443,7 +5453,7 @@ fn match_moved_body(
 }
 
 fn extract_items(location: &str, source: &str) -> Result<Vec<ParsedItem>, MoveViolation> {
-    let file = syn::parse_file(source).map_err(|err| MoveViolation {
+    let file = parse_rust_source_guarded(source).map_err(|err| MoveViolation {
         location: location.to_string(),
         message: format!("parse error: {err}"),
     })?;
@@ -6193,10 +6203,10 @@ fn macro_boundary_inline_mod_violations(
     base_source: &str,
     head_source: &str,
 ) -> Vec<MoveViolation> {
-    let Ok(base_file) = syn::parse_file(base_source) else {
+    let Ok(base_file) = parse_rust_source_guarded(base_source) else {
         return Vec::new();
     };
-    let Ok(head_file) = syn::parse_file(head_source) else {
+    let Ok(head_file) = parse_rust_source_guarded(head_source) else {
         return Vec::new();
     };
     let base_sequence = macro_boundary_sequence(base_source, &base_file.items);
@@ -6952,10 +6962,10 @@ fn macro_boundary_kept_rank_violations(
     head_source: &str,
     retention: Option<&MacroRetentionCandidate>,
 ) -> Vec<MoveViolation> {
-    let Ok(base_file) = syn::parse_file(base_source) else {
+    let Ok(base_file) = parse_rust_source_guarded(base_source) else {
         return Vec::new();
     };
-    let Ok(head_file) = syn::parse_file(head_source) else {
+    let Ok(head_file) = parse_rust_source_guarded(head_source) else {
         return Vec::new();
     };
     let base_sequence = macro_boundary_sequence(base_source, &base_file.items);

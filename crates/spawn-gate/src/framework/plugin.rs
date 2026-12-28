@@ -82,9 +82,29 @@ static STAGE_START_TOKEN_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// POSIX sh pre-exec shim run inside the sandbox before the stage command.
 /// argv: `$0 = spawn-gate-preexec`, `$1 = token`, `$2.. = original stage argv`.
+///
+/// Audit 67 P2-3 (GT-12): verify the target executable exists/is executable
+/// BEFORE emitting the trusted stage-start marker. If the host binary is
+/// missing, exit 127 without the marker so the failure is classified as a
+/// host fault (`CannotJudge`) rather than a guest rejection.
 const STAGE_START_PREEXEC_SHIM: &str = r#"set -u
 spawn_gate_token=$1
 shift 1
+if [ "$#" -eq 0 ]; then
+    exit 127
+fi
+case "$1" in
+    */*)
+        if [ ! -f "$1" ] || [ ! -x "$1" ]; then
+            exit 127
+        fi
+        ;;
+    *)
+        if ! command -v -- "$1" >/dev/null 2>&1; then
+            exit 127
+        fi
+        ;;
+esac
 printf 'SPAWN_GATE_STAGE_STARTED=%s\n' "$spawn_gate_token" >&2
 exec "$@"
 "#;
@@ -2403,6 +2423,52 @@ mod tests {
             ]
         );
         assert!(prepend_stage_start_shim(&[], &token).is_empty());
+    }
+
+    #[test]
+    fn gt12_shim_checks_executable_before_printing_start_marker() {
+        let token = generate_stage_start_token();
+        let run = |argv: &[&str]| {
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(STAGE_START_PREEXEC_SHIM)
+                .arg("spawn-gate-preexec")
+                .arg(&token)
+                .args(argv)
+                .output()
+                .expect("run preexec shim")
+        };
+
+        // A missing slash-path binary exits 127 WITHOUT the stage-start marker.
+        let missing_abs = run(&["/definitely/not/a/real/binary-audit67"]);
+        assert_eq!(missing_abs.status.code(), Some(127));
+        let stderr = String::from_utf8_lossy(&missing_abs.stderr);
+        assert!(
+            !stderr.contains(STAGE_START_MARKER_PREFIX),
+            "missing binary must not print marker: {stderr:?}"
+        );
+        let mut result = stage_result(127, &stderr);
+        apply_sandbox_wrapper_classification(&mut result, &token);
+        assert!(
+            result.host_fault,
+            "missing host binary must classify as host_fault"
+        );
+
+        // A missing bare command name likewise exits 127 without the marker.
+        let missing_bare = run(&["spawn-gate-audit67-no-such-command"]);
+        assert_eq!(missing_bare.status.code(), Some(127));
+        let stderr = String::from_utf8_lossy(&missing_bare.stderr);
+        assert!(!stderr.contains(STAGE_START_MARKER_PREFIX), "{stderr:?}");
+
+        // An existing executable path prints the marker and execs normally.
+        let ok = run(&["/bin/echo", "hello"]);
+        assert_eq!(ok.status.code(), Some(0));
+        let stderr = String::from_utf8_lossy(&ok.stderr);
+        assert!(
+            stderr.contains(&format!("{STAGE_START_MARKER_PREFIX}{token}")),
+            "existing binary must print marker: {stderr:?}"
+        );
+        assert_eq!(String::from_utf8_lossy(&ok.stdout), "hello\n");
     }
 
     #[test]
