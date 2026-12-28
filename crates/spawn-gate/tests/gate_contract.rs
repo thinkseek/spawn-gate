@@ -768,6 +768,38 @@ mod tests {
 }
 
 #[test]
+fn missing_touched_rust_file_fails_closed() {
+    let tmp = TempDir::new("missing-touched-rust");
+    let (_changed_nul, _protected, base_dir, cand_dir) = setup_base_pair(tmp.path());
+    let missing = tmp.path().join("does-not-exist.tsv");
+    let out = run_gate(&[
+        "static-check",
+        "--stage",
+        "lints-and-tests",
+        "--base-dir",
+        base_dir.to_str().expect("utf8"),
+        "--candidate-dir",
+        cand_dir.to_str().expect("utf8"),
+        "--touched-rust",
+        missing.to_str().expect("utf8"),
+    ]);
+    assert_exit_code(
+        &out,
+        2,
+        "missing --touched-rust file must fail closed instead of being skipped",
+    );
+    assert_stderr_contains(&out, "cannot read touched-rust");
+
+    let input = StaticCheckInput {
+        base_dir: Some(&base_dir),
+        candidate_dir: Some(&cand_dir),
+        touched_rust_path: Some(&missing),
+        ..StaticCheckInput::default()
+    };
+    assert!(run_static_checks(StaticCheckStage::LintsAndTests, &input).is_err());
+}
+
+#[test]
 fn cli_touched_diff_decodes_c_quoted_tab_path_and_rejects_empty_body() {
     // Seed F2 / Codex P1 #5: Git C-quotes a path containing a real TAB even
     // with core.quotePath=false. The raw diff carries `\t` (backslash-t)

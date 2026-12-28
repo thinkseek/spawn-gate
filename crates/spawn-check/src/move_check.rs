@@ -1868,7 +1868,8 @@ impl ItemKind {
 /// resolution (`mod foo;` -> `<module_dir>/foo.rs`).
 ///
 /// This is the library entry point used by unit tests; the CLI additionally
-/// supplies the full head tree via [`verify_pure_move_with_head_tree`].
+/// supplies the full head tree via [`verify_pure_move_with_context`] /
+/// [`verify_pure_move_with_tree_modes`].
 pub fn verify_pure_move(
     source_path: &str,
     base_source: &str,
@@ -1881,31 +1882,6 @@ pub fn verify_pure_move(
         head_source,
         added_files,
         None,
-        None,
-    )
-}
-
-/// Verify a pure move with the head commit's complete Rust file tree.
-///
-/// When `head_rust_paths` is `Some`, the verifier additionally enforces the
-/// Codex High R3 P1-5 ambiguity check (both `<dir>/<name>.rs` and
-/// `<dir>/<name>/mod.rs` present in head) and the P1-8 reachability gate
-/// (every matched/claimed added file must be reachable from the head source's
-/// `mod` declarations through [`resolve_mod_candidates`], recursing into
-/// reachable added files). `None` skips the tree gates for focused unit tests.
-pub fn verify_pure_move_with_head_tree(
-    source_path: &str,
-    base_source: &str,
-    head_source: &str,
-    added_files: &[(&str, &str)],
-    head_rust_paths: Option<&[String]>,
-) -> MoveCheckReport {
-    verify_pure_move_with_context(
-        source_path,
-        base_source,
-        head_source,
-        added_files,
-        head_rust_paths,
         None,
     )
 }

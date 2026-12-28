@@ -286,6 +286,52 @@ pub fn compile_manifest_file(
     compile_manifest(&text, opts).map_err(|err| err.to_string())
 }
 
+/// Projection of a manifest's `[ab_policy]` and resolved `[trust_floor]`.
+///
+/// Used to load a base ref's `gate.toml` without compiling its stage graph
+/// against the candidate CLI's `--profile`/`--only` selection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ManifestPolicySnapshot {
+    /// Base-ref `[ab_policy]` declaration, if present.
+    pub ab_policy: Option<AbPolicyConfig>,
+    /// Base-ref trust floor resolved with the supplied mode's defaults.
+    pub trust_floor: TrustFloorIr,
+}
+
+/// Parse only the policy/trust projection of a manifest TOML document.
+pub fn parse_manifest_policy_snapshot(
+    toml_text: &str,
+    mode: ManifestTrustMode,
+) -> Result<ManifestPolicySnapshot, ManifestError> {
+    let manifest: GateManifestDto =
+        toml::from_str(toml_text).map_err(|err| ManifestError::Toml(err.to_string()))?;
+    if manifest.schema != MANIFEST_SCHEMA_V1 {
+        return Err(ManifestError::Schema(manifest.schema));
+    }
+    let trust_floor = resolve_trust_floor(manifest.trust_floor.as_ref(), mode);
+    Ok(ManifestPolicySnapshot {
+        ab_policy: manifest.ab_policy,
+        trust_floor,
+    })
+}
+
+/// List the stage ids declared with `paired_ab` in the full manifest,
+/// regardless of profile/`--only` selection. Used to fail closed when a
+/// paired benchmark stage is excluded from the compiled IR.
+pub fn parse_manifest_paired_stage_ids(toml_text: &str) -> Result<Vec<String>, ManifestError> {
+    let manifest: GateManifestDto =
+        toml::from_str(toml_text).map_err(|err| ManifestError::Toml(err.to_string()))?;
+    if manifest.schema != MANIFEST_SCHEMA_V1 {
+        return Err(ManifestError::Schema(manifest.schema));
+    }
+    Ok(manifest
+        .stage
+        .iter()
+        .filter(|stage| stage.paired_ab.is_some())
+        .map(|stage| stage.id.clone())
+        .collect())
+}
+
 fn resolve_trust_floor(
     raw: Option<&TrustFloorManifestDto>,
     mode: ManifestTrustMode,

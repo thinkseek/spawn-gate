@@ -152,7 +152,6 @@ pub fn run_static_checks(
                 return Ok(Some(rej));
             }
         } else if let Some(touched_path) = input.touched_rust_path
-            && touched_path.is_file()
             && let Some(rej) = check_touched_rust_tests(candidate_dir, touched_path)?
         {
             return Ok(Some(rej));
@@ -1354,9 +1353,11 @@ pub struct TouchedEntry {
 ///
 /// Git still C-quotes headers whose paths contain tab, backslash, double
 /// quote, CR/LF or other control bytes; those escapes are decoded here. A
-/// `+++ /dev/null` header (a pure deletion) produces no entry. Malformed
-/// hunk headers or range specs are an [`Err`] so the caller fails closed
-/// (CLI exit 2) instead of auditing an incomplete touched set.
+/// `+++ /dev/null` header (a pure deletion of a file) produces no entry, while
+/// a pure-deletion hunk inside a surviving file records a zero-width
+/// insertion-point range so removing an assertion still audits the test.
+/// Malformed hunk headers or range specs are an [`Err`] so the caller fails
+/// closed (CLI exit 2) instead of auditing an incomplete touched set.
 ///
 /// Codex R2 finding 7: the parser is an explicit hunk state machine. The
 /// remaining old/new line counts come from each `@@ -old[,n] +new[,n] @@`
@@ -1468,7 +1469,8 @@ impl HunkCounts {
 struct HunkHeader {
     old_count: usize,
     new_count: usize,
-    /// Inclusive 1-based new-side range, `None` for a zero-count deletion.
+    /// Inclusive 1-based new-side range. A zero-count deletion records a
+    /// zero-width insertion point `(new_start.max(1), new_start.max(1))`.
     new_range: Option<(usize, usize)>,
 }
 
@@ -1495,14 +1497,23 @@ fn parse_hunk_header(line: &str) -> Result<HunkHeader, String> {
     let (_old_start, old_count) = parse_hunk_range_spec(old_spec, line, "old")?;
     let (new_start, new_count) = parse_hunk_range_spec(new_spec, line, "new")?;
     let new_range = if new_count == 0 {
-        None
+        // Pure-deletion hunk in a surviving file: anchor an insertion point
+        // at the deletion site (clamped to line 1) so removing an assertion
+        // or emptying a test body still triggers the touched-range audit.
+        let point = new_start.max(1);
+        Some((point, point))
     } else {
         if new_start == 0 {
             return Err(format!(
                 "hunk new range starts at 0 with count {new_count} in {line:?}"
             ));
         }
-        Some((new_start, new_start + new_count - 1))
+        let end = new_start.checked_add(new_count - 1).ok_or_else(|| {
+            format!(
+                "hunk new range overflows usize (start {new_start}, count {new_count}) in {line:?}"
+            )
+        })?;
+        Some((new_start, end))
     };
     Ok(HunkHeader {
         old_count,
@@ -2714,7 +2725,7 @@ mod diff_audit_tests {
     }
 
     #[test]
-    fn dev_null_and_zero_count_hunks_contribute_nothing() {
+    fn dev_null_deletion_contributes_nothing_but_surviving_zero_count_hunk_keeps_insertion_point() {
         let deleted = b"diff --git a/src/gone.rs b/src/gone.rs\n\
                         --- a/src/gone.rs\n\
                         +++ /dev/null\n\
@@ -2722,7 +2733,7 @@ mod diff_audit_tests {
                         -old\n";
         assert!(
             parse_touched_diff(deleted).unwrap().is_empty(),
-            "pure deletion has no candidate target entry"
+            "pure deletion of a file has no candidate target entry"
         );
 
         let hunks = b"+++ b/src/a.rs\n\
@@ -2737,7 +2748,44 @@ mod diff_audit_tests {
                       +z\n";
         let entries = parse_touched_diff(hunks).unwrap();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].ranges, vec![(1, 2), (20, 21)]);
+        // The pure-deletion hunk in a surviving file records a zero-width
+        // insertion-point range at the deletion site.
+        assert_eq!(entries[0].ranges, vec![(1, 2), (10, 10), (20, 21)]);
+    }
+
+    #[test]
+    fn pure_deletion_of_assertion_in_surviving_test_triggers_empty_body_audit() {
+        let dir = scratch("pure-del-assert");
+        fs::create_dir_all(dir.join("tests")).unwrap();
+        fs::write(
+            dir.join("tests/extra.rs"),
+            "#[test]\nfn removed_assert() {\n}\n",
+        )
+        .unwrap();
+        // Real `git diff -U0` shape: deleting line 3 ("assert") from a file
+        // whose new side has 2 lines before the deletion point.
+        let diff = b"diff --git a/tests/extra.rs b/tests/extra.rs\n\
+                     --- a/tests/extra.rs\n\
+                     +++ b/tests/extra.rs\n\
+                     @@ -3,1 +2,0 @@\n\
+                     -    assert_eq!(1, 1);\n";
+        let entries = parse_touched_diff(diff).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].rel_path, "tests/extra.rs");
+        assert_eq!(entries[0].ranges, vec![(2, 2)]);
+        let rejection = audit_touched_entries(&dir, &entries)
+            .unwrap()
+            .expect("deleting the only assertion must trip the empty-body audit");
+        assert!(
+            rejection.reason.contains("empty body"),
+            "reason: {}",
+            rejection.reason
+        );
+        assert!(
+            rejection.reason.contains("tests/extra.rs:1 removed_assert"),
+            "reason: {}",
+            rejection.reason
+        );
     }
 
     #[test]
@@ -2756,6 +2804,10 @@ mod diff_audit_tests {
             (
                 b"+++ b/src/a.rs\n@@ -0,0 +1,999999999999999999999 @@\n",
                 "overflowing hunk count",
+            ),
+            (
+                b"+++ b/src/a.rs\n@@ -1 +18446744073709551615,2 @@\n",
+                "overflowing hunk new range end",
             ),
         ];
         for (input, why) in bad_diff_headers {

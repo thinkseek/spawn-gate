@@ -889,7 +889,7 @@ pub fn sha256_reader<R: Read>(reader: &mut R) -> std::io::Result<String> {
         }
         hasher.update(&buffer[..read]);
     }
-    Ok(encode_hex(&hasher.finalize()))
+    Ok(crate::cache::encode_hex(&hasher.finalize()))
 }
 
 /// Hash a file through the same confined, lstat-first, identity-checked open
@@ -1090,7 +1090,7 @@ pub fn verify_sealed_ref(reference: &SealedRef) -> Result<(), PluginError> {
         }
         hasher.update(&buffer[..read]);
     }
-    let actual = encode_hex(&hasher.finalize());
+    let actual = crate::cache::encode_hex(&hasher.finalize());
     if actual != reference.sha256 {
         return Err(PluginError::SnapshotVerify {
             name: reference.path.display().to_string(),
@@ -1221,23 +1221,8 @@ fn load_one(
     }
 }
 
-/// Encode a digest byte slice as 64 lowercase hex characters.
-fn encode_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
-
 /// Compute the lowercase hex SHA-256 of a byte slice.
-#[must_use]
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    encode_hex(&hasher.finalize())
-}
+pub use crate::cache::sha256_hex;
 
 /// Stream a file through SHA-256 and return the lowercase hex digest.
 ///

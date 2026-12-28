@@ -254,10 +254,14 @@ fn read_load_sensitive(path: Option<&Path>) -> Result<Vec<LoadSensitiveEntry>, S
     Ok(entries)
 }
 
-/// Atomically write `line` plus one LF to `path` via a same-directory temp
-/// file and rename. The verdict file is the integrator's input, so a reader
-/// must never observe a half-written line.
-pub fn write_verdict_atomic(path: &Path, line: &str) -> std::io::Result<()> {
+/// Atomically write `content` to `path` via a same-directory temp file,
+/// optional trailing LF, fsync, and rename. Readers never observe a
+/// half-written file.
+pub(crate) fn write_atomic(
+    path: &Path,
+    content: &str,
+    trailing_newline: bool,
+) -> std::io::Result<()> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -265,19 +269,28 @@ pub fn write_verdict_atomic(path: &Path, line: &str) -> std::io::Result<()> {
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("verdict");
+        .unwrap_or("atomic");
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let tmp = dir.join(format!(".{file_name}.tmp-{}-{nanos}", std::process::id()));
     {
         let mut file = fs::File::create(&tmp)?;
-        file.write_all(line.as_bytes())?;
-        file.write_all(b"\n")?;
+        file.write_all(content.as_bytes())?;
+        if trailing_newline {
+            file.write_all(b"\n")?;
+        }
         file.sync_all()?;
     }
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// Atomically write `line` plus one LF to `path` via a same-directory temp
+/// file and rename. The verdict file is the integrator's input, so a reader
+/// must never observe a half-written line.
+pub fn write_verdict_atomic(path: &Path, line: &str) -> std::io::Result<()> {
+    write_atomic(path, line, true)
 }
 
 /// Resolve the `--out` destination: explicit flag first, then the
