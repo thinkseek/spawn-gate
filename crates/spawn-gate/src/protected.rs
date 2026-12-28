@@ -11,6 +11,9 @@ pub enum ProtectedError {
     /// A changed diff path contained an embedded newline or carriage return.
     #[error("changed path contains newline or carriage return")]
     NewlineInPath,
+    /// A changed diff path contained a control byte (`< 0x20` or `0x7f`).
+    #[error("changed path contains a control character")]
+    ControlCharInPath,
 }
 
 /// Reason a candidate diff was rejected before running scenarios.
@@ -58,6 +61,11 @@ impl ProtectedRules {
     /// like `./scripts/rsi/gate.sh` or `scripts//rsi/gate.sh` cannot bypass a
     /// protected prefix.
     pub fn is_protected(&self, path: &str) -> bool {
+        // Fail closed: an unnormalizable path (control bytes, traversal,
+        // absolute root, empty) can never be proven unprotected.
+        if normalize_rel_components(path).is_none() {
+            return true;
+        }
         if self
             .exceptions
             .iter()
@@ -80,6 +88,9 @@ pub fn check_protected_and_build(
     for &path in changed_paths {
         if path.contains('\n') || path.contains('\r') {
             return Err(ProtectedError::NewlineInPath);
+        }
+        if path.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}') {
+            return Err(ProtectedError::ControlCharInPath);
         }
     }
 
@@ -130,7 +141,7 @@ pub fn check_protected_and_build(
 /// (including the terminal component itself).
 pub(crate) fn is_build_script_or_cargo_config(path: &str) -> bool {
     let Some(components) = normalize_rel_components(path) else {
-        return false;
+        return true;
     };
     components.last().is_some_and(|last| *last == "build.rs") || components.contains(&".cargo")
 }
@@ -139,7 +150,7 @@ pub(crate) fn is_build_script_or_cargo_config(path: &str) -> bool {
 /// `target` component at any depth, including the terminal component itself.
 pub(crate) fn is_planted_cache_dir(path: &str) -> bool {
     let Some(components) = normalize_rel_components(path) else {
-        return false;
+        return true;
     };
     components.contains(&"node_modules") || components.contains(&"target")
 }
@@ -217,5 +228,37 @@ mod tests {
                 .expect("must reject protected path");
             assert_eq!(violation.reason, "candidate touches protected paths");
         }
+    }
+
+    #[test]
+    fn control_bytes_fail_closed_everywhere() {
+        let rules = ProtectedRules::parse("scripts/rsi/\n");
+        for path in [
+            "scripts/rsi/evil\t.sh",
+            "\u{7f}",
+            "scripts/rsi/\u{01}evil.sh",
+            "scripts/\u{0b}rsi/evil.sh",
+            "src/evil\u{1b}.rs",
+        ] {
+            assert!(rules.is_protected(path), "path={path:?}");
+            assert!(is_build_script_or_cargo_config(path), "path={path:?}");
+            assert!(is_planted_cache_dir(path), "path={path:?}");
+            assert!(
+                check_protected_and_build(&rules, &[path]).is_err(),
+                "check must reject control bytes for path={path:?}"
+            );
+            assert!(
+                check_protected_and_build(&ProtectedRules::default(), &[path]).is_err(),
+                "unconditional guard must reject control bytes for path={path:?}"
+            );
+        }
+        assert!(matches!(
+            check_protected_and_build(&rules, &["scripts/rsi/evil\t.sh"]),
+            Err(ProtectedError::ControlCharInPath)
+        ));
+        assert!(matches!(
+            check_protected_and_build(&rules, &["scripts/rsi/evil\n.sh"]),
+            Err(ProtectedError::NewlineInPath)
+        ));
     }
 }

@@ -19,5 +19,11 @@ thiserror.workspace = true
 # build keys structurally instead of grepping raw lines.
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 
+# Safe process-group signalling (kill(-pgid, SIGKILL)) for bounding stage and
+# paired-benchmark timeouts without shelling out to a host `kill` binary whose
+# parsing of negative PIDs differs across procps-ng versions.
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
 [lints]
 workspace = true

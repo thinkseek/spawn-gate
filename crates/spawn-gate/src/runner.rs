@@ -735,9 +735,14 @@ pub fn run_acked_prepared_launch(
     })
 }
 
+/// Per-stream cap for scenario-runner output drains (256 KiB). Output beyond
+/// the cap is drained and discarded so a chatty scenario can never block on a
+/// full pipe or grow the capture buffer without bound.
+const OUTPUT_DRAIN_CAP_BYTES: usize = 256 * 1024;
+
 /// Spawn a helper thread that reads a piped child stream to EOF and appends
-/// the bytes to the shared buffer. Returns `None` when the stream was not
-/// piped.
+/// the bytes to the shared buffer (capped at [`OUTPUT_DRAIN_CAP_BYTES`]).
+/// Returns `None` when the stream was not piped.
 fn spawn_output_drain<R>(pipe: Option<R>, buffer: Arc<Mutex<Vec<u8>>>) -> Option<JoinHandle<()>>
 where
     R: Read + Send + 'static,
@@ -754,7 +759,11 @@ where
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             if let Ok(mut guard) = buffer.lock() {
-                                guard.extend_from_slice(&chunk[..n]);
+                                let remaining = OUTPUT_DRAIN_CAP_BYTES.saturating_sub(guard.len());
+                                if remaining > 0 {
+                                    let take = n.min(remaining);
+                                    guard.extend_from_slice(&chunk[..take]);
+                                }
                             }
                         }
                     }

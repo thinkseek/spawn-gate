@@ -102,12 +102,7 @@ impl BaseCacheKey {
             hash_field(&mut hasher, bytes);
         }
 
-        let digest = hasher.finalize();
-        let mut hex = String::with_capacity(64);
-        for byte in digest {
-            let _ = write!(hex, "{byte:02x}");
-        }
-        Self(hex)
+        Self(encode_hex(&hasher.finalize()))
     }
 
     /// Borrow the 64-character lowercase hex digest string.

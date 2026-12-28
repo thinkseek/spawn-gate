@@ -286,7 +286,23 @@ pub fn compile_manifest_file(
     compile_manifest(&text, opts).map_err(|err| err.to_string())
 }
 
-/// Projection of a manifest's `[ab_policy]` and resolved `[trust_floor]`.
+/// One stage's base-anchored contract from a manifest declaration.
+///
+/// Captures both the raw profile selector (not carried on [`StageDefIr`]) and
+/// the compiled stage definition so a candidate manifest can be compared
+/// against a base ref's stage graph without trusting the candidate verbatim.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ManifestStageContract {
+    /// Stage id.
+    pub id: String,
+    /// Declared profiles (empty means selected by every profile).
+    pub profiles: Vec<String>,
+    /// Compiled stage definition with its sandbox resolved against the floor.
+    pub stage: StageDefIr,
+}
+
+/// Projection of a manifest's `[ab_policy]`, resolved `[trust_floor]`, and
+/// base-anchored stage contracts.
 ///
 /// Used to load a base ref's `gate.toml` without compiling its stage graph
 /// against the candidate CLI's `--profile`/`--only` selection.
@@ -296,34 +312,80 @@ pub struct ManifestPolicySnapshot {
     pub ab_policy: Option<AbPolicyConfig>,
     /// Base-ref trust floor resolved with the supplied mode's defaults.
     pub trust_floor: TrustFloorIr,
+    /// Base-ref stage definitions (all declared stages, selection-independent).
+    pub stages: Vec<ManifestStageContract>,
 }
 
-/// Parse only the policy/trust projection of a manifest TOML document.
-pub fn parse_manifest_policy_snapshot(
-    toml_text: &str,
-    mode: ManifestTrustMode,
-) -> Result<ManifestPolicySnapshot, ManifestError> {
+/// Parse a manifest TOML document into its strict DTO after schema validation.
+fn parse_manifest_dto(toml_text: &str) -> Result<GateManifestDto, ManifestError> {
     let manifest: GateManifestDto =
         toml::from_str(toml_text).map_err(|err| ManifestError::Toml(err.to_string()))?;
     if manifest.schema != MANIFEST_SCHEMA_V1 {
         return Err(ManifestError::Schema(manifest.schema));
     }
+    Ok(manifest)
+}
+
+/// Compile every declared stage of `manifest` into a base-anchored contract.
+fn build_stage_contracts(
+    manifest: &GateManifestDto,
+    trust_floor: &TrustFloorIr,
+) -> Result<Vec<ManifestStageContract>, ManifestError> {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut contracts = Vec::with_capacity(manifest.stage.len());
+    for stage in &manifest.stage {
+        validate_identifier(&stage.id, "stage id")?;
+        if !seen.insert(stage.id.as_str()) {
+            return Err(IrError::Field {
+                field: "stage".to_string(),
+                detail: format!("duplicate stage id `{}`", stage.id),
+            }
+            .into());
+        }
+        for profile in &stage.profiles {
+            validate_identifier(profile, "stage profile")?;
+        }
+        let compiled = compile_stage(stage, trust_floor.min_sandbox, false)?;
+        contracts.push(ManifestStageContract {
+            id: stage.id.clone(),
+            profiles: stage.profiles.clone(),
+            stage: compiled,
+        });
+    }
+    Ok(contracts)
+}
+
+/// Parse only the policy/trust/stage contract projection of a manifest TOML
+/// document.
+pub fn parse_manifest_policy_snapshot(
+    toml_text: &str,
+    mode: ManifestTrustMode,
+) -> Result<ManifestPolicySnapshot, ManifestError> {
+    let manifest = parse_manifest_dto(toml_text)?;
     let trust_floor = resolve_trust_floor(manifest.trust_floor.as_ref(), mode);
+    let stages = build_stage_contracts(&manifest, &trust_floor)?;
     Ok(ManifestPolicySnapshot {
         ab_policy: manifest.ab_policy,
         trust_floor,
+        stages,
     })
+}
+
+/// Parse every declared stage contract from a full manifest TOML document.
+pub fn parse_manifest_stage_contracts(
+    toml_text: &str,
+    mode: ManifestTrustMode,
+) -> Result<Vec<ManifestStageContract>, ManifestError> {
+    let manifest = parse_manifest_dto(toml_text)?;
+    let trust_floor = resolve_trust_floor(manifest.trust_floor.as_ref(), mode);
+    build_stage_contracts(&manifest, &trust_floor)
 }
 
 /// List the stage ids declared with `paired_ab` in the full manifest,
 /// regardless of profile/`--only` selection. Used to fail closed when a
 /// paired benchmark stage is excluded from the compiled IR.
 pub fn parse_manifest_paired_stage_ids(toml_text: &str) -> Result<Vec<String>, ManifestError> {
-    let manifest: GateManifestDto =
-        toml::from_str(toml_text).map_err(|err| ManifestError::Toml(err.to_string()))?;
-    if manifest.schema != MANIFEST_SCHEMA_V1 {
-        return Err(ManifestError::Schema(manifest.schema));
-    }
+    let manifest = parse_manifest_dto(toml_text)?;
     Ok(manifest
         .stage
         .iter()
@@ -332,29 +394,140 @@ pub fn parse_manifest_paired_stage_ids(toml_text: &str) -> Result<Vec<String>, M
         .collect())
 }
 
+/// Enforce base-anchored stage contracts between a base manifest and the
+/// candidate manifest.
+///
+/// Every base-defined stage must remain present with an equal-or-stronger
+/// contract: the candidate may not remove a base stage, replace its
+/// action/cmd/kind, drop profiles/dependencies/triggers, weaken its sandbox,
+/// raise its timeout, or alter its `paired_ab` configuration/thresholds.
+/// New candidate stages are allowed (additive strengthening).
+///
+/// # Errors
+///
+/// Returns every detected contract violation as a human-readable message.
+pub fn validate_base_anchored_stage_contracts(
+    base: &[ManifestStageContract],
+    candidate: &[ManifestStageContract],
+) -> Result<(), Vec<String>> {
+    let mut violations = Vec::new();
+    for base_contract in base {
+        let Some(cand) = candidate
+            .iter()
+            .find(|contract| contract.id == base_contract.id)
+        else {
+            violations.push(format!(
+                "base-defined stage `{}` is missing from candidate manifest",
+                base_contract.id
+            ));
+            continue;
+        };
+        validate_one_stage_contract(base_contract, cand, &mut violations);
+    }
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations)
+    }
+}
+
+fn validate_one_stage_contract(
+    base: &ManifestStageContract,
+    cand: &ManifestStageContract,
+    violations: &mut Vec<String>,
+) {
+    let id = &base.id;
+    if cand.stage.kind != base.stage.kind {
+        violations.push(format!(
+            "stage `{id}` changed kind from `{}` to `{}`",
+            base.stage.kind.as_wire(),
+            cand.stage.kind.as_wire()
+        ));
+    }
+    if cand.stage.action != base.stage.action {
+        violations.push(format!("stage `{id}` replaced its action/cmd declaration"));
+    }
+    let base_profiles: BTreeSet<&str> = base.profiles.iter().map(String::as_str).collect();
+    let cand_profiles: BTreeSet<&str> = cand.profiles.iter().map(String::as_str).collect();
+    if base_profiles != cand_profiles {
+        violations.push(format!("stage `{id}` altered its profile selection"));
+    }
+    let base_deps: BTreeSet<&str> = base.stage.depends_on.iter().map(String::as_str).collect();
+    let cand_deps: BTreeSet<&str> = cand.stage.depends_on.iter().map(String::as_str).collect();
+    if !base_deps.is_subset(&cand_deps) {
+        violations.push(format!("stage `{id}` dropped a base dependency"));
+    }
+    let base_triggers: BTreeSet<&str> =
+        base.stage.when_changed.iter().map(String::as_str).collect();
+    let cand_triggers: BTreeSet<&str> =
+        cand.stage.when_changed.iter().map(String::as_str).collect();
+    if base_triggers != cand_triggers {
+        violations.push(format!("stage `{id}` altered its when_changed triggers"));
+    }
+    if cand.stage.sandbox.strength() < base.stage.sandbox.strength() {
+        violations.push(format!(
+            "stage `{id}` weakened sandbox from `{}` to `{}`",
+            base.stage.sandbox, cand.stage.sandbox
+        ));
+    }
+    if cand.stage.timeout_s > base.stage.timeout_s {
+        violations.push(format!(
+            "stage `{id}` raised timeout_s from {} to {}",
+            base.stage.timeout_s, cand.stage.timeout_s
+        ));
+    }
+    if cand.stage.env != base.stage.env {
+        violations.push(format!("stage `{id}` altered its env declarations"));
+    }
+    if cand.stage.policy != base.stage.policy {
+        violations.push(format!("stage `{id}` altered its policy combinators"));
+    }
+    if cand.stage.paired_ab != base.stage.paired_ab {
+        violations.push(format!(
+            "stage `{id}` altered its paired_ab configuration/thresholds"
+        ));
+    }
+}
+
 fn resolve_trust_floor(
     raw: Option<&TrustFloorManifestDto>,
     mode: ManifestTrustMode,
 ) -> TrustFloorIr {
     let base = mode.default_floor();
-    let Some(raw) = raw else {
-        return TrustFloorIr {
+    let mut floor = match raw {
+        None => TrustFloorIr {
             protected_paths: base.protected_paths,
             min_sandbox: base.min_sandbox,
             require_static_audit: base.require_static_audit,
             forbid_empty_tests: base.forbid_empty_tests,
             max_timeout_s: base.max_timeout_s,
-        };
+        },
+        Some(raw) => TrustFloorIr {
+            protected_paths: raw.protected_paths.clone().unwrap_or(base.protected_paths),
+            min_sandbox: raw.min_sandbox.unwrap_or(base.min_sandbox),
+            require_static_audit: raw
+                .require_static_audit
+                .unwrap_or(base.require_static_audit),
+            forbid_empty_tests: raw.forbid_empty_tests.unwrap_or(base.forbid_empty_tests),
+            max_timeout_s: raw.max_timeout_s.unwrap_or(base.max_timeout_s),
+        },
     };
-    TrustFloorIr {
-        protected_paths: raw.protected_paths.clone().unwrap_or(base.protected_paths),
-        min_sandbox: raw.min_sandbox.unwrap_or(base.min_sandbox),
-        require_static_audit: raw
-            .require_static_audit
-            .unwrap_or(base.require_static_audit),
-        forbid_empty_tests: raw.forbid_empty_tests.unwrap_or(base.forbid_empty_tests),
-        max_timeout_s: raw.max_timeout_s.unwrap_or(base.max_timeout_s),
+    // Protected paths explicitly declared by the manifest (or present under
+    // the local-verify defaults) can only be enforced by a static-audit
+    // anchor stage; requiring one closes the path where a manifest drops the
+    // audit stage while keeping protected_paths. Strict-mode secure defaults
+    // remain governed by the operator platform floor so a matching loose
+    // platform floor can still opt out when the manifest never declared
+    // protected paths itself.
+    let explicit_nonempty = raw
+        .and_then(|raw| raw.protected_paths.as_deref())
+        .is_some_and(|paths| !paths.is_empty());
+    if explicit_nonempty
+        || (matches!(mode, ManifestTrustMode::LocalVerify) && !floor.protected_paths.is_empty())
+    {
+        floor.require_static_audit = true;
     }
+    floor
 }
 
 fn stage_matches_profile(stage: &StageManifestDto, active_profile: Option<&str>) -> bool {

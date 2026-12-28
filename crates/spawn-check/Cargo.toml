@@ -12,7 +12,6 @@ proc-macro2 = { version = "1", default-features = false, features = ["span-locat
 serde.workspace = true
 serde_json.workspace = true
 syn = { version = "3", default-features = false, features = ["full", "parsing", "printing", "visit", "visit-mut", "clone-impls"] }
-thiserror.workspace = true
 # Structural Cargo.toml audit (dotted keys / inline tables / exact spans);
 # `default-features = false, features = ["parse", "serde"]` matches
 # origin/main's locked `toml` dependency graph (no display/toml_writer or

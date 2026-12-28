@@ -884,7 +884,7 @@ pub fn resolve_mod_candidates_explicit_loaded(
 /// prefix is only a keyword-escaping spelling and must never appear in a
 /// path (Codex High R15 F5). The raw spelling is still preserved in
 /// `raw_tokens` / `header_sig` for identity comparisons.
-fn module_fs_name(mod_name: &str) -> &str {
+pub fn module_fs_name(mod_name: &str) -> &str {
     mod_name.strip_prefix("r#").unwrap_or(mod_name)
 }
 

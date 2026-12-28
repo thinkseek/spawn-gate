@@ -14,7 +14,6 @@ pub mod tests_audit;
 
 use proc_macro2::{LineColumn, Span};
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
 pub use invariants::{
     CORE_PURITY_BASELINE, CoreBoundaryToken, CorePurityBaselineEntry, audit_commit_map_usage,
@@ -27,9 +26,9 @@ pub use lints::{
 pub use move_check::{
     ExplicitPathRole, RawDiffRecord, TreeModeEntry, check_explicit_path_endpoint,
     extract_cargo_target_roots, file_inner_attr_signature, is_regular_diff_mode, module_directory,
-    module_directory_with_roots, parse_ls_tree_modes, parse_ls_tree_name_only_z, parse_raw_diff_z,
-    resolve_mod_candidates, resolve_mod_candidates_with_roots, tree_mode_map, verify_pure_move,
-    verify_pure_move_with_context, verify_pure_move_with_tree_modes,
+    module_directory_with_roots, module_fs_name, parse_ls_tree_modes, parse_ls_tree_name_only_z,
+    parse_raw_diff_z, resolve_mod_candidates, resolve_mod_candidates_with_roots, tree_mode_map,
+    verify_pure_move, verify_pure_move_with_context, verify_pure_move_with_tree_modes,
 };
 pub use move_check::{MoveCheckReport, MoveFlag, MoveViolation};
 pub use tests_audit::{audit_rust_tests, audit_rust_tests_in_ranges};
@@ -163,19 +162,6 @@ impl Diagnostic {
             message: message.into(),
         }
     }
-}
-
-/// Error returned when a batch check cannot proceed due to invalid input.
-#[derive(Debug, Error)]
-pub enum CheckError {
-    /// A source file failed to parse.
-    #[error("{path}: parse error: {detail}")]
-    Parse {
-        /// File path.
-        path: String,
-        /// Underlying parser message.
-        detail: String,
-    },
 }
 
 /// Whether `c` is a valid **first** character of a Rust identifier.

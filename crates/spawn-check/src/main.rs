@@ -12,7 +12,7 @@ use spawn_check::{
     CheckKind, Diagnostic, ExplicitPathRole, LintAuditMode, MoveCheckReport, RawDiffRecord,
     Severity, TreeModeEntry, audit_cargo_manifest, audit_core_purity_ratcheted,
     audit_crate_lint_attrs, audit_rust_lints, audit_rust_tests, audit_rust_tests_in_ranges,
-    check_explicit_path_endpoint, extract_cargo_target_roots, is_regular_diff_mode,
+    check_explicit_path_endpoint, extract_cargo_target_roots, is_regular_diff_mode, module_fs_name,
     parse_ls_tree_modes, parse_raw_diff_z, tree_mode_map, verify_pure_move_with_tree_modes,
 };
 
@@ -470,14 +470,6 @@ fn audit_is_src_target_root(rel_slash: &str) -> bool {
 fn parent_dir_or_dot(path: &Path) -> PathBuf {
     path.parent()
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
-}
-
-/// Filesystem name of a module identifier, mirroring
-/// `move_check::module_fs_name`: `mod r#type;` resolves to `type.rs` /
-/// `type/mod.rs` on disk. The raw `r#type` spelling stays in parsed
-/// identifiers and header signatures (Codex High R15 F5).
-fn module_fs_name(mod_name: &str) -> &str {
-    mod_name.strip_prefix("r#").unwrap_or(mod_name)
 }
 
 /// Absolute-aware mirror of `spawn_check::module_directory` for the audit
@@ -1377,11 +1369,26 @@ fn cmd_audit_manifests(args: &[String]) -> ExitCode {
     }
 }
 
+/// Build a `git` subprocess with inherited repository-redirect variables
+/// (`GIT_DIR`, work tree, index file, attribute source) scrubbed so a
+/// candidate/operator environment cannot redirect move-check's git reads.
+fn git_command(git_bin: &Path, repo: &str, git_args: &[&str]) -> Command {
+    let mut command = Command::new(git_bin);
+    command.arg("-C").arg(repo).args(git_args);
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_ATTR_SOURCE",
+    ] {
+        command.env_remove(var);
+    }
+    command.env("GIT_PAGER", "cat").env("PAGER", "cat");
+    command
+}
+
 fn run_git(git_bin: &Path, repo: &str, git_args: &[&str]) -> Result<String, String> {
-    let out = Command::new(git_bin)
-        .arg("-C")
-        .arg(repo)
-        .args(git_args)
+    let out = git_command(git_bin, repo, git_args)
         .output()
         .map_err(|err| format!("git {}: {err}", git_args.join(" ")))?;
     if !out.status.success() {
@@ -1408,10 +1415,7 @@ fn run_git(git_bin: &Path, repo: &str, git_args: &[&str]) -> Result<String, Stri
 /// Run git and return raw stdout bytes (used for NUL-delimited `--raw -z`
 /// records whose paths must not be lossily re-encoded).
 fn run_git_bytes(git_bin: &Path, repo: &str, git_args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = Command::new(git_bin)
-        .arg("-C")
-        .arg(repo)
-        .args(git_args)
+    let out = git_command(git_bin, repo, git_args)
         .output()
         .map_err(|err| format!("git {}: {err}", git_args.join(" ")))?;
     if !out.status.success() {
