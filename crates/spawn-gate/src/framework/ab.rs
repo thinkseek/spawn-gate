@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1006,17 +1006,15 @@ impl Drop for TempScanDir {
     }
 }
 
-/// Paths under `.git/` or the repository-root `target/` directory are always
-/// ignored when re-evaluating candidate `.gitignore` additions, matching the
-/// repository convention and keeping build outputs out of the production LOC /
-/// protected-path lists. A nested `target` component (for example
-/// `src/target/evil.rs` or `meta/target/evil.rs`) is NOT a build output and
-/// must never be hidden by a candidate-added `.gitignore` entry.
+/// Paths under `.git/` metadata are always ignored when re-evaluating
+/// candidate `.gitignore` additions. The repository-root `target/` directory
+/// is NOT hardcoded as ignored: it is ignored only when the base ref's
+/// `.gitignore` rules actually ignore it, so a candidate cannot hide untracked
+/// build-dir source by adding `target/` to `.gitignore`. A nested `target`
+/// component (for example `src/target/evil.rs` or `meta/target/evil.rs`) is
+/// likewise never hidden by a candidate-added `.gitignore` entry.
 fn is_default_ignored_untracked(path: &str) -> bool {
-    if path.split('/').any(|component| component == ".git") {
-        return true;
-    }
-    path == "target" || path.starts_with("target/")
+    path.split('/').any(|component| component == ".git")
 }
 
 /// Run a git command in the isolated temporary ignore-scan repository without
@@ -1187,8 +1185,11 @@ const MAX_UNTRACKED_EXPAND_ENTRIES: usize = 100_000;
 /// special files, which the safe scanner then rejects/classifies) they
 /// contain. Git reports an embedded nested git repository as a single
 /// directory entry; silently skipping that directory would hide the whole
-/// source tree inside it. The walk is bounded, lstat-based (never follows
-/// symlinks), and skips only `.git` metadata inside the walked tree.
+/// source tree inside it. The walk is bounded and lstat-based (never follows
+/// symlinks). Only the repository's own top-level `.git/` metadata is skipped;
+/// `.git` directories inside untracked subtrees (nested repositories) are
+/// traversed so their contained files are audited for changed/protected paths
+/// and LOC instead of being hidden.
 fn expand_untracked_entries(
     workspace: &Path,
     raw_paths: impl IntoIterator<Item = String>,
@@ -1198,6 +1199,9 @@ fn expand_untracked_entries(
     for raw in raw_paths {
         let rel = raw.trim_end_matches('/').to_string();
         if rel.is_empty() {
+            continue;
+        }
+        if rel == ".git" || rel.starts_with(".git/") {
             continue;
         }
         let full = workspace.join(&rel);
@@ -1239,9 +1243,6 @@ fn expand_untracked_entries(
             let entry =
                 item.map_err(|err| format!("dir entry in untracked directory `{rel_dir}`: {err}"))?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name == ".git" {
-                continue;
-            }
             entry_count += 1;
             if entry_count > MAX_UNTRACKED_EXPAND_ENTRIES {
                 return Err(format!(
@@ -1323,71 +1324,401 @@ fn git_blob_oid_from_bytes(workspace: &Path, bytes: &[u8]) -> Result<String, Str
     Ok(oid)
 }
 
-/// Read a base blob by its full blob OID with a hard byte bound. Returns
-/// `None` when the OID is malformed, absent, not a blob, or larger than the
-/// scan bound so move-similarity detection can never stream unbounded content.
-fn read_blob_oid_bounded(workspace: &Path, oid: &str) -> Result<Option<Vec<u8>>, String> {
-    if oid.is_empty() || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Ok(None);
+/// Multiset of normalized line hashes for move-similarity detection.
+type NormalizedLineCounts = BTreeMap<u64, usize>;
+
+/// Deterministic 64-bit FNV-1a hash of one normalized line.
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    let size_out = git_raw_output(workspace, &["cat-file", "-s", oid])?;
-    if !size_out.status.success() {
-        return Ok(None);
-    }
-    let Ok(size) = String::from_utf8_lossy(&size_out.stdout)
-        .trim()
-        .parse::<u64>()
-    else {
-        return Ok(None);
-    };
-    if size > MAX_SCANNED_FILE_BYTES {
-        return Ok(None);
-    }
-    let out = git_raw_output(workspace, &["cat-file", "blob", oid])?;
-    if !out.status.success() {
-        return Ok(None);
-    }
-    if u64::try_from(out.stdout.len()).unwrap_or(u64::MAX) > MAX_SCANNED_FILE_BYTES {
-        return Ok(None);
-    }
-    Ok(Some(out.stdout))
+    hash
 }
 
-/// Split bytes into lines using git's trailing-newline convention.
-fn split_text_lines(bytes: &[u8]) -> Vec<&[u8]> {
-    if bytes.is_empty() {
-        return Vec::new();
+/// Decode text for move-similarity normalization: strip a UTF-8 BOM, or
+/// decode UTF-16 LE/BE when a BOM is present, so a re-encoded copy of a base
+/// file still matches its normalized lines.
+fn decode_similarity_text(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
     }
-    let mut lines: Vec<&[u8]> = bytes.split(|byte| *byte == b'\n').collect();
-    if bytes.last() == Some(&b'\n') {
-        lines.pop();
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
     }
-    lines
+    let without_bom = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    String::from_utf8_lossy(without_bom).into_owned()
 }
 
-/// Line-multiset similarity matching git rename detection's 50% threshold:
-/// at least half of the larger file's lines appear in the other file.
-fn line_similarity_at_least_half(a: &[u8], b: &[u8]) -> bool {
-    let lines_a = split_text_lines(a);
-    let lines_b = split_text_lines(b);
-    let max_lines = lines_a.len().max(lines_b.len());
-    if max_lines == 0 {
-        return false;
-    }
-    let mut counts: BTreeMap<&[u8], usize> = BTreeMap::new();
-    for line in &lines_a {
-        *counts.entry(line).or_default() += 1;
-    }
-    let mut common = 0usize;
-    for line in &lines_b {
-        if let Some(remaining) = counts.get_mut(line)
-            && *remaining > 0
-        {
-            *remaining -= 1;
-            common += 1;
+fn skip_similarity_string(bytes: &[u8], quote: usize) -> usize {
+    let mut pos = quote + 1;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'\\' => pos = pos.saturating_add(2),
+            b'"' => return pos + 1,
+            _ => pos += 1,
         }
     }
-    common.saturating_mul(2) >= max_lines
+    pos
+}
+
+fn similarity_raw_string_end(bytes: &[u8], r_pos: usize) -> Option<usize> {
+    let mut pos = r_pos + 1;
+    let mut hashes = 0usize;
+    while pos < bytes.len() && bytes[pos] == b'#' {
+        hashes += 1;
+        pos += 1;
+    }
+    if pos >= bytes.len() || bytes[pos] != b'"' {
+        return None;
+    }
+    pos += 1;
+    while pos < bytes.len() {
+        if bytes[pos] == b'"' {
+            let mut probe = pos + 1;
+            let mut counted = 0usize;
+            while probe < bytes.len() && bytes[probe] == b'#' && counted < hashes {
+                counted += 1;
+                probe += 1;
+            }
+            if counted == hashes {
+                return Some(probe);
+            }
+            pos = probe;
+        } else {
+            pos += 1;
+        }
+    }
+    Some(bytes.len())
+}
+
+/// Scan one normalized line for code bytes while updating the persistent
+/// block-comment depth. Returns false when the line is blank or contains only
+/// Rust comments (`//` / nested `/* */`), so comment-only padding lines are
+/// dropped before hashing.
+fn line_has_code(line: &str, block_depth: &mut usize) -> bool {
+    let bytes = line.as_bytes();
+    let n = bytes.len();
+    let mut pos = 0usize;
+    let mut saw_code = false;
+    while pos < n {
+        if *block_depth > 0 {
+            if pos + 1 < n && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+                *block_depth += 1;
+                pos += 2;
+            } else if pos + 1 < n && bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+                *block_depth -= 1;
+                pos += 2;
+            } else {
+                pos += 1;
+            }
+            continue;
+        }
+        if matches!(bytes[pos], b' ' | b'\t' | b'\r' | 0x0B | 0x0C) {
+            pos += 1;
+            continue;
+        }
+        if pos + 1 < n && bytes[pos] == b'/' && bytes[pos + 1] == b'/' {
+            break;
+        }
+        if pos + 1 < n && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+            *block_depth = 1;
+            pos += 2;
+            continue;
+        }
+        saw_code = true;
+        if bytes[pos] == b'"' {
+            pos = skip_similarity_string(bytes, pos);
+            continue;
+        }
+        if bytes[pos] == b'b' && pos + 1 < n && bytes[pos + 1] == b'"' {
+            pos = skip_similarity_string(bytes, pos + 1);
+            continue;
+        }
+        if bytes[pos] == b'r'
+            && let Some(end) = similarity_raw_string_end(bytes, pos)
+        {
+            pos = end;
+            continue;
+        }
+        if bytes[pos] == b'b'
+            && pos + 1 < n
+            && bytes[pos + 1] == b'r'
+            && let Some(end) = similarity_raw_string_end(bytes, pos + 1)
+        {
+            pos = end;
+            continue;
+        }
+        if bytes[pos] == b'\'' {
+            if pos + 2 < n && bytes[pos + 1] != b'\\' && bytes[pos + 2] == b'\'' {
+                pos += 3;
+                continue;
+            }
+            if pos + 1 < n && bytes[pos + 1] == b'\\' {
+                let mut probe = pos + 2;
+                while probe < n && probe < pos + 12 && bytes[probe] != b'\'' {
+                    probe += 1;
+                }
+                if probe < n && probe < pos + 12 && bytes[probe] == b'\'' {
+                    pos = probe + 1;
+                    continue;
+                }
+            }
+        }
+        pos += 1;
+    }
+    saw_code
+}
+
+/// Normalize `bytes` into a streamed line-hash multiset: decode UTF-8 /
+/// UTF-16 BOM text, strip `\r`, trim whitespace, and drop empty or
+/// comment-only lines. Returns the number of normalized lines retained.
+fn accumulate_normalized_lines(bytes: &[u8], out: &mut NormalizedLineCounts) -> usize {
+    let text = decode_similarity_text(bytes);
+    let mut block_depth = 0usize;
+    let mut total = 0usize;
+    for raw_line in text.split('\n') {
+        let line = raw_line.replace('\r', "");
+        if !line_has_code(&line, &mut block_depth) {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let hash = fnv1a_64(trimmed.as_bytes());
+        *out.entry(hash).or_default() += 1;
+        total += 1;
+    }
+    total
+}
+
+/// One-shot `git cat-file --batch-check` over every deleted production blob
+/// OID, returning only blobs within the bounded scan size. Avoids spawning a
+/// git process per (blob, untracked-file) pair.
+fn git_cat_file_batch_check_sizes(
+    workspace: &Path,
+    oids: &[String],
+) -> Result<BTreeMap<String, u64>, String> {
+    let mut child = git_command(workspace, &["cat-file", "--batch-check"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("spawn git cat-file --batch-check: {err}"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "git cat-file --batch-check stdin unavailable".to_string())?;
+    let requested = oids.to_vec();
+    let writer = std::thread::spawn(move || -> Result<(), String> {
+        for oid in requested {
+            stdin
+                .write_all(oid.as_bytes())
+                .and_then(|()| stdin.write_all(b"\n"))
+                .map_err(|err| format!("write git cat-file --batch-check stdin: {err}"))?;
+        }
+        Ok(())
+    });
+    let output = child
+        .wait_with_output()
+        .map_err(|err| format!("wait git cat-file --batch-check: {err}"))?;
+    let writer_result = writer
+        .join()
+        .map_err(|_| "git cat-file --batch-check writer panicked".to_string())?;
+    if !output.status.success() {
+        return Err(format!(
+            "git cat-file --batch-check failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    writer_result?;
+    let mut sizes = BTreeMap::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut fields = line.split_whitespace();
+        let Some(oid) = fields.next() else {
+            continue;
+        };
+        let Some(kind) = fields.next() else {
+            continue;
+        };
+        let Some(size_text) = fields.next() else {
+            continue;
+        };
+        if kind != "blob" {
+            continue;
+        }
+        if let Ok(size) = size_text.parse::<u64>()
+            && size <= MAX_SCANNED_FILE_BYTES
+        {
+            sizes.insert(oid.to_string(), size);
+        }
+    }
+    Ok(sizes)
+}
+
+/// Drain `count` bytes plus the trailing record newline from `reader`.
+fn drain_batch_record(reader: &mut impl Read, count: u64) -> Result<(), String> {
+    let mut remaining = count;
+    let mut scratch = [0u8; 8192];
+    while remaining > 0 {
+        let want = usize::try_from(remaining.min(scratch.len() as u64)).unwrap_or(0);
+        reader
+            .read_exact(&mut scratch[..want])
+            .map_err(|err| format!("read git cat-file batch payload: {err}"))?;
+        remaining -= u64::try_from(want).unwrap_or(0);
+    }
+    let mut newline = [0u8; 1];
+    reader
+        .read_exact(&mut newline)
+        .map_err(|err| format!("read git cat-file batch separator: {err}"))?;
+    Ok(())
+}
+
+/// Stream every deleted production blob through one `git cat-file --batch`
+/// process and build its normalized line-hash multiset. Runtime is O(number
+/// of deleted blobs + total bytes), never O(deleted blobs * untracked files).
+#[allow(clippy::too_many_lines)]
+fn read_deleted_blob_line_counts(
+    workspace: &Path,
+    oids: &[String],
+) -> Result<BTreeMap<String, (NormalizedLineCounts, usize)>, String> {
+    if oids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let sizes = git_cat_file_batch_check_sizes(workspace, oids)?;
+    if sizes.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut child = git_command(workspace, &["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("spawn git cat-file --batch: {err}"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "git cat-file --batch stdin unavailable".to_string())?;
+    let requested: Vec<String> = sizes.keys().cloned().collect();
+    let writer_oids = requested.clone();
+    let writer = std::thread::spawn(move || -> Result<(), String> {
+        for oid in writer_oids {
+            stdin
+                .write_all(oid.as_bytes())
+                .and_then(|()| stdin.write_all(b"\n"))
+                .map_err(|err| format!("write git cat-file --batch stdin: {err}"))?;
+        }
+        Ok(())
+    });
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "git cat-file --batch stdout unavailable".to_string())?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "git cat-file --batch stderr unavailable".to_string())?;
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        buf
+    });
+    let mut reader = std::io::BufReader::new(stdout);
+    let mut results: BTreeMap<String, (NormalizedLineCounts, usize)> = BTreeMap::new();
+    let mut read_error: Option<String> = None;
+    for oid in &requested {
+        let mut header = String::new();
+        let read = reader
+            .read_line(&mut header)
+            .map_err(|err| format!("read git cat-file --batch header: {err}"))?;
+        if read == 0 {
+            read_error = Some("git cat-file --batch ended unexpectedly".to_string());
+            break;
+        }
+        let header = header.trim_end_matches(['\n', '\r']);
+        let mut fields = header.split_whitespace();
+        let got_oid = fields.next().unwrap_or("");
+        let kind = fields.next().unwrap_or("");
+        let size_text = fields.next().unwrap_or("");
+        if kind == "missing" {
+            continue;
+        }
+        let Ok(size) = size_text.parse::<u64>() else {
+            read_error = Some(format!("unexpected git cat-file --batch header `{header}`"));
+            break;
+        };
+        if got_oid != oid || kind != "blob" || size > MAX_SCANNED_FILE_BYTES {
+            if let Err(err) = drain_batch_record(&mut reader, size) {
+                read_error = Some(err);
+                break;
+            }
+            continue;
+        }
+        let mut blob = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+        if let Err(err) = reader.by_ref().take(size).read_to_end(&mut blob) {
+            read_error = Some(format!("read git cat-file --batch blob: {err}"));
+            break;
+        }
+        let mut newline = [0u8; 1];
+        if let Err(err) = reader.read_exact(&mut newline) {
+            read_error = Some(format!("read git cat-file --batch separator: {err}"));
+            break;
+        }
+        let mut counts = BTreeMap::new();
+        let total = accumulate_normalized_lines(&blob, &mut counts);
+        results.insert(oid.clone(), (counts, total));
+    }
+    drop(reader);
+    if read_error.is_some() {
+        let _ = child.kill();
+    }
+    let status = child
+        .wait()
+        .map_err(|err| format!("wait git cat-file --batch: {err}"))?;
+    let writer_result = writer
+        .join()
+        .map_err(|_| "git cat-file --batch writer panicked".to_string())?;
+    let stderr_bytes = stderr_reader.join().unwrap_or_default();
+    if let Some(err) = read_error {
+        return Err(err);
+    }
+    if !status.success() {
+        return Err(format!(
+            "git cat-file --batch failed ({}): {}",
+            status,
+            String::from_utf8_lossy(&stderr_bytes).trim()
+        ));
+    }
+    writer_result?;
+    Ok(results)
+}
+
+/// True when at least half of a base file's normalized lines are covered by
+/// the union multiset of all untracked non-prod files.
+fn base_lines_covered(
+    base_counts: &NormalizedLineCounts,
+    base_total: usize,
+    union_counts: &NormalizedLineCounts,
+) -> bool {
+    if base_total == 0 {
+        return false;
+    }
+    let common: usize = base_counts
+        .iter()
+        .map(|(hash, count)| (*count).min(*union_counts.get(hash).unwrap_or(&0)))
+        .sum();
+    common.saturating_mul(2) >= base_total
 }
 
 /// Detect production blobs deleted/replaced while the same content (or a
@@ -1508,13 +1839,16 @@ fn collect_moved_out_prod_paths(
         }
     }
     // Untracked non-prod regular files can receive a moved production blob
-    // just as well as committed renames/additions. Hash their blob OIDs and
-    // also compare line similarity against deleted production blobs so
-    // deleting tracked `src/big.rs` + writing untracked `docs/big.rs` (even
-    // with a 1-byte/1-line modification) cannot launder the deletion into
-    // negative prod LOC.
+    // just as well as committed renames/additions. Hash their blob OIDs for
+    // exact matches and aggregate normalized line hashes across the UNION of
+    // all untracked non-prod regular files so deleting tracked `src/big.rs` +
+    // writing untracked `docs/big.rs` (even with CRLF/whitespace/padding/
+    // UTF-16/3-way split modifications) cannot launder the deletion into
+    // negative prod LOC. Each distinct deleted production blob is loaded once
+    // through a single `git cat-file --batch` pass (no O(D x U) spawns).
     let mut similar_non_prod_blobs: BTreeSet<String> = BTreeSet::new();
     let deleted_blob_oids: Vec<String> = deleted_by_blob.keys().cloned().collect();
+    let mut untracked_union_lines: NormalizedLineCounts = BTreeMap::new();
     for path in list_visible_untracked(workspace, merge_base)? {
         if !is_non_prod_path(cfg, &path) {
             continue;
@@ -1524,15 +1858,17 @@ fn collect_moved_out_prod_paths(
             ScannedEntry::Regular(bytes) => {
                 let oid = git_blob_oid_from_bytes(workspace, &bytes)?;
                 added_non_prod_blobs.insert(oid);
-                for old_oid in &deleted_blob_oids {
-                    if let Some(base_blob) = read_blob_oid_bounded(workspace, old_oid)?
-                        && line_similarity_at_least_half(&base_blob, &bytes)
-                    {
-                        similar_non_prod_blobs.insert(old_oid.clone());
-                    }
-                }
+                accumulate_normalized_lines(&bytes, &mut untracked_union_lines);
             }
             ScannedEntry::Symlink(_) | ScannedEntry::Skipped | ScannedEntry::Missing => {}
+        }
+    }
+    if !untracked_union_lines.is_empty() && !deleted_blob_oids.is_empty() {
+        let deleted_line_counts = read_deleted_blob_line_counts(workspace, &deleted_blob_oids)?;
+        for (oid, (base_counts, base_total)) in deleted_line_counts {
+            if base_lines_covered(&base_counts, base_total, &untracked_union_lines) {
+                similar_non_prod_blobs.insert(oid);
+            }
         }
     }
     for (sha, paths) in deleted_by_blob {

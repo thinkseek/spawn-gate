@@ -827,24 +827,33 @@ fn normalize_manifest_absolute(path: &Path) -> PathBuf {
     normalized
 }
 
-/// Compute the repo-relative path of the manifest file for base-ref lookup.
-/// Normalizes `..`/`.` components and prefers the lexical spelling under the
-/// workspace (so a candidate symlink still maps to the repository manifest
-/// path), falling back to canonical path resolution for relative/alias
-/// spellings.
-fn manifest_workspace_rel_path(workspace: &Path, manifest: &Path) -> Option<String> {
-    let absolute = if manifest.is_absolute() {
-        manifest.to_path_buf()
-    } else {
-        std::env::current_dir().ok()?.join(manifest)
-    };
-    let normalized = normalize_manifest_absolute(&absolute);
-    let rel = if let Ok(rel) = normalized.strip_prefix(workspace) {
-        rel.to_path_buf()
-    } else {
-        let canonical = std::fs::canonicalize(&normalized).ok()?;
-        canonical.strip_prefix(workspace).ok()?.to_path_buf()
-    };
+/// Canonicalize the longest existing prefix of `path` and re-append the
+/// non-existent tail components lexically, so a missing manifest still maps
+/// while existing symlinked parents (including across `..`) resolve exactly
+/// like the kernel would.
+fn canonicalize_manifest_lenient(path: &Path) -> Option<PathBuf> {
+    let mut existing = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match std::fs::canonicalize(&existing) {
+            Ok(canonical) => {
+                let mut resolved = canonical;
+                for part in tail.into_iter().rev() {
+                    resolved.push(part);
+                }
+                return Some(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let name = existing.file_name()?;
+                tail.push(name.to_owned());
+                existing = existing.parent()?.to_path_buf();
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn relative_normal_components(rel: &Path) -> Option<Vec<String>> {
     let mut components = Vec::new();
     for component in rel.components() {
         match component {
@@ -856,8 +865,33 @@ fn manifest_workspace_rel_path(workspace: &Path, manifest: &Path) -> Option<Stri
     if components.is_empty() {
         None
     } else {
-        Some(components.join("/"))
+        Some(components)
     }
+}
+
+/// Compute the repo-relative path of the manifest file for base-ref lookup.
+/// Requires BOTH the lexically normalized path AND the kernel-resolved
+/// (canonicalized parent chain) path to stay inside the canonicalized
+/// workspace root, so `repo/escape/../notbase.toml` cannot traverse a symlink
+/// out of the workspace while appearing normalized inside it.
+fn manifest_workspace_rel_path(workspace: &Path, manifest: &Path) -> Option<String> {
+    let workspace_canonical =
+        std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let absolute = if manifest.is_absolute() {
+        manifest.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(manifest)
+    };
+    let lexical = normalize_manifest_absolute(&absolute);
+    let lexical_rel = lexical
+        .strip_prefix(&workspace_canonical)
+        .ok()
+        .or_else(|| lexical.strip_prefix(workspace).ok())?;
+    let canonical = canonicalize_manifest_lenient(&absolute)?;
+    let canonical_rel = canonical.strip_prefix(&workspace_canonical).ok()?;
+    let lexical_components = relative_normal_components(lexical_rel)?;
+    let _canonical_components = relative_normal_components(canonical_rel)?;
+    Some(lexical_components.join("/"))
 }
 
 /// Directly evaluate the effective floor's protected rules plus the
@@ -1619,14 +1653,7 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
         .clone()
         .unwrap_or_else(|| workspace.join("gate.toml"));
     let manifest_rel_path = manifest_workspace_rel_path(&workspace, &manifest_path);
-    let manifest_text = match std::fs::read_to_string(&manifest_path) {
-        Ok(text) => text,
-        Err(err) => {
-            eprintln!("verify: read manifest {}: {err}", manifest_path.display());
-            return ExitCode::from(2);
-        }
-    };
-    if pinned_git_base.is_some() && manifest_rel_path.is_none() {
+    if manifest_rel_path.is_none() {
         eprintln!(
             "verify: --manifest `{}` cannot be mapped inside workspace `{}`; \
              refusing to silently skip base-ref manifest anchoring",
@@ -1635,6 +1662,14 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
         );
         return ExitCode::from(2);
     }
+    let manifest_text =
+        match crate::static_checks::read_protocol_utf8_bounded(&manifest_path, "manifest") {
+            Ok(text) => text,
+            Err(err) => {
+                eprintln!("verify: {err}");
+                return ExitCode::from(2);
+            }
+        };
     let run_all = matches!(&opts.changed_source, VerifyChangedSource::All);
     let compile_opts =
         ManifestCompileOptions::local_verify(opts.profile.as_deref(), &opts.only, run_all);
