@@ -2573,6 +2573,51 @@ fn r2_p1_1_expanded_credential_denylist_is_rejected_lexically() {
 }
 
 #[test]
+fn audit37_extended_credential_denylist_blocks_modern_cli_stores() {
+    let home = Path::new("/home/owner");
+    let denied = [
+        "/home/owner/.config/gh",
+        "/home/owner/.config/gh/hosts.yml",
+        "/work/.config/gh/hosts.yml",
+        "/home/owner/.config/gcloud",
+        "/home/owner/.config/gcloud/credentials.db",
+        "/home/owner/.config/gcloud/application_default_credentials.json",
+        "/home/owner/.azure",
+        "/home/owner/.azure/config",
+        "/work/.azure/msal_token_cache.json",
+        "/home/owner/.gem",
+        "/home/owner/.gem/credentials",
+        "/home/owner/.ssh/id_dsa",
+        "/work/.env.local",
+        "/work/.env.production",
+        "/home/owner/.env.staging",
+    ];
+    for path in denied {
+        let p = Path::new(path);
+        assert!(
+            validate_workspace_path(p, home).is_err(),
+            "workspace credential path {path} must be rejected"
+        );
+        assert!(
+            validate_approved_toolchain_path(p, home).is_err(),
+            "approved credential path {path} must be rejected"
+        );
+    }
+    for path in [
+        "/home/owner/.config",
+        "/home/owner/.config/nvim/init.lua",
+        "/work/.envrc",
+        "/work/src/config.json",
+    ] {
+        let p = Path::new(path);
+        assert!(
+            validate_workspace_path(p, home).is_ok(),
+            "benign path {path} must be accepted"
+        );
+    }
+}
+
+#[test]
 fn r2_p1_1_rejects_real_symlink_aliases_to_home_and_credential_stores() {
     let root = r2_scratch("symlink-alias");
     let home = root.join("real-home");

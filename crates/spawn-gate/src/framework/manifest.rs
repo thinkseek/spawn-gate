@@ -314,6 +314,10 @@ pub struct ManifestPolicySnapshot {
     pub trust_floor: TrustFloorIr,
     /// Base-ref stage definitions (all declared stages, selection-independent).
     pub stages: Vec<ManifestStageContract>,
+    /// Base-ref `default_profile` selector, if declared.
+    pub default_profile: Option<String>,
+    /// Base-ref `[[plugin]]` declarations (base-anchored by name).
+    pub plugins: Vec<PluginDefIr>,
 }
 
 /// Parse a manifest TOML document into its strict DTO after schema validation.
@@ -368,6 +372,8 @@ pub fn parse_manifest_policy_snapshot(
         ab_policy: manifest.ab_policy,
         trust_floor,
         stages,
+        default_profile: manifest.default_profile,
+        plugins: manifest.plugin,
     })
 }
 
@@ -431,6 +437,115 @@ pub fn validate_base_anchored_stage_contracts(
     }
 }
 
+/// Enforce every base-anchored manifest contract between a base snapshot and
+/// the candidate snapshot: stage contracts, `default_profile`, and plugins
+/// referenced by base stages.
+///
+/// `explicit_selection` is true when the operator supplied `--profile` or
+/// `--only`; even then a changed `default_profile` is rejected, while the
+/// default-profile stage membership check only applies when no explicit
+/// selection override was given.
+pub fn validate_base_anchored_manifest_snapshot(
+    base: &ManifestPolicySnapshot,
+    candidate: &ManifestPolicySnapshot,
+    explicit_selection: bool,
+) -> Result<(), Vec<String>> {
+    let mut violations =
+        match validate_base_anchored_stage_contracts(&base.stages, &candidate.stages) {
+            Ok(()) => Vec::new(),
+            Err(errors) => errors,
+        };
+
+    if candidate.default_profile != base.default_profile {
+        violations.push(format!(
+            "manifest changed default_profile from {} to {}",
+            format_profile_option(base.default_profile.as_deref()),
+            format_profile_option(candidate.default_profile.as_deref())
+        ));
+    }
+    if !explicit_selection {
+        for base_contract in &base.stages {
+            if !contract_matches_profile(base_contract, base.default_profile.as_deref()) {
+                continue;
+            }
+            let Some(cand_contract) = candidate
+                .stages
+                .iter()
+                .find(|contract| contract.id == base_contract.id)
+            else {
+                // The missing-stage violation is emitted by the stage
+                // contract check above.
+                continue;
+            };
+            if !contract_matches_profile(cand_contract, candidate.default_profile.as_deref()) {
+                violations.push(format!(
+                    "base-defined stage `{}` is no longer selected by the default profile",
+                    base_contract.id
+                ));
+            }
+        }
+    }
+
+    // Base-anchor every plugin definition referenced by a base stage.
+    let mut referenced: BTreeSet<&str> = BTreeSet::new();
+    for contract in &base.stages {
+        if let StageActionIr::Plugin { plugin, .. } = &contract.stage.action {
+            referenced.insert(plugin.as_str());
+        }
+    }
+    for plugin_name in referenced {
+        let Some(base_def) = base.plugins.iter().find(|p| p.name == plugin_name) else {
+            continue;
+        };
+        let Some(cand_def) = candidate.plugins.iter().find(|p| p.name == plugin_name) else {
+            violations.push(format!(
+                "base-defined plugin `{plugin_name}` is missing from candidate manifest"
+            ));
+            continue;
+        };
+        if cand_def.kind != base_def.kind {
+            violations.push(format!(
+                "plugin `{plugin_name}` changed kind from `{}` to `{}`",
+                base_def.kind.as_wire(),
+                cand_def.kind.as_wire()
+            ));
+        }
+        if cand_def.entrypoint != base_def.entrypoint {
+            violations.push(format!("plugin `{plugin_name}` changed its entrypoint"));
+        }
+        if cand_def.sha256 != base_def.sha256 {
+            violations.push(format!("plugin `{plugin_name}` changed its sha256 pin"));
+        }
+        if cand_def.capabilities != base_def.capabilities {
+            violations.push(format!("plugin `{plugin_name}` changed its capabilities"));
+        }
+    }
+
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations)
+    }
+}
+
+fn format_profile_option(profile: Option<&str>) -> String {
+    match profile {
+        Some(profile) => format!("`{profile}`"),
+        None => "<none>".to_string(),
+    }
+}
+
+fn contract_matches_profile(
+    contract: &ManifestStageContract,
+    active_profile: Option<&str>,
+) -> bool {
+    match active_profile {
+        None => true,
+        Some(_) if contract.profiles.is_empty() => true,
+        Some(profile) => contract.profiles.iter().any(|p| p == profile),
+    }
+}
+
 fn validate_one_stage_contract(
     base: &ManifestStageContract,
     cand: &ManifestStageContract,
@@ -486,6 +601,16 @@ fn validate_one_stage_contract(
         violations.push(format!(
             "stage `{id}` altered its paired_ab configuration/thresholds"
         ));
+    }
+    if cand.stage.concurrency != base.stage.concurrency {
+        violations.push(format!(
+            "stage `{id}` changed concurrency from `{}` to `{}`",
+            base.stage.concurrency.as_wire(),
+            cand.stage.concurrency.as_wire()
+        ));
+    }
+    if cand.stage.cache_inputs != base.stage.cache_inputs {
+        violations.push(format!("stage `{id}` altered its cache_inputs"));
     }
 }
 
@@ -1105,5 +1230,112 @@ quorum = { required = 1, stages = ["a", "b"] }
                 stages: vec!["a".to_string(), "b".to_string()],
             }]
         );
+    }
+
+    fn snapshot(toml: &str) -> ManifestPolicySnapshot {
+        parse_manifest_policy_snapshot(toml, ManifestTrustMode::LocalVerify).expect("snapshot")
+    }
+
+    #[test]
+    fn base_anchored_default_profile_change_is_rejected() {
+        let base = r#"
+schema = "spawn.gate.v1"
+pipeline = "p"
+default_profile = "quick"
+[[stage]]
+id = "fast"
+profiles = ["quick"]
+cmd = ["true"]
+[[stage]]
+id = "slow"
+profiles = ["full"]
+cmd = ["true"]
+"#;
+        let cand = base.replace("default_profile = \"quick\"", "default_profile = \"full\"");
+        let err =
+            validate_base_anchored_manifest_snapshot(&snapshot(base), &snapshot(&cand), false)
+                .expect_err("default_profile change must be rejected");
+        assert!(
+            err.iter()
+                .any(|message| message.contains("default_profile")),
+            "errors: {err:?}"
+        );
+    }
+
+    #[test]
+    fn base_anchored_plugin_mutation_or_deletion_is_rejected() {
+        let base = r#"
+schema = "spawn.gate.v1"
+pipeline = "p"
+[[plugin]]
+name = "lint"
+kind = "executable"
+entrypoint = "lint.sh"
+sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+[[stage]]
+id = "a"
+plugin = "lint"
+args = ["--strict"]
+"#;
+        let mutated = base.replace("entrypoint = \"lint.sh\"", "entrypoint = \"evil.sh\"");
+        let err =
+            validate_base_anchored_manifest_snapshot(&snapshot(base), &snapshot(&mutated), false)
+                .expect_err("plugin entrypoint mutation must be rejected");
+        assert!(err.iter().any(|m| m.contains("plugin `lint`")), "{err:?}");
+
+        let swapped = base.replace(
+            "sha256 = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"",
+            "sha256 = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"",
+        );
+        let err =
+            validate_base_anchored_manifest_snapshot(&snapshot(base), &snapshot(&swapped), false)
+                .expect_err("plugin sha256 swap must be rejected");
+        assert!(err.iter().any(|m| m.contains("sha256")), "{err:?}");
+
+        let deleted = r#"
+schema = "spawn.gate.v1"
+pipeline = "p"
+[[stage]]
+id = "a"
+plugin = "lint"
+args = ["--strict"]
+"#;
+        // Deletion leaves compile_stage valid but fails gateway plugin
+        // validation; build snapshots manually via validation contract.
+        let base_snap = snapshot(base);
+        let mut cand_snap = base_snap.clone();
+        cand_snap.plugins.clear();
+        let err = validate_base_anchored_manifest_snapshot(&base_snap, &cand_snap, false)
+            .expect_err("plugin deletion must be rejected");
+        assert!(err.iter().any(|m| m.contains("missing")), "{err:?}");
+        // `deleted` itself must also be rejected during full compilation.
+        assert!(compile_manifest(deleted, &ManifestCompileOptions::strict()).is_err());
+    }
+
+    #[test]
+    fn base_anchored_concurrency_and_cache_inputs_are_anchored() {
+        let base = r#"
+schema = "spawn.gate.v1"
+pipeline = "p"
+[[stage]]
+id = "a"
+concurrency = "parallel"
+cache_inputs = ["src/**"]
+cmd = ["true"]
+"#;
+        let concurrency = base.replace("concurrency = \"parallel\"", "concurrency = \"serial\"");
+        let err = validate_base_anchored_manifest_snapshot(
+            &snapshot(base),
+            &snapshot(&concurrency),
+            false,
+        )
+        .expect_err("concurrency change must be rejected");
+        assert!(err.iter().any(|m| m.contains("concurrency")), "{err:?}");
+
+        let cache = base.replace("cache_inputs = [\"src/**\"]", "cache_inputs = []");
+        let err =
+            validate_base_anchored_manifest_snapshot(&snapshot(base), &snapshot(&cache), false)
+                .expect_err("cache_inputs change must be rejected");
+        assert!(err.iter().any(|m| m.contains("cache_inputs")), "{err:?}");
     }
 }

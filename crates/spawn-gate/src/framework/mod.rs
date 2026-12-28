@@ -53,7 +53,8 @@ pub use manifest::{
     DEFAULT_STAGE_TIMEOUT_S, MANIFEST_SCHEMA_V1, ManifestCompileOptions, ManifestError,
     ManifestPolicySnapshot, ManifestStageContract, ManifestTrustMode, compile_manifest,
     compile_manifest_file, parse_manifest_paired_stage_ids, parse_manifest_policy_snapshot,
-    parse_manifest_stage_contracts, validate_base_anchored_stage_contracts,
+    parse_manifest_stage_contracts, validate_base_anchored_manifest_snapshot,
+    validate_base_anchored_stage_contracts,
 };
 pub use plugin::{
     LoadedPlugin, PluginError, PluginRegistry, PluginSnapshot, RoBind, ScenarioSnapshotVault,
@@ -782,6 +783,12 @@ fn collect_git_changed_paths(workspace: &Path, git_base: &str) -> Result<Vec<Str
             paths.insert(path);
         }
     }
+    // A candidate-added `.gitignore` entry must not hide a newly added
+    // untracked production or protected path from the changed-path audit.
+    let merge_base = ab::resolve_merge_base(workspace, git_base)?;
+    for path in ab::untracked_ignored_only_by_candidate(workspace, &merge_base)? {
+        paths.insert(path);
+    }
     Ok(paths.into_iter().collect())
 }
 
@@ -833,17 +840,19 @@ fn manifest_workspace_rel_path(workspace: &Path, manifest: &Path) -> Option<Stri
     }
 }
 
-/// Directly evaluate the effective floor's protected/build/cache-dir rules
-/// against the supplied change list, independent of the candidate stage graph.
-/// Returns `Ok(None)` when no protected paths are configured, no change list
-/// was supplied, or every changed path is clear; `Ok(Some(message))` on a
+/// Directly evaluate the effective floor's protected rules plus the
+/// unconditional built-in build-time (`build.rs`, `.cargo/`) and planted
+/// cache-dir (`node_modules/`, `target/`) guards against the supplied change
+/// list, independent of the candidate stage graph. The built-in guards run
+/// even when `protected_paths` is empty. Returns `Ok(None)` when no change
+/// list was supplied or every changed path is clear; `Ok(Some(message))` on a
 /// violation and `Err(message)` on an unsafe changed path.
 fn check_direct_protected_paths(
     floor: &EffectiveTrustFloor,
     changed: &[String],
     changed_provided: bool,
 ) -> Result<Option<String>, String> {
-    if !changed_provided || floor.protected_paths.is_empty() {
+    if !changed_provided {
         return Ok(None);
     }
     match dag::audit_changed_paths(&floor.protected_paths, changed)? {
@@ -1101,26 +1110,62 @@ fn emit_early_rejection(
     rule: &str,
     detail: &str,
 ) -> Result<(), String> {
-    if !opts.json && opts.verdict_out.is_none() {
+    if !opts.json && opts.verdict_out.is_none() && opts.md_out.is_none() {
         return Ok(());
     }
-    let mut value = rejected_scaffold(name);
-    if let Some(obj) = value.as_object_mut() {
-        let violation = AbViolation::new(stage, rule, "gate.toml", detail, None);
-        obj.insert(
-            "violations".to_string(),
-            serde_json::to_value(vec![violation])
-                .map_err(|err| format!("serialize rejection: {err}"))?,
-        );
+    let violation = AbViolation::new(stage, rule, "gate.toml", detail, None);
+    if opts.json || opts.verdict_out.is_some() {
+        let mut value = rejected_scaffold(name);
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert(
+                "violations".to_string(),
+                serde_json::to_value(vec![violation.clone()])
+                    .map_err(|err| format!("serialize rejection: {err}"))?,
+            );
+        }
+        let json = serde_json::to_string_pretty(&value)
+            .map_err(|err| format!("serialize rejection: {err}"))?;
+        if opts.json {
+            println!("{json}");
+        }
+        if let Some(verdict_path) = &opts.verdict_out {
+            write_verdict_atomic(verdict_path, &json)
+                .map_err(|err| format!("write --verdict-out {}: {err}", verdict_path.display()))?;
+        }
     }
-    let json = serde_json::to_string_pretty(&value)
-        .map_err(|err| format!("serialize rejection: {err}"))?;
-    if opts.json {
-        println!("{json}");
-    }
-    if let Some(verdict_path) = &opts.verdict_out {
-        write_verdict_atomic(verdict_path, &json)
-            .map_err(|err| format!("write --verdict-out {}: {err}", verdict_path.display()))?;
+    if let Some(md_path) = &opts.md_out {
+        let report = AbReport {
+            tool: "spawn-gate-ab",
+            ab_version: 1,
+            generated_at: iso_now(),
+            base_ref: String::new(),
+            base_sha: String::new(),
+            head_sha: String::new(),
+            ab_verdict: "rejected".to_string(),
+            ab_policy: AbPolicy::DirectVerify {},
+            override_mode: opts.ab_policy.clone(),
+            diff_stats: DiffStats {
+                files_changed: 0,
+                insertions: 0,
+                deletions: 0,
+                net_loc: 0,
+                prod_net_loc: 0,
+                test_net_loc: 0,
+                max_prod_net_loc: None,
+                bloat_ok: true,
+            },
+            violations: vec![violation],
+            stage_progress: GateStageProgress::new(GateStage::StaticAudit {}, 1),
+            progress_delta: None,
+            amdahl_summary: None,
+            benchmarks: Vec::new(),
+            skipped_benchmarks: Vec::new(),
+            executed_stages: Vec::new(),
+            allow_large_pr: opts.allow_large_pr,
+        };
+        let markdown = render_markdown_scorecard(&report);
+        write_text_atomic(md_path, &markdown)
+            .map_err(|err| format!("write --md-out {}: {err}", md_path.display()))?;
     }
     Ok(())
 }
@@ -1179,6 +1224,9 @@ struct AbCtx {
     /// Manifest-declared `paired_ab` stages excluded from the compiled IR by
     /// `--profile`/`--only` selection.
     excluded_paired: Vec<String>,
+    /// Base-anchored `paired_ab` stage ids from the base manifest. Only these
+    /// stages can satisfy policy-required paired A/B evidence.
+    base_paired_ids: BTreeSet<String>,
 }
 
 /// Whether a stage record represents a hard verification failure.
@@ -1250,6 +1298,7 @@ fn run_ab_phase(
     let mut benchmarks: Vec<PairedAbResult> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
     let mut bench_violations: Vec<AbViolation> = Vec::new();
+    let mut base_anchored_benchmarks = 0usize;
 
     for stage in &full_ir.stages {
         let Some(paired) = &stage.paired_ab else {
@@ -1379,6 +1428,9 @@ fn run_ab_phase(
                     result.speedup,
                     result.verdict
                 );
+                if ctx.base_paired_ids.contains(&stage.id) {
+                    base_anchored_benchmarks += 1;
+                }
                 benchmarks.push(result);
             }
             Err(message) => {
@@ -1406,17 +1458,18 @@ fn run_ab_phase(
             ),
             None,
         ));
-    } else if ctx.policy.requires_paired() && benchmarks.is_empty() {
+    } else if ctx.policy.requires_paired() && base_anchored_benchmarks == 0 {
         let detail = if skipped.is_empty() {
             format!(
-                "policy `{}` requires paired A/B evidence, but no paired_ab benchmark stage ran \
-                 (declare a paired benchmark stage, or check --profile/--only selection)",
+                "policy `{}` requires paired A/B evidence, but no base-anchored paired_ab \
+                 benchmark stage ran (candidate-added paired stages cannot self-certify; declare \
+                 a paired benchmark in the base manifest, or check --profile/--only selection)",
                 ctx.policy.as_wire()
             )
         } else {
             format!(
-                "policy `{}` requires paired A/B evidence, but paired benchmark stage(s) were \
-                 skipped: {}",
+                "policy `{}` requires paired A/B evidence, but base-anchored paired benchmark \
+                 stage(s) were skipped: {}",
                 ctx.policy.as_wire(),
                 skipped.join(", ")
             )
@@ -1570,9 +1623,9 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let candidate_stage_contracts =
-        match parse_manifest_stage_contracts(&manifest_text, ManifestTrustMode::LocalVerify) {
-            Ok(contracts) => contracts,
+    let candidate_snapshot =
+        match parse_manifest_policy_snapshot(&manifest_text, ManifestTrustMode::LocalVerify) {
+            Ok(snapshot) => snapshot,
             Err(err) => {
                 eprintln!("verify: {err}");
                 return ExitCode::from(2);
@@ -1595,9 +1648,10 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
         }
         _ => None,
     };
+    let explicit_selection = opts.profile.is_some() || !opts.only.is_empty();
     if let Some(base) = &base_manifest
         && let Err(violations) =
-            validate_base_anchored_stage_contracts(&base.stages, &candidate_stage_contracts)
+            validate_base_anchored_manifest_snapshot(base, &candidate_snapshot, explicit_selection)
     {
         for violation in &violations {
             eprintln!("verify: base-anchored stage contract violation: {violation}");
@@ -1861,9 +1915,22 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
 
         let selected_ids: BTreeSet<&str> =
             ir.stages.iter().map(|stage| stage.id.as_str()).collect();
+        let base_paired_ids: BTreeSet<String> = base_manifest
+            .as_ref()
+            .map(|snapshot| {
+                snapshot
+                    .stages
+                    .iter()
+                    .filter(|contract| contract.stage.paired_ab.is_some())
+                    .map(|contract| contract.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         let excluded_paired: Vec<String> = declared_paired_ids
             .iter()
-            .filter(|id| !selected_ids.contains(id.as_str()))
+            .filter(|id| {
+                !selected_ids.contains(id.as_str()) && base_paired_ids.contains(id.as_str())
+            })
             .cloned()
             .collect();
         ab_ctx = Some(AbCtx {
@@ -1873,6 +1940,7 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
             policy,
             stats,
             excluded_paired,
+            base_paired_ids,
         });
     }
 

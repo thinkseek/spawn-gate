@@ -106,9 +106,9 @@ pub struct IsolationPolicy {
     pub new_session: bool,
 }
 
-/// Serde default for [`IsolationPolicy::new_session`]: session isolation on
-/// unless a profile explicitly opts out.
-fn default_true() -> bool {
+/// Shared serde default for boolean fields that default to `true` (session
+/// isolation, audited socket walks).
+pub(crate) fn default_true() -> bool {
     true
 }
 

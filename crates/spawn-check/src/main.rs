@@ -1369,19 +1369,17 @@ fn cmd_audit_manifests(args: &[String]) -> ExitCode {
     }
 }
 
-/// Build a `git` subprocess with inherited repository-redirect variables
-/// (`GIT_DIR`, work tree, index file, attribute source) scrubbed so a
-/// candidate/operator environment cannot redirect move-check's git reads.
+/// Build a `git` subprocess with every inherited `GIT_*` environment variable
+/// scrubbed so a candidate/operator environment cannot redirect move-check's
+/// git reads (repository/work tree/index/attributes/config/external helpers).
+/// Explicit variables required by a call are set by the caller afterward.
 fn git_command(git_bin: &Path, repo: &str, git_args: &[&str]) -> Command {
     let mut command = Command::new(git_bin);
     command.arg("-C").arg(repo).args(git_args);
-    for var in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_ATTR_SOURCE",
-    ] {
-        command.env_remove(var);
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"GIT_") {
+            command.env_remove(&key);
+        }
     }
     command.env("GIT_PAGER", "cat").env("PAGER", "cat");
     command
