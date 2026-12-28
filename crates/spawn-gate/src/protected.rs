@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::framework::dag::{normalize_rel_components, rule_matches_path};
+
 /// Error parsing or evaluating a `protected` policy file.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ProtectedError {
@@ -51,12 +53,21 @@ impl ProtectedRules {
         }
     }
 
-    /// True if `path` is protected by these rules (matches `scripts/rsi/gate.sh` AWK semantics).
+    /// True if `path` is protected by these rules. Both rules and paths are
+    /// normalized into canonical component form before matching, so spellings
+    /// like `./scripts/rsi/gate.sh` or `scripts//rsi/gate.sh` cannot bypass a
+    /// protected prefix.
     pub fn is_protected(&self, path: &str) -> bool {
-        if self.exceptions.iter().any(|exc| path.starts_with(exc)) {
+        if self
+            .exceptions
+            .iter()
+            .any(|exc| rule_matches_path(exc, path))
+        {
             return false;
         }
-        self.prefixes.iter().any(|prefix| path.starts_with(prefix))
+        self.prefixes
+            .iter()
+            .any(|prefix| rule_matches_path(prefix, path))
     }
 }
 
@@ -114,16 +125,97 @@ pub fn check_protected_and_build(
     Ok(None)
 }
 
-fn is_build_script_or_cargo_config(path: &str) -> bool {
-    path == "build.rs"
-        || path.ends_with("/build.rs")
-        || path.starts_with(".cargo/")
-        || path.contains("/.cargo/")
+/// Shared component-exact build-time-code guard: `build.rs` as the final
+/// normalized component, or a `.cargo` directory component at any depth
+/// (including the terminal component itself).
+pub(crate) fn is_build_script_or_cargo_config(path: &str) -> bool {
+    let Some(components) = normalize_rel_components(path) else {
+        return false;
+    };
+    components.last().is_some_and(|last| *last == "build.rs") || components.contains(&".cargo")
 }
 
-fn is_planted_cache_dir(path: &str) -> bool {
-    path.starts_with("node_modules/")
-        || path.contains("/node_modules/")
-        || path.starts_with("target/")
-        || path.contains("/target/")
+/// Shared component-exact planted-cache-dir guard: a `node_modules` or
+/// `target` component at any depth, including the terminal component itself.
+pub(crate) fn is_planted_cache_dir(path: &str) -> bool {
+    let Some(components) = normalize_rel_components(path) else {
+        return false;
+    };
+    components.contains(&"node_modules") || components.contains(&"target")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protected_rules_normalize_rules_and_paths() {
+        let rules = ProtectedRules::parse("./scripts/rsi/gate.sh\nscripts//rsi/\n!./web/src/\n");
+        for path in [
+            "scripts/rsi/gate.sh",
+            "./scripts/rsi/gate.sh",
+            "scripts//rsi/gate.sh",
+            "scripts/./rsi/other.sh",
+        ] {
+            assert!(rules.is_protected(path), "path={path}");
+        }
+        // Normalized exception still cancels the normalized prefix.
+        assert!(!rules.is_protected("web/src/App.tsx"));
+        assert!(!rules.is_protected("./web//src/App.tsx"));
+    }
+
+    #[test]
+    fn build_and_cache_guards_are_component_exact_with_normalization() {
+        for path in [
+            ".cargo",
+            "a/.cargo",
+            "a/.cargo/config.toml",
+            "./a/.cargo/config.toml",
+            "build.rs",
+            "a/b/build.rs",
+            "./build.rs",
+        ] {
+            assert!(is_build_script_or_cargo_config(path), "path={path}");
+        }
+        for path in ["cargo-config.toml", "mybuild.rs", "build.rs.bak"] {
+            assert!(!is_build_script_or_cargo_config(path), "path={path}");
+        }
+        for path in [
+            "node_modules",
+            "target",
+            "a/node_modules",
+            "a/target",
+            "a/target/debug/foo",
+            "./a/target/debug/foo",
+        ] {
+            assert!(is_planted_cache_dir(path), "path={path}");
+        }
+        for path in [
+            "target.rs",
+            "src/target.rs",
+            "my-target-dir/x",
+            "node_modules_backup/x",
+        ] {
+            assert!(!is_planted_cache_dir(path), "path={path}");
+        }
+
+        let rules = ProtectedRules::default();
+        for path in [".cargo", "a/.cargo", "target", "a/target"] {
+            let violation = check_protected_and_build(&rules, &[path])
+                .expect("guard runs")
+                .expect("must reject");
+            assert_eq!(violation.paths, vec![path.to_string()]);
+        }
+        let rules = ProtectedRules::parse("scripts/rsi/gate.sh\n");
+        for path in [
+            "scripts/rsi/gate.sh",
+            "./scripts/rsi/gate.sh",
+            "scripts//rsi/gate.sh",
+        ] {
+            let violation = check_protected_and_build(&rules, &[path])
+                .expect("check runs")
+                .expect("must reject protected path");
+            assert_eq!(violation.reason, "candidate touches protected paths");
+        }
+    }
 }

@@ -28,13 +28,13 @@ pub use ab::{
     AmdahlSummary, DiffStats, GateStage, GateStageProgress, PairedAbConfig, PairedAbRequest,
     PairedAbResult, ProgressDelta, StageLine, build_amdahl_summary, check_commit_hygiene,
     classify_ab_policy, collect_commit_subjects, compute_diff_stats, gain_per_100_prod_loc,
-    iso_now, load_prev_progress, median_ms, merge_report_into_json, rejected_scaffold,
-    render_markdown_scorecard, resolve_ref_sha, run_paired_ab_stage, validate_git_ref,
-    write_text_atomic,
+    iso_now, load_prev_progress, median_ms, merge_ab_policy_configs, merge_report_into_json,
+    rejected_scaffold, render_markdown_scorecard, resolve_ref_sha, run_paired_ab_stage,
+    validate_git_ref, write_text_atomic,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 pub use dag::{
@@ -51,7 +51,8 @@ pub use ir::{
 };
 pub use manifest::{
     DEFAULT_STAGE_TIMEOUT_S, MANIFEST_SCHEMA_V1, ManifestCompileOptions, ManifestError,
-    ManifestTrustMode, compile_manifest, compile_manifest_file,
+    ManifestPolicySnapshot, ManifestTrustMode, compile_manifest, compile_manifest_file,
+    parse_manifest_paired_stage_ids, parse_manifest_policy_snapshot,
 };
 pub use plugin::{
     LoadedPlugin, PluginError, PluginRegistry, PluginSnapshot, RoBind, ScenarioSnapshotVault,
@@ -65,7 +66,7 @@ pub use policy::{
 };
 pub use trust::{
     EffectivePipeline, EffectiveTrustFloor, PlatformTrustFloor, TrustViolation,
-    is_required_static_audit_stage, merge_trust_overlay, path_covers,
+    is_required_static_audit_stage, merge_trust_floor_strongest, merge_trust_overlay, path_covers,
     qualifying_static_audit_stages, validate_floor_contract, verification_stage_ids,
 };
 
@@ -759,9 +760,16 @@ fn collect_git_changed_paths(workspace: &Path, git_base: &str) -> Result<Vec<Str
 
     let range = format!("{git_base}...HEAD");
     let commands: [&[&str]; 4] = [
-        &["diff", "--name-only", "-z", &range, "--"],
-        &["diff", "--name-only", "-z", "--"],
-        &["diff", "--cached", "--name-only", "-z", "--"],
+        &["diff", "--no-renames", "--name-only", "-z", &range, "--"],
+        &["diff", "--no-renames", "--name-only", "-z", "--"],
+        &[
+            "diff",
+            "--cached",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            "--",
+        ],
         &["ls-files", "--others", "--exclude-standard", "-z"],
     ];
 
@@ -791,15 +799,83 @@ fn collect_git_changed_paths(workspace: &Path, git_base: &str) -> Result<Vec<Str
 fn load_verify_changed(
     source: &VerifyChangedSource,
     workspace: &Path,
+    pinned_git_base: Option<&str>,
 ) -> Result<(Vec<String>, bool), String> {
     match source {
         VerifyChangedSource::None | VerifyChangedSource::All => Ok((Vec::new(), false)),
-        VerifyChangedSource::GitBase(git_base) => {
+        VerifyChangedSource::GitBase(_) => {
+            let git_base = pinned_git_base
+                .ok_or_else(|| "internal error: --git-base ref was not pinned".to_string())?;
             Ok((collect_git_changed_paths(workspace, git_base)?, true))
         }
         VerifyChangedSource::ChangedFile(path) => Ok((load_changed_lines(Some(path))?, true)),
         VerifyChangedSource::ChangedNulFile(path) => Ok((load_changed_nul(Some(path))?, true)),
     }
+}
+
+/// Compute the repo-relative path of the manifest file for base-ref lookup.
+/// Prefers the lexical spelling under the workspace (so a candidate symlink
+/// still maps to the repository manifest path) and falls back to canonical
+/// path resolution for relative/alias spellings.
+fn manifest_workspace_rel_path(workspace: &Path, manifest: &Path) -> Option<String> {
+    let absolute = if manifest.is_absolute() {
+        manifest.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(manifest)
+    };
+    let rel = if let Ok(rel) = absolute.strip_prefix(workspace) {
+        rel.to_path_buf()
+    } else {
+        let canonical = std::fs::canonicalize(&absolute).ok()?;
+        canonical.strip_prefix(workspace).ok()?.to_path_buf()
+    };
+    let mut components = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(value) => components.push(value.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    if components.is_empty() {
+        None
+    } else {
+        Some(components.join("/"))
+    }
+}
+
+/// Load the base ref's `[ab_policy]` and `[trust_floor]` projection from
+/// `<base_sha>:<rel_path>` when that manifest exists on the base ref.
+fn load_base_manifest_snapshot(
+    workspace: &Path,
+    base_sha: &str,
+    rel_path: &str,
+) -> Result<Option<ManifestPolicySnapshot>, String> {
+    let spec = format!("{base_sha}:{rel_path}");
+    let probe = Command::new("git")
+        .current_dir(workspace)
+        .args(["cat-file", "-e", &spec])
+        .output()
+        .map_err(|err| format!("failed to run git cat-file: {err}"))?;
+    if !probe.status.success() {
+        return Ok(None);
+    }
+    let out = Command::new("git")
+        .current_dir(workspace)
+        .args(["cat-file", "-p", &spec])
+        .output()
+        .map_err(|err| format!("failed to run git cat-file: {err}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git cat-file -p {spec} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8(out.stdout)
+        .map_err(|err| format!("base manifest `{rel_path}` at {base_sha} is not UTF-8: {err}"))?;
+    parse_manifest_policy_snapshot(&text, ManifestTrustMode::LocalVerify)
+        .map(Some)
+        .map_err(|err| format!("invalid base manifest `{rel_path}` at {base_sha}: {err}"))
 }
 
 fn print_verify_dry_run(plan: &PipelinePlan) {
@@ -1028,6 +1104,9 @@ struct AbCtx {
     head_sha: String,
     policy: AbPolicy,
     stats: DiffStats,
+    /// Manifest-declared `paired_ab` stages excluded from the compiled IR by
+    /// `--profile`/`--only` selection.
+    excluded_paired: Vec<String>,
 }
 
 /// Whether a stage record represents a hard verification failure.
@@ -1106,6 +1185,7 @@ fn run_ab_phase(
         };
         if !managed_ids.contains(&stage.id) {
             // Kept in the ordinary DAG because an external stage depends on it.
+            skipped.push(stage.id.clone());
             continue;
         }
         let should_run = ctx.policy.requires_paired() || force_bench;
@@ -1129,10 +1209,26 @@ fn run_ab_phase(
         };
 
         let (base_ref, base_label) = if opts.reconcile_e2e {
-            let anchor = paired.anchor.clone().unwrap_or_else(|| ctx.base.clone());
-            (anchor.clone(), anchor)
+            match paired.anchor.as_deref() {
+                Some(anchor) => match resolve_ref_sha(workspace, anchor) {
+                    Ok(sha) => (sha, anchor.to_string()),
+                    Err(message) => {
+                        bench_violations.push(AbViolation::new(
+                            "benchmark",
+                            "bench-infra-error",
+                            stage.id.clone(),
+                            message,
+                            None,
+                        ));
+                        continue;
+                    }
+                },
+                None => (ctx.base_sha.clone(), ctx.base.clone()),
+            }
         } else {
-            (ctx.base.clone(), ctx.base.clone())
+            // Base A is the pinned base SHA (worktree add also re-resolves to
+            // a SHA, defense in depth).
+            (ctx.base_sha.clone(), ctx.base.clone())
         };
         let request = PairedAbRequest {
             workspace,
@@ -1156,6 +1252,19 @@ fn run_ab_phase(
                             .command_detail
                             .clone()
                             .unwrap_or_else(|| "benchmark command failed".to_string()),
+                        None,
+                    ));
+                }
+                if result.verdict.is_none() {
+                    bench_violations.push(AbViolation::new(
+                        "benchmark",
+                        "bench-unclassifiable",
+                        stage.id.clone(),
+                        format!(
+                            "paired benchmark timing was unclassifiable (base {:.3}ms vs candidate \
+                             {:.3}ms); zero-duration/no-op or failed timings cannot satisfy A/B evidence",
+                            result.base_median_ms, result.cand_median_ms
+                        ),
                         None,
                     ));
                 }
@@ -1207,6 +1316,42 @@ fn run_ab_phase(
                 ));
             }
         }
+    }
+
+    if !ctx.excluded_paired.is_empty() {
+        bench_violations.push(AbViolation::new(
+            "benchmark",
+            "bench-missing",
+            String::new(),
+            format!(
+                "manifest declares paired_ab benchmark stage(s) skipped by --profile/--only \
+                 selection: {}",
+                ctx.excluded_paired.join(", ")
+            ),
+            None,
+        ));
+    } else if ctx.policy.requires_paired() && benchmarks.is_empty() {
+        let detail = if skipped.is_empty() {
+            format!(
+                "policy `{}` requires paired A/B evidence, but no paired_ab benchmark stage ran \
+                 (declare a paired benchmark stage, or check --profile/--only selection)",
+                ctx.policy.as_wire()
+            )
+        } else {
+            format!(
+                "policy `{}` requires paired A/B evidence, but paired benchmark stage(s) were \
+                 skipped: {}",
+                ctx.policy.as_wire(),
+                skipped.join(", ")
+            )
+        };
+        bench_violations.push(AbViolation::new(
+            "benchmark",
+            "bench-missing",
+            String::new(),
+            detail,
+            None,
+        ));
     }
 
     let mut violations = pipeline_violations(outcome);
@@ -1307,11 +1452,25 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
         }
     };
 
+    // Pin --git-base to a resolved SHA once up front so every git diff/log/
+    // rev-list/worktree call sees the same base commit.
+    let pinned_git_base: Option<String> = match &opts.changed_source {
+        VerifyChangedSource::GitBase(base) => match resolve_ref_sha(&workspace, base) {
+            Ok(sha) => Some(sha),
+            Err(message) => {
+                eprintln!("verify: {message}");
+                return ExitCode::from(2);
+            }
+        },
+        _ => None,
+    };
+
     let manifest_path = opts
         .manifest
         .clone()
         .unwrap_or_else(|| workspace.join("gate.toml"));
-    let run_all = matches!(opts.changed_source, VerifyChangedSource::All);
+    let manifest_rel_path = manifest_workspace_rel_path(&workspace, &manifest_path);
+    let run_all = matches!(&opts.changed_source, VerifyChangedSource::All);
     let compile_opts =
         ManifestCompileOptions::local_verify(opts.profile.as_deref(), &opts.only, run_all);
     let ir = match compile_manifest_file(&manifest_path, &compile_opts) {
@@ -1320,6 +1479,32 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
             eprintln!("verify: {message}");
             return ExitCode::from(2);
         }
+    };
+    let declared_paired_ids = match std::fs::read_to_string(&manifest_path)
+        .map_err(|err| format!("read manifest {}: {err}", manifest_path.display()))
+        .and_then(|text| parse_manifest_paired_stage_ids(&text).map_err(|err| err.to_string()))
+    {
+        Ok(ids) => ids,
+        Err(message) => {
+            eprintln!("verify: {message}");
+            return ExitCode::from(2);
+        }
+    };
+
+    // Never trust a candidate-authored gate.toml alone: when --git-base is
+    // given and the manifest exists on the base ref, load its [ab_policy] and
+    // [trust_floor] and enforce the monotonic union against the candidate.
+    let base_manifest = match (pinned_git_base.as_deref(), manifest_rel_path.as_deref()) {
+        (Some(base_sha), Some(rel_path)) => {
+            match load_base_manifest_snapshot(&workspace, base_sha, rel_path) {
+                Ok(snapshot) => snapshot,
+                Err(message) => {
+                    eprintln!("verify: {message}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        _ => None,
     };
 
     let platform = match load_platform_floor_or(
@@ -1332,7 +1517,11 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let effective = match merge_trust_overlay(&platform, &ir.trust_floor) {
+    let project_floor = match &base_manifest {
+        Some(base) => merge_trust_floor_strongest(&ir.trust_floor, &base.trust_floor),
+        None => ir.trust_floor.clone(),
+    };
+    let effective = match merge_trust_overlay(&platform, &project_floor) {
         Ok(effective) => effective,
         Err(violation) => {
             eprintln!(
@@ -1343,13 +1532,14 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
         }
     };
 
-    let (changed, changed_provided) = match load_verify_changed(&opts.changed_source, &workspace) {
-        Ok(loaded) => loaded,
-        Err(message) => {
-            eprintln!("verify: {message}");
-            return ExitCode::from(2);
-        }
-    };
+    let (changed, changed_provided) =
+        match load_verify_changed(&opts.changed_source, &workspace, pinned_git_base.as_deref()) {
+            Ok(loaded) => loaded,
+            Err(message) => {
+                eprintln!("verify: {message}");
+                return ExitCode::from(2);
+            }
+        };
 
     if opts.dry_run {
         let plan = match build_plan(&ir, &effective.floor, &changed, changed_provided) {
@@ -1380,31 +1570,55 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    // --- Native A/B verification (additive; requires [ab_policy] + --git-base) ---
+    // --- Native A/B verification (requires [ab_policy] + --git-base) ---
+    let effective_ab_policy = merge_ab_policy_configs(
+        ir.ab_policy.as_ref(),
+        base_manifest
+            .as_ref()
+            .and_then(|snapshot| snapshot.ab_policy.as_ref()),
+        manifest_rel_path.as_deref(),
+    );
+    if effective_ab_policy.is_some()
+        && !matches!(&opts.changed_source, VerifyChangedSource::GitBase(_))
+    {
+        eprintln!(
+            "verify: manifest [ab_policy] requires --git-base <ref>; \
+             --changed/--changed-nul/--all cannot enforce A/B policy \
+             (use --dry-run for planning only)"
+        );
+        return ExitCode::from(2);
+    }
     let ab_base = match &opts.changed_source {
         VerifyChangedSource::GitBase(base) => Some(base.clone()),
         _ => None,
     };
-    let ab_active = ir.ab_policy.is_some() && ab_base.is_some();
+    let ab_active = effective_ab_policy.is_some() && ab_base.is_some();
     let mut ab_ctx: Option<AbCtx> = None;
     // Paired-benchmark stages removed from the ordinary DAG (driven by the
     // interleaved paired runner instead).
     let mut ab_managed_ids: BTreeSet<String> = BTreeSet::new();
 
     if ab_active {
-        let cfg = ir.ab_policy.clone().expect("ab_active implies Some");
+        let cfg = effective_ab_policy.clone().expect("ab_active implies Some");
         let base = ab_base.as_deref().expect("ab_active implies a base ref");
         let override_mode = opts.ab_policy.as_deref().filter(|mode| *mode != "auto");
-
-        let base_sha = match resolve_ref_sha(&workspace, base) {
+        let base_sha = pinned_git_base
+            .clone()
+            .expect("--git-base was pinned up front");
+        let head_sha = match resolve_ref_sha(&workspace, "HEAD") {
             Ok(sha) => sha,
             Err(message) => {
                 eprintln!("verify: {message}");
                 return ExitCode::from(2);
             }
         };
-        let head_sha = resolve_ref_sha(&workspace, "HEAD").unwrap_or_default();
-        let subjects = collect_commit_subjects(&workspace, base);
+        let subjects = match collect_commit_subjects(&workspace, &base_sha) {
+            Ok(subjects) => subjects,
+            Err(message) => {
+                eprintln!("verify: {message}");
+                return ExitCode::from(2);
+            }
+        };
         let policy = match classify_ab_policy(&cfg, &subjects, &changed, override_mode) {
             Ok(policy) => policy,
             Err(message) => {
@@ -1412,7 +1626,7 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        let stats = match compute_diff_stats(&workspace, base, &cfg) {
+        let stats = match compute_diff_stats(&workspace, &base_sha, &cfg) {
             Ok(stats) => stats,
             Err(message) => {
                 eprintln!("verify: {message}");
@@ -1422,7 +1636,13 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
 
         // L1 commit hygiene (rank 10) hard stop.
         let hygiene = if cfg.check_commit_hygiene {
-            check_commit_hygiene(&workspace, base)
+            match check_commit_hygiene(&workspace, &base_sha) {
+                Ok(violations) => violations,
+                Err(message) => {
+                    eprintln!("verify: {message}");
+                    return ExitCode::from(2);
+                }
+            }
         } else {
             Vec::new()
         };
@@ -1505,12 +1725,20 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
             }
         }
 
+        let selected_ids: BTreeSet<&str> =
+            ir.stages.iter().map(|stage| stage.id.as_str()).collect();
+        let excluded_paired: Vec<String> = declared_paired_ids
+            .iter()
+            .filter(|id| !selected_ids.contains(id.as_str()))
+            .cloned()
+            .collect();
         ab_ctx = Some(AbCtx {
             base: base.to_string(),
             base_sha,
             head_sha,
             policy,
             stats,
+            excluded_paired,
         });
     }
 

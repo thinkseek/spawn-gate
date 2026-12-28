@@ -45,17 +45,6 @@ const O_NONBLOCK: i32 = 0o4;
 /// Global sequence for unique ack directory names within one process.
 static ACK_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Encode `bytes` as lowercase hex (the ack token is a SHA-256 digest).
-fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    out
-}
-
 /// Per-run dedicated startup acknowledgement channel.
 ///
 /// A private `0700` directory holds a FIFO; its absolute path and a unique
@@ -162,7 +151,7 @@ impl StartupAck {
         let material = format!("spawn-gate-ack-v1|{now_ns}|{}|{seq}", std::process::id());
         let mut hasher = Sha256::new();
         hasher.update(material.as_bytes());
-        let token = hex_lower(&hasher.finalize());
+        let token = crate::cache::encode_hex(&hasher.finalize());
 
         let dir = std::env::temp_dir().join(format!(
             "spawn-gate-ack-{}-{seq}-{}",

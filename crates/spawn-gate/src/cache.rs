@@ -125,15 +125,19 @@ fn hash_field(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
-/// Lowercase hex SHA-256 of arbitrary bytes — the Rust equivalent of
-/// `sha256sum | cut -d' ' -f1` over the legacy length-free envelope stream.
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
+/// Encode a byte slice as lowercase hexadecimal.
+pub(crate) fn encode_hex(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
         let _ = write!(hex, "{byte:02x}");
     }
     hex
+}
+
+/// Lowercase hex SHA-256 of arbitrary bytes — the Rust equivalent of
+/// `sha256sum | cut -d' ' -f1` over the legacy length-free envelope stream.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    encode_hex(&Sha256::digest(bytes))
 }
 
 /// Build the exact legacy `objective_key` envelope byte stream that

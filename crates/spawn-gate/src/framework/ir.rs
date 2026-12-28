@@ -109,19 +109,6 @@ pub enum SandboxLevel {
 }
 
 impl SandboxLevel {
-    /// Parse the wire spelling (`strict` | `build` | `none`).
-    pub fn parse_wire(value: &str) -> Result<Self, IrError> {
-        match value {
-            "strict" => Ok(Self::Strict),
-            "build" => Ok(Self::Build),
-            "none" => Ok(Self::None),
-            other => Err(IrError::Field {
-                field: "sandbox".to_string(),
-                detail: format!("expected `strict`, `build`, or `none`, got `{other}`"),
-            }),
-        }
-    }
-
     /// Canonical wire spelling.
     #[must_use]
     pub fn as_wire(self) -> &'static str {
@@ -1462,6 +1449,30 @@ pub(crate) fn validate_pipeline(ir: &GatePipelineIr) -> Result<(), IrError> {
             if !stage_ids.contains(dep) {
                 return Err(IrError::Dag(format!(
                     "stage `{}` depends on unknown stage `{dep}`",
+                    stage.id
+                )));
+            }
+        }
+    }
+    // A paired_ab stage is removed from the ordinary DAG and driven only by
+    // the paired A/B runner; a retained (non-paired) stage depending on it
+    // would silently lose its prerequisite evidence, so reject that topology
+    // fail-closed at IR validation time.
+    let paired_ids: BTreeSet<&str> = ir
+        .stages
+        .iter()
+        .filter(|stage| stage.paired_ab.is_some())
+        .map(|stage| stage.id.as_str())
+        .collect();
+    for stage in &ir.stages {
+        if stage.paired_ab.is_some() {
+            continue;
+        }
+        for dep in &stage.depends_on {
+            if paired_ids.contains(dep.as_str()) {
+                return Err(IrError::Dag(format!(
+                    "non-paired stage `{}` depends on paired_ab stage `{dep}`; \
+                     paired_ab stages cannot have non-paired dependents",
                     stage.id
                 )));
             }

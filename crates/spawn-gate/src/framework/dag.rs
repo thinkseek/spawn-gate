@@ -38,6 +38,7 @@ use super::policy::{
 use super::trust::{
     EffectiveTrustFloor, TrustViolation, qualifying_static_audit_stages, verification_stage_ids,
 };
+use crate::protected::{is_build_script_or_cargo_config, is_planted_cache_dir};
 
 /// Outcome class for the whole pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -150,17 +151,22 @@ pub struct AttemptRecord {
     /// never ran cleanly or its capture was compromised (wrapper launch
     /// failure, pipe read/panic, sealed-ref tamper, sandbox bind failure).
     pub host_fault: bool,
+    /// Whether the attempt actually launched a guest process. Kernel builtins
+    /// and HTTP-judge placeholders never launch a guest and set this `false`.
+    #[serde(default)]
+    pub guest_launched: bool,
 }
 
 impl AttemptRecord {
     /// Whether this attempt reached a real guest execution with complete
-    /// evidence: it was not an executor host fault and was not killed by the
-    /// timeout. The `forbid_empty_tests` floor counts only these attempts as
-    /// genuine test verification; a pre-guest wrapper/launch failure must
-    /// never satisfy the "tests ran" contract.
+    /// evidence: a guest process was launched, it was not an executor host
+    /// fault, and it was not killed by the timeout. The `forbid_empty_tests`
+    /// floor counts only these attempts as genuine test verification; a
+    /// pre-guest wrapper/launch failure or an in-process builtin must never
+    /// satisfy the "tests ran" contract.
     #[must_use]
     pub fn executed_guest(&self) -> bool {
-        !self.host_fault && !self.timed_out
+        self.guest_launched && !self.host_fault && !self.timed_out
     }
 }
 
@@ -424,7 +430,7 @@ fn segment_glob(pattern: &str, text: &str) -> bool {
 /// Normalize a repo-relative path/rule into path components, dropping empty
 /// and `.` components. Returns `None` for NUL/control bytes or a `..`
 /// traversal component (callers fail closed).
-fn normalize_rel_components(value: &str) -> Option<Vec<&str>> {
+pub(crate) fn normalize_rel_components(value: &str) -> Option<Vec<&str>> {
     if value.is_empty()
         || value.starts_with('/')
         || value.contains('\0')
@@ -497,37 +503,6 @@ pub fn protected_rule_matches(rule: &str, path: &str) -> bool {
 struct AuditViolation {
     reason: String,
     paths: Vec<String>,
-}
-
-/// Legacy build-time-code guard: `build.rs` at any depth (the FINAL path
-/// component) or a `.cargo` directory at ANY normalized component, including
-/// the final component itself (`nested/.cargo`, `.cargo`). The argument MUST
-/// be the canonical normalized component string (`a/b/c`, no `./`, `//`, or
-/// `..`); callers normalize once.
-fn is_build_script_or_cargo_config(normalized: &str) -> bool {
-    let mut components = normalized.split('/');
-    // A `build.rs` file is always the last component of its path.
-    if components
-        .next_back()
-        .is_some_and(|last| last == "build.rs")
-    {
-        return true;
-    }
-    // A `.cargo` config directory may appear at any depth, including as the
-    // terminal changed path (the directory itself, not just its children).
-    normalized.split('/').any(|component| component == ".cargo")
-}
-
-/// Legacy planted-cache-dir guard: a `node_modules` or `target` directory at
-/// ANY normalized component, INCLUDING the final component itself
-/// (`node_modules`, `target`, `nested/node_modules`, `nested/target`) as well
-/// as paths beneath those trees. Component-exact matching avoids false
-/// positives on names such as `target.rs` or `node_modules_backup`.
-/// The argument MUST be the canonical normalized component string.
-fn is_planted_cache_dir(normalized: &str) -> bool {
-    normalized
-        .split('/')
-        .any(|component| component == "node_modules" || component == "target")
 }
 
 /// Run the kernel `static_audit` builtin directly against the effective
@@ -1498,6 +1473,7 @@ fn run_stage(
                     timed_out: result.timed_out,
                     duration_ms: result.duration_ms,
                     host_fault: result.host_fault,
+                    guest_launched: launch.is_some(),
                 });
                 let succeeded = attempt_succeeded(&result);
                 results.push(result);
@@ -2498,6 +2474,7 @@ mod tests {
             timed_out: false,
             duration_ms: 10,
             host_fault: false,
+            guest_launched: true,
         };
         assert!(real.executed_guest());
 
@@ -2506,6 +2483,14 @@ mod tests {
             ..real.clone()
         };
         assert!(!wrapper_fault.executed_guest());
+
+        // An in-process builtin (or HTTP judge placeholder) never launches a
+        // guest and must not satisfy forbid_empty_tests.
+        let builtin = AttemptRecord {
+            guest_launched: false,
+            ..real.clone()
+        };
+        assert!(!builtin.executed_guest());
 
         let timed_out = AttemptRecord {
             timed_out: true,
@@ -2578,6 +2563,7 @@ mod tests {
             timed_out: false,
             duration_ms: 3,
             host_fault: true,
+            guest_launched: true,
         };
         let mut records = BTreeMap::new();
         records.insert(
@@ -2597,6 +2583,7 @@ mod tests {
             timed_out: true,
             duration_ms: 1000,
             host_fault: false,
+            guest_launched: true,
         };
         let mut records = BTreeMap::new();
         records.insert(
@@ -2616,6 +2603,7 @@ mod tests {
             timed_out: false,
             duration_ms: 42,
             host_fault: false,
+            guest_launched: true,
         };
         let mut records = BTreeMap::new();
         records.insert("j".to_string(), dummy_judge_record("j", vec![real_attempt]));

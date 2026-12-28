@@ -29,8 +29,7 @@ pub use move_check::{
     extract_cargo_target_roots, file_inner_attr_signature, is_regular_diff_mode, module_directory,
     module_directory_with_roots, parse_ls_tree_modes, parse_ls_tree_name_only_z, parse_raw_diff_z,
     resolve_mod_candidates, resolve_mod_candidates_with_roots, tree_mode_map, verify_pure_move,
-    verify_pure_move_with_context, verify_pure_move_with_head_tree,
-    verify_pure_move_with_tree_modes,
+    verify_pure_move_with_context, verify_pure_move_with_tree_modes,
 };
 pub use move_check::{MoveCheckReport, MoveFlag, MoveViolation};
 pub use tests_audit::{audit_rust_tests, audit_rust_tests_in_ranges};

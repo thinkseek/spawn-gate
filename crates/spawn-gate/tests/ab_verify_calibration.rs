@@ -524,6 +524,11 @@ max_unproven_prod_loc = 10
 #[test]
 fn meta_ab_locked_classification_and_scorecard() {
     let fx = Fixture::new("meta");
+    // MetaAbLocked requires paired evidence like PairedAbRequired; the former
+    // vacuous 0-benchmark fixture pinned an acceptance hole (P1-1), so the
+    // manifest now declares a real paired benchmark stage (wide neutral band
+    // keeps the timing deterministic across hosts).
+    fx.write("bench.sh", &bench_script("0.05"));
     fx.write(
         "gate.toml",
         r#"schema = "spawn.gate.v1"
@@ -534,6 +539,16 @@ meta_paths = ["meta/**", "gate.toml"]
 id = "build"
 kind = "build"
 cmd = ["/bin/true"]
+[[stage]]
+id = "bench"
+kind = "benchmark"
+depends_on = ["build"]
+cmd = ["/bin/sh", "bench.sh"]
+[stage.paired_ab]
+runs = 1
+warmup = 0
+improved_ratio = 100.0
+regress_ratio = 0.01
 "#,
     );
     fx.commit("base");
@@ -542,13 +557,19 @@ cmd = ["/bin/true"]
 
     let md = fx.md("meta.md");
     let out = fx.run_verify(&["--md-out", md.to_str().unwrap()]);
-    assert_eq!(exit_code(&out), 0);
+    assert_eq!(
+        exit_code(&out),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let j = Fixture::json_stdout(&out);
     assert_eq!(j["ab_policy"]["policy"], "meta_ab_locked");
     assert_eq!(
         j["ab_policy"]["reason"]["reason"],
         "meta_verification_surface"
     );
+    assert_eq!(j["benchmarks"].as_array().unwrap().len(), 1);
     let md_text = fx.read_md("meta.md");
     assert!(md_text.contains("meta_ab_locked"));
     assert!(md_text.contains("MetaAB locked"));

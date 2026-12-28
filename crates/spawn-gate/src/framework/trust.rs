@@ -314,6 +314,28 @@ fn validate_floor_path(path: &str) -> Result<(), TrustViolation> {
     Ok(())
 }
 
+/// Combine two project trust-floor declarations by taking the strictly
+/// stronger bound from each layer (union of protected paths, strongest
+/// sandbox, enabled requirements, tightest timeout ceiling).
+#[must_use]
+pub fn merge_trust_floor_strongest(a: &TrustFloorIr, b: &TrustFloorIr) -> TrustFloorIr {
+    let protected_paths: Vec<String> = a
+        .protected_paths
+        .iter()
+        .chain(b.protected_paths.iter())
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    TrustFloorIr {
+        protected_paths,
+        min_sandbox: std::cmp::max(a.min_sandbox, b.min_sandbox),
+        require_static_audit: a.require_static_audit || b.require_static_audit,
+        forbid_empty_tests: a.forbid_empty_tests || b.forbid_empty_tests,
+        max_timeout_s: std::cmp::min(a.max_timeout_s, b.max_timeout_s),
+    }
+}
+
 /// Merge the platform floor with the project IR trust declaration under the
 /// monotonic strengthening rule.
 ///

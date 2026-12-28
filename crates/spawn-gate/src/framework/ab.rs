@@ -15,7 +15,6 @@
 //! == 1.0x` (so `1.05x == 10_500 bps`).
 
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,7 +22,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use super::dag::glob_match;
+use super::dag::rule_matches_path;
 
 // ---------------------------------------------------------------------------
 // Closed wire ADTs
@@ -376,6 +375,72 @@ pub struct AbPolicyConfig {
     pub check_commit_hygiene: bool,
 }
 
+/// Merge the candidate manifest's `[ab_policy]` with the base ref's policy
+/// under a monotonic "strongest wins" rule.
+///
+/// A candidate edit to `gate.toml` must never be able to strip `meta_paths`
+/// or `paired_paths`, disable the policy, loosen `max_prod_net_loc`, widen
+/// `non_prod_globs` exclusions, or disable commit hygiene. When the base ref
+/// declared `[ab_policy]`, any edit to the manifest file itself is also added
+/// to `meta_paths` so touching `gate.toml` always classifies as Meta A/B
+/// locked.
+#[must_use]
+pub fn merge_ab_policy_configs(
+    candidate: Option<&AbPolicyConfig>,
+    base: Option<&AbPolicyConfig>,
+    manifest_rel_path: Option<&str>,
+) -> Option<AbPolicyConfig> {
+    if candidate.is_none() && base.is_none() {
+        return None;
+    }
+    let mut merged = AbPolicyConfig::default();
+    if let Some(base_cfg) = base {
+        extend_unique(&mut merged.meta_paths, &base_cfg.meta_paths);
+        extend_unique(&mut merged.paired_paths, &base_cfg.paired_paths);
+        merged.non_prod_globs.clone_from(&base_cfg.non_prod_globs);
+        merged.max_prod_net_loc = base_cfg.max_prod_net_loc;
+        merged.check_commit_hygiene = base_cfg.check_commit_hygiene;
+    }
+    if let Some(cand_cfg) = candidate {
+        extend_unique(&mut merged.meta_paths, &cand_cfg.meta_paths);
+        extend_unique(&mut merged.paired_paths, &cand_cfg.paired_paths);
+        if let Some(base_cfg) = base {
+            // Non-prod exclusions are monotonic only downward: keep the
+            // patterns both sides agree on so a candidate cannot expand the
+            // exclusion set to hide production LOC.
+            merged.non_prod_globs = base_cfg
+                .non_prod_globs
+                .iter()
+                .filter(|pattern| cand_cfg.non_prod_globs.contains(pattern))
+                .cloned()
+                .collect();
+        } else {
+            merged.non_prod_globs.clone_from(&cand_cfg.non_prod_globs);
+        }
+        merged.max_prod_net_loc = match (merged.max_prod_net_loc, cand_cfg.max_prod_net_loc) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        merged.check_commit_hygiene |= cand_cfg.check_commit_hygiene;
+    }
+    if base.is_some()
+        && let Some(manifest_path) = manifest_rel_path
+    {
+        extend_unique(&mut merged.meta_paths, &[manifest_path.to_string()]);
+    }
+    Some(merged)
+}
+
+fn extend_unique(dst: &mut Vec<String>, extra: &[String]) {
+    for item in extra {
+        if !dst.contains(item) {
+            dst.push(item.clone());
+        }
+    }
+}
+
 /// Per-benchmark-stage paired A/B configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -549,12 +614,16 @@ struct GitOutput {
     stderr: String,
 }
 
-fn git_capture(workspace: &Path, args: &[&str]) -> Result<GitOutput, String> {
-    let output: Output = Command::new("git")
+fn git_raw_output(workspace: &Path, args: &[&str]) -> Result<Output, String> {
+    Command::new("git")
         .current_dir(workspace)
         .args(args)
         .output()
-        .map_err(|err| format!("failed to run git {}: {err}", args.join(" ")))?;
+        .map_err(|err| format!("failed to run git {}: {err}", args.join(" ")))
+}
+
+fn git_capture(workspace: &Path, args: &[&str]) -> Result<GitOutput, String> {
+    let output = git_raw_output(workspace, args)?;
     Ok(GitOutput {
         success: output.status.success(),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -575,7 +644,47 @@ pub fn resolve_ref_sha(workspace: &Path, ref_: &str) -> Result<String, String> {
     Ok(out.stdout.trim().to_string())
 }
 
-/// Compute the production/test LOC split via `git diff --numstat <git_base>`.
+/// Resolve the merge base of `<git_base>` and `HEAD`, failing closed when the
+/// histories share no common ancestor or git itself errors.
+pub(crate) fn resolve_merge_base(workspace: &Path, git_base: &str) -> Result<String, String> {
+    validate_git_ref(git_base)?;
+    let out = git_capture(workspace, &["merge-base", git_base, "HEAD"])?;
+    if !out.success {
+        return Err(format!(
+            "git merge-base {git_base} HEAD failed (no common ancestor or invalid ref): {}",
+            out.stderr.trim()
+        ));
+    }
+    let merge_base = out.stdout.trim();
+    if merge_base.is_empty() {
+        return Err(format!(
+            "git merge-base {git_base} HEAD returned no merge base"
+        ));
+    }
+    Ok(merge_base.to_string())
+}
+
+/// Count lines in a byte buffer using git's numstat convention (a trailing
+/// newline does not create an extra empty line, while a final unterminated
+/// line counts as one).
+#[allow(clippy::naive_bytecount)] // tiny local count; do not add a bytecount dependency
+fn count_text_lines(bytes: &[u8]) -> u64 {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let newlines = bytes.iter().filter(|byte| **byte == b'\n').count();
+    let newlines = u64::try_from(newlines).unwrap_or(u64::MAX);
+    if bytes.last() == Some(&b'\n') {
+        newlines
+    } else {
+        newlines.saturating_add(1)
+    }
+}
+
+/// Compute the production/test LOC split against the merge base of
+/// `<git_base>` and `HEAD`, plus untracked non-ignored files in the working
+/// tree. Uses `--no-renames` and NUL-delimited numstat output so renames and
+/// quoted paths cannot hide production locally or dodge `non_prod_globs`.
 #[allow(clippy::cast_possible_wrap)]
 pub fn compute_diff_stats(
     workspace: &Path,
@@ -583,11 +692,15 @@ pub fn compute_diff_stats(
     cfg: &AbPolicyConfig,
 ) -> Result<DiffStats, String> {
     validate_git_ref(git_base)?;
-    let out = git_capture(workspace, &["diff", "--numstat", git_base, "--"])?;
-    if !out.success {
+    let merge_base = resolve_merge_base(workspace, git_base)?;
+    let out = git_raw_output(
+        workspace,
+        &["diff", "--no-renames", "--numstat", "-z", &merge_base, "--"],
+    )?;
+    if !out.status.success() {
         return Err(format!(
-            "git diff --numstat {git_base} failed: {}",
-            out.stderr.trim()
+            "git diff --numstat {merge_base} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
 
@@ -599,32 +712,72 @@ pub fn compute_diff_stats(
     let mut test_ins = 0u64;
     let mut test_del = 0u64;
 
-    for line in out.stdout.lines() {
-        if line.is_empty() {
+    for record in out.stdout.split(|byte| *byte == 0) {
+        if record.is_empty() {
             continue;
         }
-        let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() < 3 {
-            continue;
-        }
+        let mut fields = record.splitn(3, |byte| *byte == b'\t');
+        let add_bytes = fields.next().unwrap_or(b"");
+        let del_bytes = fields.next().unwrap_or(b"");
+        let path_bytes = fields.next().unwrap_or(b"");
         files_changed += 1;
-        let (add_s, del_s, path) = (parts[0], parts[1], parts[2..].join("\t"));
+        let (Ok(add_s), Ok(del_s)) = (
+            std::str::from_utf8(add_bytes),
+            std::str::from_utf8(del_bytes),
+        ) else {
+            continue;
+        };
         // Binary / submodule numstat rows use `-` for both counts.
         let (Ok(add), Ok(del)) = (add_s.parse::<u64>(), del_s.parse::<u64>()) else {
             continue;
         };
         insertions += add;
         deletions += del;
+        let path = String::from_utf8_lossy(path_bytes);
         let non_prod = cfg
             .non_prod_globs
             .iter()
-            .any(|pattern| glob_match(pattern, &path));
+            .any(|pattern| rule_matches_path(pattern, &path));
         if non_prod {
             test_ins += add;
             test_del += del;
         } else {
             prod_ins += add;
             prod_del += del;
+        }
+    }
+
+    // Untracked production files are part of the candidate diff: include
+    // every non-ignored untracked file in the LOC accounting and classify it
+    // through the same `non_prod_globs` rules.
+    let others = git_raw_output(
+        workspace,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )?;
+    if !others.status.success() {
+        return Err(format!(
+            "git ls-files --others failed: {}",
+            String::from_utf8_lossy(&others.stderr).trim()
+        ));
+    }
+    for record in others.stdout.split(|byte| *byte == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let path = String::from_utf8_lossy(record);
+        let bytes = fs::read(workspace.join(&*path))
+            .map_err(|err| format!("read untracked file `{path}`: {err}"))?;
+        let lines = count_text_lines(&bytes);
+        files_changed += 1;
+        insertions += lines;
+        let non_prod = cfg
+            .non_prod_globs
+            .iter()
+            .any(|pattern| rule_matches_path(pattern, &path));
+        if non_prod {
+            test_ins += lines;
+        } else {
+            prod_ins += lines;
         }
     }
 
@@ -646,22 +799,21 @@ pub fn compute_diff_stats(
 }
 
 /// Scan `git rev-list <git_base>..HEAD` for forbidden trailers/identities.
-pub fn check_commit_hygiene(workspace: &Path, git_base: &str) -> Vec<AbViolation> {
+pub fn check_commit_hygiene(workspace: &Path, git_base: &str) -> Result<Vec<AbViolation>, String> {
+    validate_git_ref(git_base)?;
     let mut violations = Vec::new();
     let range = format!("{git_base}..HEAD");
-    let Ok(list) = git_capture(workspace, &["rev-list", &range]) else {
-        return violations;
-    };
+    let list = git_capture(workspace, &["rev-list", &range])?;
     if !list.success {
-        return violations;
+        return Err(format!(
+            "git rev-list {range} failed: {}",
+            list.stderr.trim()
+        ));
     }
     for sha in list.stdout.lines().map(str::trim).filter(|s| !s.is_empty()) {
-        let Ok(meta) = git_capture(workspace, &["log", "-1", "--format=%an%x1f%cn%x1f%B", sha])
-        else {
-            continue;
-        };
+        let meta = git_capture(workspace, &["log", "-1", "--format=%an%x1f%cn%x1f%B", sha])?;
         if !meta.success {
-            continue;
+            return Err(format!("git log -1 {sha} failed: {}", meta.stderr.trim()));
         }
         let mut fields = meta.stdout.split('\u{1f}');
         let author = fields.next().unwrap_or("").trim();
@@ -692,7 +844,7 @@ pub fn check_commit_hygiene(workspace: &Path, git_base: &str) -> Vec<AbViolation
             ));
         }
     }
-    violations
+    Ok(violations)
 }
 
 // ---------------------------------------------------------------------------
@@ -724,43 +876,62 @@ fn is_exempt_subject(lower: &str) -> bool {
 
 /// Classify the verification policy with strict precedence.
 ///
-/// Precedence: explicit override > meta-path globs > performance subjects >
-/// paired-path globs (non-fix/docs) > [`AbPolicy::DirectVerify`].
+/// Precedence: meta-path globs > performance subjects > paired-path globs
+/// (non-fix/docs) > [`AbPolicy::DirectVerify`]. Explicit overrides may
+/// strengthen the automatic classification, but `--ab-policy direct` and
+/// `--ab-policy paired` can never downgrade an automatically classified
+/// [`AbPolicy::MetaAbLocked`] change.
 pub fn classify_ab_policy(
     cfg: &AbPolicyConfig,
     commit_subjects: &[String],
     changed_paths: &[String],
     override_mode: Option<&str>,
 ) -> Result<AbPolicy, String> {
-    if let Some(mode) = override_mode {
-        match mode {
-            "auto" => {}
-            "direct" => return Ok(AbPolicy::DirectVerify {}),
-            "paired" => {
-                return Ok(AbPolicy::PairedAbRequired {
-                    reason: AbReason::ManualOverride {},
-                });
-            }
-            "meta" => {
-                return Ok(AbPolicy::MetaAbLocked {
-                    reason: AbReason::ManualOverride {},
-                });
-            }
-            other => {
-                return Err(format!(
-                    "invalid --ab-policy `{other}` (expected auto|direct|paired|meta)"
-                ));
-            }
-        }
+    if let Some(mode) = override_mode
+        && !matches!(mode, "auto" | "direct" | "paired" | "meta")
+    {
+        return Err(format!(
+            "invalid --ab-policy `{mode}` (expected auto|direct|paired|meta)"
+        ));
     }
 
+    let auto = classify_ab_policy_auto(cfg, commit_subjects, changed_paths);
+
+    match override_mode {
+        None | Some("auto") => Ok(auto),
+        Some("direct") => Ok(match auto {
+            AbPolicy::MetaAbLocked { .. } => auto,
+            _ => AbPolicy::DirectVerify {},
+        }),
+        Some("paired") => Ok(match auto {
+            AbPolicy::MetaAbLocked { .. } => auto,
+            _ => AbPolicy::PairedAbRequired {
+                reason: AbReason::ManualOverride {},
+            },
+        }),
+        Some("meta") => Ok(AbPolicy::MetaAbLocked {
+            reason: AbReason::ManualOverride {},
+        }),
+        Some(other) => Err(format!(
+            "invalid --ab-policy `{other}` (expected auto|direct|paired|meta)"
+        )),
+    }
+}
+
+/// Automatic classification (no explicit override): meta paths > performance
+/// subjects > paired paths > DirectVerify.
+fn classify_ab_policy_auto(
+    cfg: &AbPolicyConfig,
+    commit_subjects: &[String],
+    changed_paths: &[String],
+) -> AbPolicy {
     if changed_paths
         .iter()
-        .any(|path| cfg.meta_paths.iter().any(|g| glob_match(g, path)))
+        .any(|path| cfg.meta_paths.iter().any(|g| rule_matches_path(g, path)))
     {
-        return Ok(AbPolicy::MetaAbLocked {
+        return AbPolicy::MetaAbLocked {
             reason: AbReason::MetaVerificationSurface {},
-        });
+        };
     }
 
     let lowered: Vec<String> = commit_subjects
@@ -770,9 +941,9 @@ pub fn classify_ab_policy(
 
     for subject in &lowered {
         if !is_exempt_subject(subject) && is_performance_subject(subject) {
-            return Ok(AbPolicy::PairedAbRequired {
+            return AbPolicy::PairedAbRequired {
                 reason: AbReason::PerformanceOrTuningClaim {},
-            });
+            };
         }
     }
 
@@ -781,31 +952,35 @@ pub fn classify_ab_policy(
     if !all_exempt
         && changed_paths
             .iter()
-            .any(|path| cfg.paired_paths.iter().any(|g| glob_match(g, path)))
+            .any(|path| cfg.paired_paths.iter().any(|g| rule_matches_path(g, path)))
     {
-        return Ok(AbPolicy::PairedAbRequired {
+        return AbPolicy::PairedAbRequired {
             reason: AbReason::PolicyOrHotPathRefactor {},
-        });
+        };
     }
 
-    Ok(AbPolicy::DirectVerify {})
+    AbPolicy::DirectVerify {}
 }
 
-/// Collect commit subjects (`%s`) in `git_base..HEAD`.
-pub fn collect_commit_subjects(workspace: &Path, git_base: &str) -> Vec<String> {
-    git_capture(
-        workspace,
-        &["log", "--format=%s", &format!("{git_base}..HEAD")],
-    )
-    .map(|out| {
-        out.stdout
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect()
-    })
-    .unwrap_or_default()
+/// Collect commit subjects (`%s`) in `git_base..HEAD`, propagating git
+/// failures fail-closed.
+pub fn collect_commit_subjects(workspace: &Path, git_base: &str) -> Result<Vec<String>, String> {
+    validate_git_ref(git_base)?;
+    let range = format!("{git_base}..HEAD");
+    let out = git_capture(workspace, &["log", "--format=%s", &range])?;
+    if !out.success {
+        return Err(format!(
+            "git log --format=%s {range} failed: {}",
+            out.stderr.trim()
+        ));
+    }
+    Ok(out
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -909,6 +1084,9 @@ struct WorktreeGuard {
 
 impl WorktreeGuard {
     fn create(workspace: &Path, base_ref: &str) -> Result<Self, String> {
+        // Pin the base to its resolved SHA before creating the worktree so a
+        // moving ref cannot change what Base A checks out.
+        let pinned_ref = resolve_ref_sha(workspace, base_ref)?;
         let seq = WT_SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -925,7 +1103,7 @@ impl WorktreeGuard {
                 "add",
                 "--detach",
                 &worktree.display().to_string(),
-                base_ref,
+                &pinned_ref,
             ],
         )?;
         if !out.success {
@@ -1162,12 +1340,16 @@ pub fn run_paired_ab_stage(req: &PairedAbRequest<'_>) -> Result<PairedAbResult, 
     } else {
         0.0
     };
-    let verdict = AbBenchVerdict::classify(
-        base_median,
-        cand_median,
-        req.cfg.improved_ratio,
-        req.cfg.regress_ratio,
-    );
+    let verdict = if command_failed {
+        None
+    } else {
+        AbBenchVerdict::classify(
+            base_median,
+            cand_median,
+            req.cfg.improved_ratio,
+            req.cfg.regress_ratio,
+        )
+    };
     let speedup_bps = verdict.map_or(0, |v| match v {
         AbBenchVerdict::Improved { speedup_bps }
         | AbBenchVerdict::NeutralPlateau { speedup_bps }
@@ -1735,25 +1917,7 @@ pub fn rejected_scaffold(name: &str) -> serde_json::Value {
 
 /// Atomically write UTF-8 text (temp file + rename + fsync).
 pub fn write_text_atomic(path: &Path, content: &str) -> std::io::Result<()> {
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("scorecard");
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let tmp = dir.join(format!(".{file_name}.tmp-{}-{nanos}", std::process::id()));
-    {
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-    }
-    fs::rename(&tmp, path)?;
-    Ok(())
+    crate::emit::write_atomic(path, content, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -1961,5 +2125,130 @@ mod tests {
             ..PairedAbConfig::default()
         };
         assert!(ok.validate().is_ok());
+    }
+
+    #[test]
+    fn overrides_cannot_downgrade_meta_ab_locked() {
+        let cfg = AbPolicyConfig {
+            meta_paths: vec!["gate.toml".into(), "meta/**".into()],
+            paired_paths: vec!["crates/hot/**".into()],
+            ..AbPolicyConfig::default()
+        };
+        for override_mode in [Some("direct"), Some("paired")] {
+            assert_eq!(
+                classify_ab_policy(
+                    &cfg,
+                    &["feat: x".into()],
+                    &["meta/a.rs".into()],
+                    override_mode
+                )
+                .unwrap(),
+                AbPolicy::MetaAbLocked {
+                    reason: AbReason::MetaVerificationSurface {}
+                }
+            );
+        }
+        // A direct override still applies when automatic is not meta-locked.
+        assert_eq!(
+            classify_ab_policy(
+                &cfg,
+                &["perf: x".into()],
+                &["src/a.rs".into()],
+                Some("direct")
+            )
+            .unwrap(),
+            AbPolicy::DirectVerify {}
+        );
+        assert_eq!(
+            classify_ab_policy(
+                &cfg,
+                &["feat: x".into()],
+                &["src/a.rs".into()],
+                Some("paired")
+            )
+            .unwrap(),
+            AbPolicy::PairedAbRequired {
+                reason: AbReason::ManualOverride {}
+            }
+        );
+    }
+
+    #[test]
+    fn meta_and_paired_paths_match_normalized_components() {
+        let cfg = AbPolicyConfig {
+            meta_paths: vec!["meta/".into()],
+            paired_paths: vec!["crates/hot/".into()],
+            ..AbPolicyConfig::default()
+        };
+        for path in ["meta/", "meta", "./meta/surface.rs", "meta//surface.rs"] {
+            assert_eq!(
+                classify_ab_policy(&cfg, &["feat: x".into()], &[path.into()], None).unwrap(),
+                AbPolicy::MetaAbLocked {
+                    reason: AbReason::MetaVerificationSurface {}
+                },
+                "path={path}"
+            );
+        }
+        for path in ["crates/hot/", "crates/hot", "./crates//hot/x.rs"] {
+            assert_eq!(
+                classify_ab_policy(&cfg, &["feat: x".into()], &[path.into()], None).unwrap(),
+                AbPolicy::PairedAbRequired {
+                    reason: AbReason::PolicyOrHotPathRefactor {}
+                },
+                "path={path}"
+            );
+        }
+        assert!(!rule_matches_path("meta/", "meta-evil/x.rs"));
+    }
+
+    #[test]
+    fn merge_ab_policy_configs_is_monotonic_strongest_wins() {
+        let base = AbPolicyConfig {
+            meta_paths: vec!["meta/**".into()],
+            paired_paths: vec!["hot/**".into()],
+            non_prod_globs: vec!["docs/**".into(), "tests/**".into()],
+            max_prod_net_loc: Some(100),
+            check_commit_hygiene: true,
+        };
+        let candidate = AbPolicyConfig {
+            meta_paths: vec![],
+            paired_paths: vec![],
+            non_prod_globs: vec!["tests/**".into(), "src/**".into()],
+            max_prod_net_loc: None,
+            check_commit_hygiene: false,
+        };
+        let merged = merge_ab_policy_configs(Some(&candidate), Some(&base), None).unwrap();
+        assert_eq!(merged.meta_paths, vec!["meta/**".to_string()]);
+        assert_eq!(merged.paired_paths, vec!["hot/**".to_string()]);
+        // Only the intersection survives; candidate cannot expand exclusions.
+        assert_eq!(merged.non_prod_globs, vec!["tests/**".to_string()]);
+        assert_eq!(merged.max_prod_net_loc, Some(100));
+        assert!(merged.check_commit_hygiene);
+
+        // Base [ab_policy] present => manifest edits are meta-locked.
+        let merged =
+            merge_ab_policy_configs(Some(&candidate), Some(&base), Some("gate.toml")).unwrap();
+        assert!(merged.meta_paths.contains(&"gate.toml".to_string()));
+
+        // Candidate removing [ab_policy] entirely still inherits the base.
+        let inherited = merge_ab_policy_configs(None, Some(&base), Some("gate.toml")).unwrap();
+        assert!(inherited.meta_paths.contains(&"meta/**".to_string()));
+        assert!(inherited.meta_paths.contains(&"gate.toml".to_string()));
+        assert_eq!(inherited.max_prod_net_loc, Some(100));
+        assert!(merge_ab_policy_configs(None, None, Some("gate.toml")).is_none());
+    }
+
+    #[test]
+    fn git_helpers_propagate_errors_and_line_counting() {
+        assert_eq!(count_text_lines(b""), 0);
+        assert_eq!(count_text_lines(b"a"), 1);
+        assert_eq!(count_text_lines(b"a\n"), 1);
+        assert_eq!(count_text_lines(b"a\nb\n"), 2);
+        assert_eq!(count_text_lines(b"a\nb"), 2);
+
+        let missing = Path::new("/nonexistent-spawn-gate-ab-repo");
+        assert!(check_commit_hygiene(missing, "HEAD").is_err());
+        assert!(collect_commit_subjects(missing, "HEAD").is_err());
+        assert!(classify_ab_policy(&AbPolicyConfig::default(), &[], &[], Some("bogus")).is_err());
     }
 }

@@ -67,38 +67,6 @@ pub enum SeccompProfile {
     StrictScenario,
 }
 
-impl SeccompProfile {
-    /// Syscall names denied by this profile.
-    pub fn denied_syscalls(self) -> &'static [&'static str] {
-        match self {
-            Self::Disabled => &[],
-            Self::DefaultBuild => &[
-                "bpf",
-                "finit_module",
-                "init_module",
-                "kexec_file_load",
-                "kexec_load",
-                "ptrace",
-                "reboot",
-            ],
-            Self::StrictScenario => &[
-                "bpf",
-                "finit_module",
-                "init_module",
-                "kexec_file_load",
-                "kexec_load",
-                "mount",
-                "pivot_root",
-                "ptrace",
-                "reboot",
-                "setns",
-                "umount2",
-                "unshare",
-            ],
-        }
-    }
-}
-
 /// Host Unix-domain socket masking policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct SocketMaskPolicy {

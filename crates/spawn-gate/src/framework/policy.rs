@@ -60,12 +60,6 @@ impl StageVerdict {
         }
     }
 
-    /// Whether the verdict allows the pipeline to continue past the stage.
-    #[must_use]
-    pub fn is_passing(self) -> bool {
-        matches!(self, Self::Accepted | Self::Flaked)
-    }
-
     /// Severity rank used when combining several combinator verdicts.
     /// Higher is more severe; the ordering MUST match the precedence in
     /// [`combine_verdicts`]: metric regression outranks main-red, which
