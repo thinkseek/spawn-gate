@@ -178,3 +178,66 @@ fn sc15_repo_root_workspace_lints_allowed_nested_rejected() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("[workspace.lints]"), "stderr: {stderr}");
 }
+
+#[test]
+fn sc12_implicit_audit_lints_recognizes_src_bin_and_bare_crate_roots() {
+    let tmp = TempDir::new("sc12-roots");
+    let missing_forbid = b"pub fn main() {}\n";
+    let has_forbid = b"#![forbid(unsafe_code)]\npub fn main() {}\n";
+
+    // `crates/x/src/bin/tool.rs` is a Cargo target root and must require the
+    // crate-root `#![forbid(unsafe_code)]` marker in implicit mode.
+    tmp.write("crates/x/src/bin/tool.rs", missing_forbid);
+    let out = run(tmp.path(), &["audit-lints", "crates/x/src/bin/tool.rs"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "bin target root without forbid(unsafe_code) must fail: {out:?}"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("forbid(unsafe_code)"),
+        "expected MissingForbidUnsafe diagnostic: {stderr}"
+    );
+
+    tmp.write("crates/x/src/bin/ok.rs", has_forbid);
+    let out = run(tmp.path(), &["audit-lints", "crates/x/src/bin/ok.rs"]);
+    assert!(
+        out.status.success(),
+        "bin target root with forbid(unsafe_code) must pass: {out:?}"
+    );
+
+    // Nested `src/bin/<tool>/main.rs` target root is recognized too.
+    tmp.write("crates/x/src/bin/helper/main.rs", missing_forbid);
+    let out = run(
+        tmp.path(),
+        &["audit-lints", "crates/x/src/bin/helper/main.rs"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "nested bin main.rs target root must be audited as root: {out:?}"
+    );
+
+    // Bare `lib.rs` / `main.rs` roots are recognized.
+    for bare in ["lib.rs", "main.rs"] {
+        tmp.write(bare, missing_forbid);
+        let out = run(tmp.path(), &["audit-lints", bare]);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "bare {bare} root must require forbid(unsafe_code): {out:?}"
+        );
+    }
+
+    // Ordinary submodules under src/bin/<tool>/ remain submodule mode.
+    tmp.write("crates/x/src/bin/helper/module.rs", missing_forbid);
+    let out = run(
+        tmp.path(),
+        &["audit-lints", "crates/x/src/bin/helper/module.rs"],
+    );
+    assert!(
+        out.status.success(),
+        "bin helper module is not a crate root and must pass: {out:?}"
+    );
+}

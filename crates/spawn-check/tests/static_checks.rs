@@ -6369,3 +6369,62 @@ mod r9p15_child;
     );
     assert_no_violation(&report, "crossed a `macro_rules!` boundary");
 }
+
+#[test]
+fn sc10_nested_candidate_fake_workspace_cannot_suppress_purity_baseline() {
+    // Outer genuine attested workspace.
+    let ws = R5TempDir::new("sc10-nested");
+    ws.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/spawn-core\", \"crates/spawn-check\"]\n",
+    );
+    ws.write(
+        "crates/spawn-core/Cargo.toml",
+        "[package]\nname = \"spawn-core\"\nversion = \"0.1.0\"\n",
+    );
+    ws.write(
+        "crates/spawn-check/Cargo.toml",
+        "[package]\nname = \"spawn-check\"\nversion = \"0.1.0\"\n",
+    );
+
+    // Candidate plants a nested fake workspace inside the audited spawn-core
+    // source tree. Its own relative layout below the nested root matches the
+    // pinned `crates/spawn-core/src/time.rs` suffix; the outermost-workspace
+    // search must NOT let this self-attested nested root suppress the finding.
+    let fake = "crates/spawn-core/src/nested-fake";
+    // Even a nested candidate-planted `.git` marker must not truncate the
+    // outermost-workspace search before the genuine enclosing workspace.
+    std::fs::create_dir_all(ws.path.join(fake).join(".git")).expect("create nested fake .git");
+    ws.write(
+        &format!("{fake}/Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/spawn-core\", \"crates/spawn-check\"]\n",
+    );
+    ws.write(
+        &format!("{fake}/crates/spawn-core/Cargo.toml"),
+        "[package]\nname = \"spawn-core\"\nversion = \"0.1.0\"\n",
+    );
+    ws.write(
+        &format!("{fake}/crates/spawn-check/Cargo.toml"),
+        "[package]\nname = \"spawn-check\"\nversion = \"0.1.0\"\n",
+    );
+    let (live, suppressed) = r5_ratchet_file(
+        &ws,
+        &format!("{fake}/crates/spawn-core/src/time.rs"),
+        "fn nested() { let _ = std::time::SystemTime::now(); }\n",
+    );
+    assert_eq!(
+        suppressed, 0,
+        "nested fake workspace must not suppress the purity baseline"
+    );
+    assert_eq!(live.len(), 1, "impure nested file stays live: {live:?}");
+    assert!(live[0].message.contains("SystemTime::now"));
+
+    // The genuine pinned path under the outer workspace still ratchets.
+    let (live, suppressed) = r5_ratchet_file(
+        &ws,
+        "crates/spawn-core/src/time.rs",
+        "fn genuine() { let _ = std::time::SystemTime::now(); }\n",
+    );
+    assert_eq!(suppressed, 1, "genuine pinned site must still suppress");
+    assert!(live.is_empty(), "genuine site had live findings: {live:?}");
+}

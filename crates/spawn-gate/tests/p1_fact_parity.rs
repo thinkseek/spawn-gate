@@ -172,7 +172,7 @@ fn cached_objective_req(name: &str, result: BaseCacheResult) -> GateRequest {
         runs_alone: BTreeMap::new(),
         depends_on: BTreeMap::new(),
     };
-    let key = gate_base_cache_key(&req, name);
+    let key = gate_base_cache_key(&req, name).expect("valid cache fingerprints");
     req.base_cache.insert(key, result);
     req
 }

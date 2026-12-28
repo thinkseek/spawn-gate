@@ -38,7 +38,8 @@ use std::time::Duration;
 
 use spawn_gate::{
     ProcessExecutor, RunTree, ScenarioExecutor, StartupAck, build_scenario_profile,
-    build_scenario_profile_with_fhs, run_acked_prepared_launch, validate_scenario_basename,
+    build_scenario_profile_with_fhs, run_acked_prepared_launch,
+    run_acked_prepared_launch_with_timeouts, validate_scenario_basename,
 };
 use spawn_sandbox::{BwrapBackend, MountSpec, SandboxBackend, SandboxProfile};
 
@@ -562,6 +563,16 @@ fn startup_ack_round_trips_exact_token_over_fifo() {
         .wait_for_token(Duration::from_secs(5))
         .expect("reader forwards the token");
     assert_eq!(received, ack.token(), "exact token must round-trip");
+    let ack_dir = ack
+        .fifo_path()
+        .parent()
+        .expect("fifo lives in its private dir")
+        .to_path_buf();
+    drop(ack);
+    assert!(
+        !ack_dir.exists(),
+        "StartupAck Drop must remove the private 0700 ack dir"
+    );
 }
 
 #[test]
@@ -750,4 +761,103 @@ fn scenario_profile_plan_argv_carries_plain_wrapper_tail() {
     let prepared = plan.prepare_launch().expect("prepare_launch");
     drop(prepared);
     eprintln!("SANDBOX_WIRING_PROFILE_ARGV_OK tail_len=5 plain_wrapper");
+}
+
+#[test]
+fn gt8_post_ack_wait_and_drain_joins_are_bounded() {
+    let tmp = TempDir::new("live-post-ack");
+    let (executor, tree, scenarios) = live_executor(&tmp);
+
+    // (1) A scenario that hangs after acknowledging must be terminated at the
+    // bounded post-ack timeout instead of waiting forever.
+    write_file(
+        &scenarios,
+        "hang-after-ack.sh",
+        b"while :; do sleep 0.05; done\n",
+    );
+    let ack = StartupAck::start().expect("ack starts");
+    let profile = build_scenario_profile_with_fhs(
+        &tree,
+        &scenarios,
+        &executor.host_home,
+        &[],
+        None,
+        "hang-after-ack.sh",
+        Some(&ack),
+        &executor.fhs_roots,
+    )
+    .expect("hang profile builds");
+    let prepared = executor
+        .backend
+        .plan(&profile)
+        .expect("hang profile plans")
+        .prepare_launch()
+        .expect("hang launch prepares");
+    let started = std::time::Instant::now();
+    let err = run_acked_prepared_launch_with_timeouts(
+        prepared,
+        &ack,
+        Duration::from_secs(5),
+        Duration::from_millis(300),
+        Duration::from_millis(200),
+        "hang-after-ack.sh",
+    )
+    .expect_err("hanging scenario must hit the post-ack timeout");
+    let elapsed = started.elapsed();
+    assert!(
+        err.contains("scenario_timeout"),
+        "post-ack timeout error must carry sentinel: {err}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "post-ack timeout must be prompt (300ms), took {elapsed:?}: {err}"
+    );
+
+    // (2) A leader that exits 0 while a background descendant keeps the pipe
+    // write ends open must return after the bounded drain grace, not hang on
+    // the reader-thread join until the descendant exits.
+    write_file(
+        &scenarios,
+        "pipe-holder.sh",
+        b"sleep 1 &\necho LEADER_EXIT\n",
+    );
+    let ack2 = StartupAck::start().expect("ack2 starts");
+    let profile2 = build_scenario_profile_with_fhs(
+        &tree,
+        &scenarios,
+        &executor.host_home,
+        &[],
+        None,
+        "pipe-holder.sh",
+        Some(&ack2),
+        &executor.fhs_roots,
+    )
+    .expect("pipe-holder profile builds");
+    let prepared2 = executor
+        .backend
+        .plan(&profile2)
+        .expect("pipe-holder profile plans")
+        .prepare_launch()
+        .expect("pipe-holder launch prepares");
+    let started2 = std::time::Instant::now();
+    let outcome = run_acked_prepared_launch_with_timeouts(
+        prepared2,
+        &ack2,
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+        Duration::from_millis(200),
+        "pipe-holder.sh",
+    )
+    .expect("leader exit must yield an outcome");
+    let elapsed2 = started2.elapsed();
+    assert_eq!(outcome.exit_code, 0);
+    assert!(
+        outcome.stdout.contains("LEADER_EXIT"),
+        "stdout={}",
+        outcome.stdout
+    );
+    assert!(
+        elapsed2 < Duration::from_millis(900),
+        "drain join must detach after the 200ms grace (background sleeper 1s), took {elapsed2:?}"
+    );
 }

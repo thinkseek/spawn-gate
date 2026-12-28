@@ -292,24 +292,39 @@ fn baseline_entry_for_path(path: &str) -> Option<&'static CorePurityBaselineEntr
     // the real tree; fall back to the lexical absolute path for in-memory
     // fixtures whose path does not exist on disk.
     let file_path = fs::canonicalize(&lexical).unwrap_or(lexical);
-    let mut dir = if file_path.is_dir() {
+    let dir = if file_path.is_dir() {
         file_path.clone()
     } else {
         file_path.parent()?.to_path_buf()
     };
+    // SC-10: a candidate can plant a nested fake workspace inside the audited
+    // spawn-core tree (its own Cargo.toml + crates/spawn-core and
+    // crates/spawn-check manifests whose relative path matches a pinned
+    // entry) to self-attest and suppress a live purity finding. Walk all
+    // ancestors to the filesystem root and select the OUTERMOST verified
+    // workspace root, never the first nested candidate manifest or a
+    // candidate-planted nested `.git` marker (which must not truncate the
+    // search before the genuine enclosing workspace).
+    let mut ancestors = Vec::new();
+    let mut cursor = dir;
     loop {
-        if verified_spawn_workspace(&dir) {
-            let rel = file_path.strip_prefix(&dir).ok()?;
-            let rel_slash = rel.to_string_lossy().replace('\\', "/");
-            return CORE_PURITY_BASELINE
-                .iter()
-                .find(|entry| entry.path_suffix == rel_slash);
-        }
-        if !dir.pop() {
+        ancestors.push(cursor.clone());
+        if !cursor.pop() {
             break;
         }
     }
-    None
+    let mut verified_root: Option<PathBuf> = None;
+    for ancestor in &ancestors {
+        if verified_spawn_workspace(ancestor) {
+            verified_root = Some(ancestor.clone());
+        }
+    }
+    let root = verified_root?;
+    let rel = file_path.strip_prefix(&root).ok()?;
+    let rel_slash = rel.to_string_lossy().replace('\\', "/");
+    CORE_PURITY_BASELINE
+        .iter()
+        .find(|entry| entry.path_suffix == rel_slash)
 }
 
 /// Return `true` when `diag` corresponds to a pinned baseline entry for the

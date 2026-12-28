@@ -271,11 +271,11 @@ fn cmd_audit_lints(args: &[String]) -> ExitCode {
         let diags = if let Some(explicit) = mode {
             audit_rust_lints(path, &src, explicit)
         } else {
-            // Backwards-compatible path heuristic for direct CLI callers.
-            let is_root = path.ends_with("/src/lib.rs")
-                || path.ends_with("/src/main.rs")
-                || path == "src/lib.rs"
-                || path == "src/main.rs";
+            // SC-12: implicit mode recognizes bare `lib.rs`/`main.rs` crate
+            // roots AND `src/bin/<tool>.rs` / `src/bin/<tool>/main.rs` target
+            // roots anywhere beneath a `src/` directory, not just
+            // `/src/lib.rs` + `/src/main.rs`.
+            let is_root = audit_path_is_crate_root(path);
             audit_crate_lint_attrs(path, &src, is_root)
         };
         if print_diagnostics(&diags) {
@@ -546,6 +546,28 @@ fn audit_is_src_target_root(rel_slash: &str) -> bool {
     let components: Vec<&str> = rel_slash.split('/').collect();
     matches!(components.as_slice(), ["bin", name] if name.ends_with(".rs") && !name.starts_with('.'))
         || matches!(components.as_slice(), ["bin", _tool, "main.rs"])
+}
+
+/// Whether a CLI-supplied source path denotes a Cargo target root (SC-12):
+/// bare `lib.rs` / `main.rs`, a file directly under any `src/` directory
+/// matching [`audit_is_src_target_root`] (`src/lib.rs`, `src/main.rs`,
+/// `src/bin/<tool>.rs`, `src/bin/<tool>/main.rs`, including
+/// `crates/<crate>/src/...` and `./`-prefixed relative spellings).
+fn audit_path_is_crate_root(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let mut trimmed = normalized.as_str();
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+    if matches!(trimmed, "lib.rs" | "main.rs") {
+        return true;
+    }
+    let components: Vec<&str> = trimmed.split('/').collect();
+    let Some(src_index) = components.iter().rposition(|component| *component == "src") else {
+        return false;
+    };
+    let rel_slash = components[src_index + 1..].join("/");
+    audit_is_src_target_root(&rel_slash)
 }
 
 /// Parent directory of a declaring file, falling back to `.` for a root-level

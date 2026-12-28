@@ -144,6 +144,22 @@ impl StartupAck {
     fn start_unix() -> Result<Self, String> {
         use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt};
 
+        /// Removes the private ack directory on every failure path (including
+        /// an early `?`, e.g. reader-thread spawn failure) until disarmed once
+        /// the `StartupAck` succeeds and takes ownership of the cleanup.
+        struct AckDirCleanup {
+            dir: PathBuf,
+            armed: bool,
+        }
+
+        impl Drop for AckDirCleanup {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = std::fs::remove_dir_all(&self.dir);
+                }
+            }
+        }
+
         let seq = ACK_SEQ.fetch_add(1, Ordering::Relaxed);
         let now_ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -162,13 +178,16 @@ impl StartupAck {
             .mode(0o700)
             .create(&dir)
             .map_err(|err| format!("create startup ack dir {}: {err}", dir.display()))?;
+        let mut cleanup = AckDirCleanup {
+            dir: dir.clone(),
+            armed: true,
+        };
         let fifo = dir.join("ack.fifo");
         let mkfifo = Command::new("mkfifo")
             .arg(&fifo)
             .status()
             .map_err(|err| format!("run mkfifo for {}: {err}", fifo.display()))?;
         if !mkfifo.success() {
-            let _ = std::fs::remove_dir_all(&dir);
             return Err(format!(
                 "mkfifo failed for {}: status {mkfifo}",
                 fifo.display()
@@ -177,7 +196,6 @@ impl StartupAck {
         let metadata = std::fs::symlink_metadata(&fifo)
             .map_err(|err| format!("stat ack fifo {}: {err}", fifo.display()))?;
         if !metadata.file_type().is_fifo() {
-            let _ = std::fs::remove_dir_all(&dir);
             return Err(format!("ack path {} is not a FIFO", fifo.display()));
         }
 
@@ -190,10 +208,7 @@ impl StartupAck {
             .read(true)
             .custom_flags(O_NONBLOCK)
             .open(&fifo)
-            .map_err(|err| {
-                let _ = std::fs::remove_dir_all(&dir);
-                format!("open startup ack fifo read end {}: {err}", fifo.display())
-            })?;
+            .map_err(|err| format!("open startup ack fifo read end {}: {err}", fifo.display()))?;
 
         let (tx, rx) = mpsc::channel::<Result<String, String>>();
         let stop = Arc::new(AtomicBool::new(false));
@@ -203,6 +218,7 @@ impl StartupAck {
             .spawn(move || ack_reader_loop(read_file, tx, reader_stop))
             .map_err(|err| format!("spawn startup ack reader thread: {err}"))?;
 
+        cleanup.armed = false;
         Ok(Self {
             dir,
             fifo,
@@ -571,12 +587,23 @@ pub struct ProcessExecutor {
 
 /// Maximum time the trusted wrapper may take to open the scenario FD and
 /// write the startup ack while the child is already running. This bounds a
-/// hung wrapper / sandbox startup failure IN FLIGHT (Codex R3 P1 #8); the
-/// scenario's own runtime after the ack is not bounded here.
+/// hung wrapper / sandbox startup failure IN FLIGHT (Codex R3 P1 #8).
 pub const STARTUP_ACK_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Maximum time a scenario may run after the startup ack succeeded. GT-8:
+/// bounds a hanging scenario so the gate can never wait forever.
+pub const SCENARIO_POST_ACK_TIMEOUT: Duration = Duration::from_hours(1);
+
+/// Bounded grace for draining stdout/stderr reader threads after the child
+/// exits. GT-8: a pipe-holding descendant can keep a stream open, so joins
+/// must be bounded instead of blocking the gate forever.
+pub const SCENARIO_DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 /// Poll interval for the ack channel while interleaving child-exit checks.
 const ACK_POLL_SLICE: Duration = Duration::from_millis(100);
+
+/// Poll interval for the bounded post-ack child wait / drain joins.
+const POST_ACK_POLL_SLICE: Duration = Duration::from_millis(10);
 
 impl ScenarioExecutor for ProcessExecutor {
     fn run(&mut self, tree: RunTree, scenario: &str) -> Result<RunOutcome, String> {
@@ -615,16 +642,18 @@ impl ScenarioExecutor for ProcessExecutor {
 }
 
 /// Spawn a prepared sandbox launch and drive the FD-3 startup-ack handshake
-/// with an in-flight deadline, then drain the child's stdout/stderr on helper
-/// threads and wait for completion.
+/// with an in-flight deadline, then wait (bounded) for completion and drain
+/// the child's stdout/stderr on helper threads (bounded).
 ///
 /// The ack is raced against [`Child::try_wait`] and `deadline` WHILE the
 /// child runs: if the child exits before a valid ack, or the deadline
 /// expires, the child is killed and reaped and the call returns an
 /// `Err` carrying the `sandbox_never_started` sentinel (so
 /// [`scenario_run`] maps it to the `sandbox_never_started` HostFault
-/// evidence). On a matching ack the child is waited to completion and the
-/// captured streams are returned as a [`RunOutcome`].
+/// evidence). On a matching ack the child is waited with
+/// [`SCENARIO_POST_ACK_TIMEOUT`] and captured streams are drained with
+/// [`SCENARIO_DRAIN_GRACE`], so neither a hanging scenario nor a pipe-holding
+/// descendant can block the gate forever.
 ///
 /// This helper is public so live wiring tests can drive a custom prepared
 /// launch (for example a wrapper that never acknowledges) with a short
@@ -632,12 +661,39 @@ impl ScenarioExecutor for ProcessExecutor {
 ///
 /// # Errors
 ///
-/// Returns a human-readable infrastructure error for spawn/wait failures and
-/// for every failed startup handshake.
+/// Returns a human-readable infrastructure error for spawn/wait failures,
+/// post-ack timeouts, and every failed startup handshake.
 pub fn run_acked_prepared_launch(
-    mut prepared: PreparedLaunch,
+    prepared: PreparedLaunch,
     ack: &StartupAck,
     deadline: Duration,
+    scenario: &str,
+) -> Result<RunOutcome, String> {
+    run_acked_prepared_launch_with_timeouts(
+        prepared,
+        ack,
+        deadline,
+        SCENARIO_POST_ACK_TIMEOUT,
+        SCENARIO_DRAIN_GRACE,
+        scenario,
+    )
+}
+
+/// Like [`run_acked_prepared_launch`] with explicit post-ack wait timeout and
+/// drain-join grace (GT-8). Tests use short timeouts here to prove a hanging
+/// scenario or pipe-holding descendant returns promptly.
+///
+/// # Errors
+///
+/// Returns a human-readable infrastructure error for spawn/wait failures,
+/// post-ack timeouts, and every failed startup handshake.
+#[allow(clippy::too_many_lines)]
+pub fn run_acked_prepared_launch_with_timeouts(
+    mut prepared: PreparedLaunch,
+    ack: &StartupAck,
+    startup_deadline: Duration,
+    post_ack_timeout: Duration,
+    drain_grace: Duration,
     scenario: &str,
 ) -> Result<RunOutcome, String> {
     prepared.stdin(Stdio::null());
@@ -651,8 +707,8 @@ pub fn run_acked_prepared_launch(
     let stderr_pipe = child.stderr.take();
     let stdout_buf = Arc::new(Mutex::new(Vec::new()));
     let stderr_buf = Arc::new(Mutex::new(Vec::new()));
-    let out_drain = spawn_output_drain(stdout_pipe, Arc::clone(&stdout_buf));
-    let err_drain = spawn_output_drain(stderr_pipe, Arc::clone(&stderr_buf));
+    let mut out_drain = spawn_output_drain(stdout_pipe, Arc::clone(&stdout_buf));
+    let mut err_drain = spawn_output_drain(stderr_pipe, Arc::clone(&stderr_buf));
 
     // Race the exact ack token against early child exit and the deadline.
     let token = loop {
@@ -672,13 +728,12 @@ pub fn run_acked_prepared_launch(
                     ));
                 }
                 Ok(None) => {
-                    if spawn_start.elapsed() >= deadline {
+                    if spawn_start.elapsed() >= startup_deadline {
                         let stderr = drain_buffer(&stderr_buf);
                         terminate_child_detached(child, out_drain, err_drain);
                         return Err(format!(
-                            "sandbox_never_started: startup ack deadline ({:.0?}) expired for scenario \
+                            "sandbox_never_started: startup ack deadline ({startup_deadline:?}) expired for scenario \
                                  `{scenario}` while the child was still running; terminated it; stderr tail: {}",
-                            deadline,
                             stderr_tail(&String::from_utf8_lossy(&stderr))
                         ));
                     }
@@ -713,17 +768,39 @@ pub fn run_acked_prepared_launch(
     }
 
     // Ack verified: the wrapper opened the scenario FD and the handshake is
-    // done. Wait for the scenario itself to finish; the drain threads collect
-    // the streams and reach EOF when the child closes its pipe ends.
-    let status = child
-        .wait()
-        .map_err(|err| format!("wait for scenario `{scenario}`: {err}"))?;
-    if let Some(handle) = out_drain {
-        let _ = handle.join();
-    }
-    if let Some(handle) = err_drain {
-        let _ = handle.join();
-    }
+    // done. Wait for the scenario itself to finish with a bounded post-ack
+    // deadline so a hanging scenario cannot block the gate forever.
+    let post_ack_deadline = Instant::now() + post_ack_timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= post_ack_deadline {
+                    let stderr = drain_buffer(&stderr_buf);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(out_drain);
+                    drop(err_drain);
+                    return Err(format!(
+                        "scenario_timeout: scenario `{scenario}` exceeded the post-ack timeout \
+                         ({post_ack_timeout:?}); terminated it; stderr tail: {}",
+                        stderr_tail(&String::from_utf8_lossy(&stderr))
+                    ));
+                }
+                thread::sleep(POST_ACK_POLL_SLICE);
+            }
+            Err(err) => {
+                terminate_child_detached(child, out_drain, err_drain);
+                return Err(format!("wait for scenario `{scenario}`: {err}"));
+            }
+        }
+    };
+    // Bound the reader-thread drains too: a descendant that inherited the
+    // pipe write ends can keep them open after the leader exits, so detach
+    // the readers once the grace elapses instead of joining forever.
+    let drain_deadline = Instant::now() + drain_grace;
+    join_output_drain_bounded(out_drain.take(), drain_deadline);
+    join_output_drain_bounded(err_drain.take(), drain_deadline);
     let duration_ms = u64::try_from(spawn_start.elapsed().as_millis()).unwrap_or(u64::MAX);
     let stdout = String::from_utf8_lossy(&drain_buffer(&stdout_buf)).into_owned();
     let stderr = String::from_utf8_lossy(&drain_buffer(&stderr_buf)).into_owned();
@@ -733,6 +810,22 @@ pub fn run_acked_prepared_launch(
         stderr,
         duration_ms,
     })
+}
+
+/// Join an optional output-drain reader thread with a shared deadline. If the
+/// thread is still blocked at the deadline (a pipe-holding descendant escaped
+/// the leader), the handle is detached on drop.
+fn join_output_drain_bounded(handle: Option<JoinHandle<()>>, deadline: Instant) {
+    let Some(handle) = handle else {
+        return;
+    };
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            return;
+        }
+        thread::sleep(POST_ACK_POLL_SLICE);
+    }
+    let _ = handle.join();
 }
 
 /// Per-stream cap for scenario-runner output drains (256 KiB). Output beyond
@@ -1069,11 +1162,39 @@ struct BaselinePlan {
 /// The caller never supplies a key string; [`BaseCacheKey::compute_v2`]
 /// length-prefixes every field and normalizes dependency ordering, so any
 /// changed input yields a different key and a stale store entry misses.
-pub fn gate_base_cache_key(req: &GateRequest, name: &str) -> BaseCacheKey {
-    let scenario_bytes: &[u8] = match req.cache_fingerprints.scenario_bytes.get(name) {
-        Some(bytes) => bytes.as_slice(),
-        None => &[],
-    };
+///
+/// GT-11: fail closed instead of minting a key from missing/empty inputs.
+/// A missing or empty scenario body, or any empty environment/toolchain
+/// fingerprint, is rejected with an error (mirroring the CLI `cache-key`
+/// strictness in `main.rs`). This prevents distinct broken inputs from
+/// collapsing onto the same empty-bytes/empty-fingerprint key and matching a
+/// stale `base_cache` entry.
+pub fn gate_base_cache_key(req: &GateRequest, name: &str) -> Result<BaseCacheKey, String> {
+    for (label, value) in [
+        ("gate_key", req.cache_fingerprints.gate_key.as_str()),
+        (
+            "toolchain_key",
+            req.cache_fingerprints.toolchain_key.as_str(),
+        ),
+        (
+            "scenarios_key",
+            req.cache_fingerprints.scenarios_key.as_str(),
+        ),
+        ("binds_key", req.cache_fingerprints.binds_key.as_str()),
+    ] {
+        if value.is_empty() {
+            return Err(format!(
+                "base cache fingerprint `{label}` is empty for scenario `{name}`"
+            ));
+        }
+    }
+    let scenario_bytes: &[u8] = req
+        .cache_fingerprints
+        .scenario_bytes
+        .get(name)
+        .filter(|bytes| !bytes.is_empty())
+        .map(Vec::as_slice)
+        .ok_or_else(|| format!("base cache scenario bytes are missing or empty for `{name}`"))?;
     let runs_alone = req
         .cache_fingerprints
         .runs_alone
@@ -1101,7 +1222,7 @@ pub fn gate_base_cache_key(req: &GateRequest, name: &str) -> BaseCacheKey {
         runs_alone,
         depends_on: &depends_on,
     };
-    BaseCacheKey::compute_v2(&inputs)
+    Ok(BaseCacheKey::compute_v2(&inputs))
 }
 
 /// Baseline phase (`gate.sh` base jobs, all before the candidate phase):
@@ -1133,23 +1254,33 @@ fn run_baseline_phase(
         }
 
         let objective_base = if spec.kind == ScenarioKind::Objective {
-            let cache_key = gate_base_cache_key(req, &spec.name);
-            let disposition = match req.base_cache.get(&cache_key).copied() {
-                Some(result) => {
-                    let key = cache_key.as_str();
-                    match result {
-                        BaseCacheResult::Unsolved => log_lines.push(format!(
-                            "| {}: base cache key {key} records it unsolved (red on main): reused, no candidate run",
-                            spec.name
-                        )),
-                        BaseCacheResult::Solved => log_lines.push(format!(
-                            "| {}: base cache key {key} records it solved: candidate regression flow",
-                            spec.name
-                        )),
-                    }
-                    result
+            let cache_key = match gate_base_cache_key(req, &spec.name) {
+                Ok(key) => Some(key),
+                Err(reason) => {
+                    log_lines.push(format!(
+                        "| {}: base cache key unavailable ({reason}); classifying the base without cache reuse",
+                        spec.name
+                    ));
+                    None
                 }
-                None => match classify_objective_base(req, &spec.name, exec, log_lines)? {
+            };
+            let disposition = if let Some(cache_key) = cache_key
+                && let Some(result) = req.base_cache.get(&cache_key).copied()
+            {
+                let key = cache_key.as_str();
+                match result {
+                    BaseCacheResult::Unsolved => log_lines.push(format!(
+                        "| {}: base cache key {key} records it unsolved (red on main): reused, no candidate run",
+                        spec.name
+                    )),
+                    BaseCacheResult::Solved => log_lines.push(format!(
+                        "| {}: base cache key {key} records it solved: candidate regression flow",
+                        spec.name
+                    )),
+                }
+                result
+            } else {
+                match classify_objective_base(req, &spec.name, exec, log_lines)? {
                     BaseClassification::Unsolved => {
                         log_lines.push(format!(
                             "| {}: the base exited 1 on two runs that agree: unsolved on the base; not a regression",
@@ -1158,7 +1289,7 @@ fn run_baseline_phase(
                         BaseCacheResult::Unsolved
                     }
                     BaseClassification::Solved => BaseCacheResult::Solved,
-                },
+                }
             };
             Some(disposition)
         } else {
