@@ -17,6 +17,7 @@ syn = { version = "3", default-features = false, features = ["full", "parsing", 
 # origin/main's locked `toml` dependency graph (no display/toml_writer or
 # std/indexmap pull) so offline gate resolution stays self-contained.
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
+unicode-ident = "1"
 
 [lints]
 workspace = true

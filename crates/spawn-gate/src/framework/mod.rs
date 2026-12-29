@@ -56,8 +56,8 @@ pub use manifest::{
     validate_base_anchored_manifest_snapshot, validate_base_anchored_stage_contracts,
 };
 pub use plugin::{
-    LoadedPlugin, PluginError, PluginRegistry, PluginSnapshot, RoBind, ScenarioSnapshotVault,
-    SealedRef, SealedScript, StageExecError, StageExecRequest, StageExecResult, StageExecutor,
+    LoadedPlugin, PluginError, PluginRegistry, RoBind, ScenarioSnapshotVault, SealedRef,
+    SealedScript, StageExecError, StageExecRequest, StageExecResult, StageExecutor,
     SubprocessStageExecutor, resolve_program, sha256_file, sha256_hex,
     validate_http_judge_endpoint, verify_sealed_ref,
 };
@@ -396,7 +396,6 @@ fn registry_exit_code(error: &PluginError) -> u8 {
         | PluginError::ShaMismatch { .. }
         | PluginError::HttpEndpoint { .. }
         | PluginError::NotFound { .. }
-        | PluginError::Reload { .. }
         | PluginError::SnapshotWrite { .. }
         | PluginError::SourceIdentity { .. }
         | PluginError::SnapshotVerify { .. } => 1,
@@ -739,8 +738,12 @@ fn parse_verify_args(args: &[String]) -> Result<VerifyCliOpts, String> {
 
 /// Collect sorted unique changed paths inside `workspace` relative to
 /// `git_base` (committed diff `<ref>...HEAD`, unstaged, staged, and untracked
-/// non-ignored files). Fails closed if `<ref>` is invalid or git fails.
-fn collect_git_changed_paths(workspace: &Path, git_base: &str) -> Result<Vec<String>, String> {
+/// non-ignored files), also returning `(merge_base, visible_untracked)` so
+/// `verify` computes visible untracked files only once per run.
+fn collect_git_changed_paths(
+    workspace: &Path,
+    git_base: &str,
+) -> Result<(Vec<String>, String, Vec<String>), String> {
     validate_git_ref(git_base).map_err(|_| format!("invalid --git-base ref `{git_base}`"))?;
     ab::reject_hidden_index_flags(workspace)?;
 
@@ -786,26 +789,32 @@ fn collect_git_changed_paths(workspace: &Path, git_base: &str) -> Result<Vec<Str
     // embedded nested repository directories into their contained files so a
     // candidate cannot hide production or protected paths in either.
     let merge_base = ab::resolve_merge_base(workspace, git_base)?;
-    for path in ab::list_visible_untracked(workspace, &merge_base)? {
-        paths.insert(path);
+    let visible_untracked = ab::list_visible_untracked(workspace, &merge_base)?;
+    for path in &visible_untracked {
+        paths.insert(path.clone());
     }
-    Ok(paths.into_iter().collect())
+    Ok((paths.into_iter().collect(), merge_base, visible_untracked))
 }
+
+type CachedUntracked = Option<(String, Vec<String>)>;
 
 fn load_verify_changed(
     source: &VerifyChangedSource,
     workspace: &Path,
     pinned_git_base: Option<&str>,
-) -> Result<(Vec<String>, bool), String> {
+) -> Result<(Vec<String>, bool, CachedUntracked), String> {
     match source {
-        VerifyChangedSource::None | VerifyChangedSource::All => Ok((Vec::new(), false)),
+        VerifyChangedSource::None | VerifyChangedSource::All => Ok((Vec::new(), false, None)),
         VerifyChangedSource::GitBase(_) => {
             let git_base = pinned_git_base
                 .ok_or_else(|| "internal error: --git-base ref was not pinned".to_string())?;
-            Ok((collect_git_changed_paths(workspace, git_base)?, true))
+            let (paths, merge_base, untracked) = collect_git_changed_paths(workspace, git_base)?;
+            Ok((paths, true, Some((merge_base, untracked))))
         }
-        VerifyChangedSource::ChangedFile(path) => Ok((load_changed_lines(Some(path))?, true)),
-        VerifyChangedSource::ChangedNulFile(path) => Ok((load_changed_nul(Some(path))?, true)),
+        VerifyChangedSource::ChangedFile(path) => Ok((load_changed_lines(Some(path))?, true, None)),
+        VerifyChangedSource::ChangedNulFile(path) => {
+            Ok((load_changed_nul(Some(path))?, true, None))
+        }
     }
 }
 
@@ -1700,28 +1709,20 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
     let run_all = matches!(&opts.changed_source, VerifyChangedSource::All);
     let compile_opts =
         ManifestCompileOptions::local_verify(opts.profile.as_deref(), &opts.only, run_all);
-    let ir = match compile_manifest(&manifest_text, &compile_opts) {
-        Ok(ir) => ir,
-        Err(err) => {
-            eprintln!("verify: {err}");
-            return ExitCode::from(2);
-        }
-    };
-    let declared_paired_ids = match parse_manifest_paired_stage_ids(&manifest_text) {
-        Ok(ids) => ids,
-        Err(err) => {
-            eprintln!("verify: {err}");
-            return ExitCode::from(2);
-        }
-    };
-    let candidate_snapshot =
-        match parse_manifest_policy_snapshot(&manifest_text, ManifestTrustMode::LocalVerify) {
-            Ok(snapshot) => snapshot,
+    let (ir, candidate_snapshot) =
+        match manifest::compile_manifest_with_snapshot(&manifest_text, &compile_opts) {
+            Ok(compiled) => compiled,
             Err(err) => {
                 eprintln!("verify: {err}");
                 return ExitCode::from(2);
             }
         };
+    let declared_paired_ids: Vec<String> = candidate_snapshot
+        .stages
+        .iter()
+        .filter(|contract| contract.stage.paired_ab.is_some())
+        .map(|contract| contract.id.clone())
+        .collect();
 
     // Never trust a candidate-authored gate.toml alone: when --git-base is
     // given and the manifest exists on the base ref under EITHER its lexical
@@ -1846,7 +1847,7 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
     };
     enforce_builtin_protected_paths(&mut effective.floor);
 
-    let (changed, changed_provided) =
+    let (changed, changed_provided, cached_untracked) =
         match load_verify_changed(&opts.changed_source, &workspace, pinned_git_base.as_deref()) {
             Ok(loaded) => loaded,
             Err(message) => {
@@ -2011,13 +2012,14 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        let subjects = match collect_commit_subjects(&workspace, &base_sha) {
-            Ok(subjects) => subjects,
-            Err(message) => {
-                eprintln!("verify: {message}");
-                return ExitCode::from(2);
-            }
-        };
+        let (subjects, hygiene) =
+            match ab::inspect_commits(&workspace, &base_sha, cfg.check_commit_hygiene) {
+                Ok(inspected) => inspected,
+                Err(message) => {
+                    eprintln!("verify: {message}");
+                    return ExitCode::from(2);
+                }
+            };
         let policy = match classify_ab_policy(&cfg, &subjects, &changed, override_mode) {
             Ok(policy) => policy,
             Err(message) => {
@@ -2025,7 +2027,15 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        let stats = match compute_diff_stats(&workspace, &base_sha, &cfg) {
+        let cached_untracked_ref = cached_untracked
+            .as_ref()
+            .map(|(mb, paths)| (mb.as_str(), paths.as_slice()));
+        let stats = match ab::compute_diff_stats_with_untracked(
+            &workspace,
+            &base_sha,
+            &cfg,
+            cached_untracked_ref,
+        ) {
             Ok(stats) => stats,
             Err(message) => {
                 eprintln!("verify: {message}");
@@ -2034,17 +2044,6 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
         };
 
         // L1 commit hygiene (rank 10) hard stop.
-        let hygiene = if cfg.check_commit_hygiene {
-            match check_commit_hygiene(&workspace, &base_sha) {
-                Ok(violations) => violations,
-                Err(message) => {
-                    eprintln!("verify: {message}");
-                    return ExitCode::from(2);
-                }
-            }
-        } else {
-            Vec::new()
-        };
         if !hygiene.is_empty() {
             let progress = GateStageProgress::new(GateStage::ContractHygiene {}, hygiene.len());
             let report = build_ab_report(

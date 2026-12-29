@@ -1589,24 +1589,29 @@ impl Diagnostic {
 /// Whether `c` is a valid **first** character of a Rust identifier.
 ///
 /// Rust identifiers follow Unicode XID_Start with the additional ASCII
-/// underscore (`_foo`); the exact table is the one the compiler uses, so we
-/// ask `syn` (which depends on the same `unicode-ident` data as `rustc`) to
-/// parse the character as an identifier. This matters for boundary scanning:
-/// U+0085 (NEL) is Rust whitespace and must terminate a `mod` keyword scan,
-/// while U+00B7 (middle dot) is XID_Continue but not XID_Start.
+/// underscore (`_foo`); ASCII characters take a direct bit/range fast-path
+/// and non-ASCII characters consult `unicode-ident` (the exact UAX #31 table
+/// used by `rustc` and `syn`) without allocating or invoking a parser.
 pub fn is_rust_xid_start(c: char) -> bool {
-    c == '_' || syn::parse_str::<syn::Ident>(&c.to_string()).is_ok()
+    if c.is_ascii() {
+        c.is_ascii_alphabetic() || c == '_'
+    } else {
+        unicode_ident::is_xid_start(c)
+    }
 }
 
 /// Whether `c` is a valid **subsequent** character of a Rust identifier
 /// (Unicode XID_Continue plus ASCII underscore).
 ///
-/// The character is sandwiched between two ASCII identifier letters so that
-/// separator/whitespace characters (which would make a lone-character parse
-/// fail for unrelated token reasons) are judged as continuation characters
-/// exactly as the Rust lexer judges them inside an identifier.
+/// ASCII characters take a direct range fast-path and non-ASCII characters
+/// consult `unicode-ident` (the exact UAX #31 table used by `rustc` and
+/// `syn`) without allocating or invoking a parser.
 pub fn is_rust_xid_continue(c: char) -> bool {
-    c == '_' || syn::parse_str::<syn::Ident>(&format!("x{c}y")).is_ok()
+    if c.is_ascii() {
+        c.is_ascii_alphanumeric() || c == '_'
+    } else {
+        unicode_ident::is_xid_continue(c)
+    }
 }
 
 #[cfg(test)]

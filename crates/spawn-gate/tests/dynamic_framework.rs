@@ -17,7 +17,7 @@
 //!    cannot-judge), and cross-stage `quorum` post-pass.
 //! 5. Real temporary plugin directories: SHA-verified POSIX-sh and absolute
 //!    shebang Python plugins executed through `pipeline-run`, immediate
-//!    hot-swap reflection, library `reload_if_changed`, tampered SHA pin
+//!    hot-swap reflection across invocations, tampered SHA pin
 //!    rejection, symlink-escape rejection, `..` traversal rejection at IR
 //!    validation, missing execute bit, and HTTP-judge SSRF validation with
 //!    local cannot-judge behavior.
@@ -1718,11 +1718,10 @@ fn plugin_sh_and_python_e2e_hot_reload_and_sha_pins() {
     assert_preview_not_contains(psh_v2, "sh-plugin-v1");
     assert!((metric_value(&swapped_plan, "sh_metric") - 3.0).abs() < 1e-9);
 
-    // Library hot-reload API: snapshot fingerprint changes and the new SHA is
-    // served; an unchanged reload reports false.
+    // Fresh registry load picks up the swapped v3 contents.
     let parsed =
         parse_pipeline_ir(&serde_json::to_string(&ir).expect("serialize ir")).expect("parse ir");
-    let mut registry =
+    let registry =
         PluginRegistry::load_from_dir(&plugins, &parsed.plugins).expect("load registry at v2");
     assert_eq!(
         registry.get("sh-plugin").and_then(|p| p.sha256.clone()),
@@ -1732,12 +1731,14 @@ fn plugin_sh_and_python_e2e_hot_reload_and_sha_pins() {
     fs::write(&sh_path, SH_PLUGIN_V3.as_bytes()).expect("swap v3");
     set_executable(&sh_path);
     let sha_sh_v3 = sha256_file(&sh_path).expect("sha sh v3");
-    assert!(registry.reload_if_changed().expect("reload v3"));
+    let fresh_registry =
+        PluginRegistry::load_from_dir(&plugins, &parsed.plugins).expect("load registry at v3");
     assert_eq!(
-        registry.get("sh-plugin").and_then(|p| p.sha256.clone()),
+        fresh_registry
+            .get("sh-plugin")
+            .and_then(|p| p.sha256.clone()),
         Some(sha_sh_v3.clone())
     );
-    assert!(!registry.reload_if_changed().expect("reload unchanged"));
 
     // A stale SHA pin against tampered contents is rejected at registry load
     // with exit 1 and no outcome JSON on stdout.
@@ -1758,8 +1759,7 @@ fn plugin_sh_and_python_e2e_hot_reload_and_sha_pins() {
     assert_stderr_contains(&tampered, "sha256 mismatch");
     assert!(tampered.stdout.is_empty());
 
-    // A failed hot reload (pin no longer matches) wraps Reload and leaves the
-    // previously loaded registry snapshot intact.
+    // A tampered plugin fails fresh load with ShaMismatch.
     let good_pin_ir = plugin_pipeline_ir(
         "plugin-good-pin",
         &[plugin_def(
@@ -1774,7 +1774,7 @@ fn plugin_sh_and_python_e2e_hot_reload_and_sha_pins() {
     let good_parsed =
         parse_pipeline_ir(&serde_json::to_string(&good_pin_ir).expect("serialize good ir"))
             .expect("parse good ir");
-    let mut pinned_registry =
+    let pinned_registry =
         PluginRegistry::load_from_dir(&plugins, &good_parsed.plugins).expect("load pinned v3");
     assert_eq!(
         pinned_registry
@@ -1784,19 +1784,12 @@ fn plugin_sh_and_python_e2e_hot_reload_and_sha_pins() {
     );
     fs::write(&sh_path, b"#!/bin/sh\necho tampered-after-pin\n").expect("tamper v4");
     set_executable(&sh_path);
-    let reload_error = pinned_registry
-        .reload_if_changed()
-        .expect_err("tampered reload must fail");
+    let load_error = PluginRegistry::load_from_dir(&plugins, &good_parsed.plugins)
+        .expect_err("tampered load must fail");
     assert!(matches!(
-        reload_error,
-        spawn_gate::framework::PluginError::Reload { .. }
+        load_error,
+        spawn_gate::framework::PluginError::ShaMismatch { .. }
     ));
-    assert_eq!(
-        pinned_registry
-            .get("sh-plugin")
-            .and_then(|p| p.sha256.clone()),
-        Some(sha_sh_v3.clone())
-    );
 }
 
 #[test]

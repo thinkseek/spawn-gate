@@ -1078,6 +1078,11 @@ struct CredentialEnvRoots {
     /// stores/files (for example `~/.ssh`, `~/.aws`, `~/.kube`), paired with
     /// the denied component label.
     default_home_roots: Vec<(PathBuf, &'static str)>,
+    /// True when `host_home` was omitted (`include_process_home == true`),
+    /// `HOME` was unset/empty/relative, and UID passwd home resolution also
+    /// failed (e.g. NSS/LDAP/container UID). Every path check fails closed in
+    /// this state rather than silently leaving `default_home_roots` empty.
+    unresolved_process_home: bool,
 }
 
 /// Known credential child directories under an XDG/default config root:
@@ -1391,6 +1396,22 @@ impl CredentialEnvRoots {
         env_get: &dyn Fn(&str) -> Option<std::ffi::OsString>,
         cwd: &Path,
     ) -> Self {
+        Self::from_env_lookup_with_uid_home(
+            home,
+            include_process_home,
+            env_get,
+            cwd,
+            &current_uid_home_dir,
+        )
+    }
+
+    fn from_env_lookup_with_uid_home(
+        home: Option<&Path>,
+        include_process_home: bool,
+        env_get: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+        cwd: &Path,
+        uid_home: &dyn Fn() -> Option<PathBuf>,
+    ) -> Self {
         let env_paths = |name: &str| -> Vec<PathBuf> {
             let mut raw = env_get(name);
             if name == "KRB5CCNAME" {
@@ -1409,6 +1430,7 @@ impl CredentialEnvRoots {
             config_credential_roots: Vec::new(),
             default_config_home: Vec::new(),
             default_home_roots: Vec::new(),
+            unresolved_process_home: false,
         };
         for name in CREDENTIAL_ENV_PATH_VARS {
             let paths = env_paths(name);
@@ -1439,7 +1461,7 @@ impl CredentialEnvRoots {
             env_get("HOME")
                 .filter(|raw| !raw.is_empty())
                 .and_then(|raw| lexical_normalize_absolute(Path::new(raw.as_os_str())))
-                .or_else(current_uid_home_dir)
+                .or_else(uid_home)
         } else {
             None
         };
@@ -1448,6 +1470,8 @@ impl CredentialEnvRoots {
             add_config_credential_children(&config_home, false, &mut roots.config_credential_roots);
             roots.default_config_home = config_home;
             roots.default_home_roots = home_roots;
+        } else if include_process_home {
+            roots.unresolved_process_home = true;
         }
         roots
     }
@@ -1457,6 +1481,9 @@ impl CredentialEnvRoots {
             roots
                 .iter()
                 .any(|root| path == root || path.starts_with(root))
+        }
+        if self.unresolved_process_home {
+            return Some("<unresolved-host-home>");
         }
         if let Some(label) =
             cargo_home_credential_hit(&self.cargo_home_roots, path, allow_cargo_registry)
@@ -2417,27 +2444,6 @@ fn credential_tree_error(root: &Path, hit: &Path) -> SandboxError {
 /// `shields` are the normalized non-root Tmpfs destinations already present
 /// in the mount stream. `check_cargo_exception` enables the
 /// `.cargo/registry` cache carve-out for the preset toolchain binds.
-/// Audit a gate bind source in strict (`RoBind`/`RwBind`) mode.
-///
-/// Thin compatibility wrapper around [`audit_gate_bind_source_with_mode`]
-/// with `is_try = false`: a dangling symlink target is a hard failure.
-///
-/// The production mount audit calls `_with_mode` directly so it can pass the
-/// per-mount `RoBindTry` bit; this strict entry remains the convenient
-/// default used by the profile unit tests and by future strict callers.
-#[allow(dead_code)]
-pub(crate) fn audit_gate_bind_source(
-    src: &Path,
-    dst: &Path,
-    shields: &[PathBuf],
-    host_home: Option<&Path>,
-    check_cargo_exception: bool,
-) -> Result<(), SandboxError> {
-    audit_gate_bind_source_with_mode(src, dst, shields, host_home, check_cargo_exception, false)
-}
-
-/// Audit a gate bind source, optionally tolerating a dangling symlink for
-/// `RoBindTry` (Codex R7 P2-5).
 ///
 /// `is_try` mirrors bwrap's `--ro-bind-try` semantics: when the bind source
 /// is a symlink whose target does not exist at PLAN time, the link itself is
@@ -2629,6 +2635,12 @@ pub(crate) fn rescan_directory_credentials(
 ) -> Result<(), SandboxError> {
     let roots = gate_audit_protected_roots(shield_roots);
     let env_roots = credential_env_roots_for_home(host_home);
+    if env_roots.unresolved_process_home {
+        return Err(invalid_path(
+            src,
+            "cannot verify credential roots: host_home is unset and process HOME/UID passwd lookup failed",
+        ));
+    }
     if let Some(hit) = scan_tree_for_secret_entries(
         src,
         &roots,
@@ -2916,7 +2928,7 @@ mod r7_profile_tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{audit_gate_bind_source, audit_gate_bind_source_with_mode, gate_build_path};
+    use super::{audit_gate_bind_source_with_mode, gate_build_path};
 
     static R7_PROFILE_NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -3022,9 +3034,16 @@ mod r7_profile_tests {
         )
         .expect("RoBindTry dangling symlink with safe target must be tolerated");
 
-        // The strict wrapper (is_try=false) fails closed on the same link.
-        let err = audit_gate_bind_source(&link, dst, &[], Some(Path::new("/home/owner")), false)
-            .expect_err("strict RoBind dangling symlink must be rejected");
+        // Strict mode (is_try=false) fails closed on the same link.
+        let err = audit_gate_bind_source_with_mode(
+            &link,
+            dst,
+            &[],
+            Some(Path::new("/home/owner")),
+            false,
+            false,
+        )
+        .expect_err("strict RoBind dangling symlink must be rejected");
         let message = err.to_string();
         assert!(
             message.contains("cannot follow gate bind symlink target"),
@@ -3101,11 +3120,6 @@ mod r7_profile_tests {
             "{}",
             err
         );
-        // The wrapper delegates with is_try=false as well.
-        assert!(
-            audit_gate_bind_source(&link, dst, &[], Some(Path::new("/home/owner")), false).is_err()
-        );
-
         let _ = fs::remove_dir_all(&root);
     }
 }
@@ -3742,53 +3756,57 @@ mod audit97_profile_tests {
             };
             let roots =
                 CredentialEnvRoots::from_env_lookup(None, true, &lookup, Path::new("/work"));
-            match &uid_home {
-                Some(uid_home) => {
-                    assert!(
-                        roots
-                            .default_home_roots
-                            .iter()
-                            .any(|(path, _)| *path == uid_home.join(".ssh")),
-                        "uid passwd home .ssh root missing for HOME={label}: {:?}",
-                        roots.default_home_roots
-                    );
-                    assert!(
-                        roots
-                            .default_home_roots
-                            .iter()
-                            .any(|(path, _)| *path == uid_home.join(".aws")),
-                        "uid passwd home .aws root missing: {:?}",
-                        roots.default_home_roots
-                    );
-                    assert!(
-                        roots
-                            .default_config_home
-                            .contains(&uid_home.join(".config")),
-                        "uid passwd home .config root missing"
-                    );
-                    assert!(
-                        roots
-                            .config_credential_roots
-                            .iter()
-                            .any(|(path, label)| *path == uid_home.join(".config/gh")
-                                && *label == ".config/gh"),
-                        "uid passwd home .config/gh root missing: {:?}",
-                        roots.config_credential_roots
-                    );
-                    assert_eq!(
-                        secret_entry_hit_with_roots(
-                            &uid_home.join(".config/gh/hosts.yml"),
-                            false,
-                            &roots
-                        ),
-                        Some(".config/gh")
-                    );
-                    assert_eq!(
-                        secret_entry_hit_with_roots(&uid_home.join(".ssh/id_rsa"), false, &roots),
-                        Some(".ssh")
-                    );
-                }
-                None => assert!(roots.default_home_roots.is_empty()),
+            if let Some(uid_home) = &uid_home {
+                assert!(
+                    roots
+                        .default_home_roots
+                        .iter()
+                        .any(|(path, _)| *path == uid_home.join(".ssh")),
+                    "uid passwd home .ssh root missing for HOME={label}: {:?}",
+                    roots.default_home_roots
+                );
+                assert!(
+                    roots
+                        .default_home_roots
+                        .iter()
+                        .any(|(path, _)| *path == uid_home.join(".aws")),
+                    "uid passwd home .aws root missing: {:?}",
+                    roots.default_home_roots
+                );
+                assert!(
+                    roots
+                        .default_config_home
+                        .contains(&uid_home.join(".config")),
+                    "uid passwd home .config root missing"
+                );
+                assert!(
+                    roots
+                        .config_credential_roots
+                        .iter()
+                        .any(|(path, label)| *path == uid_home.join(".config/gh")
+                            && *label == ".config/gh"),
+                    "uid passwd home .config/gh root missing: {:?}",
+                    roots.config_credential_roots
+                );
+                assert_eq!(
+                    secret_entry_hit_with_roots(
+                        &uid_home.join(".config/gh/hosts.yml"),
+                        false,
+                        &roots
+                    ),
+                    Some(".config/gh")
+                );
+                assert_eq!(
+                    secret_entry_hit_with_roots(&uid_home.join(".ssh/id_rsa"), false, &roots),
+                    Some(".ssh")
+                );
+            } else {
+                assert!(roots.default_home_roots.is_empty());
+                assert!(roots.unresolved_process_home);
+                assert_eq!(
+                    secret_entry_hit_with_roots(Path::new("/srv/any/path"), false, &roots),
+                    Some("<unresolved-host-home>")
+                );
             }
         }
         if let Some(uid_home) = uid_home {
@@ -4001,26 +4019,26 @@ mod audit117_profile_tests {
             );
             let roots =
                 CredentialEnvRoots::from_env_lookup(None, true, &|_| None, Path::new("/work"));
-            match expected {
-                Some(home) => {
-                    assert!(
-                        roots
-                            .default_home_roots
-                            .iter()
-                            .any(|(path, _)| *path == home.join(".ssh")),
-                        "passwd-home credential roots missing: {:?}",
-                        roots.default_home_roots
-                    );
-                    assert!(
-                        roots
-                            .default_home_roots
-                            .iter()
-                            .all(|(path, _)| !path.starts_with(Path::new("/audit117-ambient"))),
-                        "ambient HOME root leaked: {:?}",
-                        roots.default_home_roots
-                    );
-                }
-                None => assert!(roots.default_home_roots.is_empty()),
+            if let Some(home) = expected {
+                assert!(
+                    roots
+                        .default_home_roots
+                        .iter()
+                        .any(|(path, _)| *path == home.join(".ssh")),
+                    "passwd-home credential roots missing: {:?}",
+                    roots.default_home_roots
+                );
+                assert!(
+                    roots
+                        .default_home_roots
+                        .iter()
+                        .all(|(path, _)| !path.starts_with(Path::new("/audit117-ambient"))),
+                    "ambient HOME root leaked: {:?}",
+                    roots.default_home_roots
+                );
+            } else {
+                assert!(roots.default_home_roots.is_empty());
+                assert!(roots.unresolved_process_home);
             }
             return;
         }
@@ -4038,6 +4056,54 @@ mod audit117_profile_tests {
             "child uid-home test failed\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn audit132_unresolved_process_home_fails_closed() {
+        for (label, home_val) in [
+            ("unset", None),
+            ("empty", Some(OsString::from(""))),
+            ("relative", Some(OsString::from("relative/home"))),
+        ] {
+            let lookup = |name: &str| -> Option<OsString> {
+                if name == "HOME" {
+                    home_val.clone()
+                } else {
+                    None
+                }
+            };
+            let roots = CredentialEnvRoots::from_env_lookup_with_uid_home(
+                None,
+                true,
+                &lookup,
+                Path::new("/work"),
+                &|| None,
+            );
+            assert!(
+                roots.unresolved_process_home,
+                "HOME={label} with failed UID lookup must mark unresolved_process_home"
+            );
+            assert_eq!(
+                secret_entry_hit_with_roots(Path::new("/srv/benign/file"), false, &roots),
+                Some("<unresolved-host-home>"),
+                "HOME={label} with failed UID lookup must fail closed on any path"
+            );
+        }
+
+        // An explicit validated host_home does not trigger the fail-closed
+        // process-home flag even if UID lookup would return None.
+        let explicit = CredentialEnvRoots::from_env_lookup_with_uid_home(
+            Some(Path::new("/home/owner")),
+            false,
+            &|_| None,
+            Path::new("/work"),
+            &|| None,
+        );
+        assert!(!explicit.unresolved_process_home);
+        assert_eq!(
+            secret_entry_hit_with_roots(Path::new("/srv/benign/file"), false, &explicit),
+            None
         );
     }
 }

@@ -18,9 +18,9 @@
 //!
 //! All ordering, matching, hashing, and aggregation is deterministic.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Instant;
 
@@ -379,14 +379,20 @@ pub fn glob_match(pattern: &str, path: &str) -> bool {
 
 /// Rolling-row DP over pattern segments and path segments: O(pattern x text)
 /// time and O(text) auxiliary memory (no `(p+1) x (t+1)` matrix allocation).
-fn match_segments(pat: &[&str], text: &[&str]) -> bool {
+/// Consecutive `**` segments are collapsed on the fly.
+pub(crate) fn match_segments(pat: &[&str], text: &[&str]) -> bool {
     let t = text.len();
     let mut prev = vec![false; t + 1];
     let mut cur = vec![false; t + 1];
     prev[0] = true;
+    let mut prev_was_double_star = false;
     for &pattern_segment in pat {
-        cur.fill(false);
         if pattern_segment == "**" {
+            if prev_was_double_star {
+                continue;
+            }
+            prev_was_double_star = true;
+            cur.fill(false);
             cur[0] = prev[0];
             for j in 1..=t {
                 // `**` matches zero segments (`prev[j]`) or consumes one
@@ -394,6 +400,8 @@ fn match_segments(pat: &[&str], text: &[&str]) -> bool {
                 cur[j] = prev[j] || cur[j - 1];
             }
         } else {
+            prev_was_double_star = false;
+            cur.fill(false);
             for j in 1..=t {
                 cur[j] = prev[j - 1] && segment_glob(pattern_segment, text[j - 1]);
             }
@@ -404,30 +412,41 @@ fn match_segments(pat: &[&str], text: &[&str]) -> bool {
 }
 
 /// Glob match within a single path segment (`*`/`?`, no `/`) using the
-/// two-pointer wildcard algorithm: O(1) auxiliary memory and no DP matrix.
-fn segment_glob(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+/// two-pointer wildcard algorithm directly on UTF-8 byte offsets: O(1)
+/// auxiliary memory, zero heap allocations, and Unicode-scalar-accurate `?`.
+pub(crate) fn segment_glob(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
     let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star: Option<usize> = None;
+    let mut star_pi: Option<usize> = None;
     let mut star_match = 0usize;
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star = Some(pi);
+        if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
             star_match = ti;
             pi += 1;
-        } else if let Some(star_pi) = star {
-            pi = star_pi + 1;
-            star_match += 1;
+        } else if pi < p.len() && p[pi] == b'?' {
+            let ch_len = text[ti..].chars().next().map_or(1, char::len_utf8);
+            pi += 1;
+            ti += ch_len;
+        } else if pi < p.len()
+            && let Some(pc) = pattern[pi..].chars().next()
+            && let Some(tc) = text[ti..].chars().next()
+            && pc == tc
+        {
+            let len = pc.len_utf8();
+            pi += len;
+            ti += len;
+        } else if let Some(sp) = star_pi {
+            let ch_len = text[star_match..].chars().next().map_or(1, char::len_utf8);
+            star_match += ch_len;
             ti = star_match;
+            pi = sp + 1;
         } else {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '*' {
+    while pi < p.len() && p[pi] == b'*' {
         pi += 1;
     }
     pi == p.len()
@@ -604,6 +623,27 @@ struct CacheInputHash {
 /// deterministic DoS bound; pipeline workspaces are source trees).
 const CACHE_WALK_MAX_ENTRIES: usize = 200_000;
 
+/// Whether a cache-input pattern explicitly names a top-level skipped
+/// directory (`.git` or root `target`). Wildcard-only first segments (`*`/`**`)
+/// do not opt into walking `.git` or Cargo's root `target` directory.
+fn pattern_targets_root_dir(pattern: &str, dir_name: &str) -> bool {
+    let Some(first) = pattern
+        .split('/')
+        .find(|seg| !seg.is_empty() && *seg != ".")
+    else {
+        return false;
+    };
+    first == dir_name || (first != "*" && first != "**" && segment_glob(first, dir_name))
+}
+
+fn patterns_need_git_or_root_target(patterns: &[String]) -> (bool, bool) {
+    let need_git = patterns.iter().any(|p| pattern_targets_root_dir(p, ".git"));
+    let need_root_target = patterns
+        .iter()
+        .any(|p| pattern_targets_root_dir(p, "target"));
+    (need_git, need_root_target)
+}
+
 /// Collect regular files under `root` as sorted workspace-relative paths.
 /// Symlinks (files and directories) are not followed, keeping expansion
 /// strictly confined to the canonical workspace tree.
@@ -612,7 +652,13 @@ const CACHE_WALK_MAX_ENTRIES: usize = 200_000;
 /// file name before descent. ANY directory read/enumeration/stat error or
 /// the hard entry cap produces an `Err` — callers must fail closed instead
 /// of emitting a partial cache key that silently drops matching files.
-fn collect_workspace_files(root: &Path) -> Result<Vec<String>, String> {
+/// `.git` and the repository-root `target` directory are skipped unless the
+/// caller explicitly asks to include them.
+fn collect_workspace_files_with_options(
+    root: &Path,
+    include_git: bool,
+    include_root_target: bool,
+) -> Result<Vec<String>, String> {
     let mut files = Vec::new();
     let mut stack: Vec<(PathBuf, Vec<String>)> = vec![(root.to_path_buf(), Vec::new())];
     let mut entries_seen = 0usize;
@@ -626,13 +672,18 @@ fn collect_workspace_files(root: &Path) -> Result<Vec<String>, String> {
         entries.sort_by_key(std::fs::DirEntry::file_name);
         // Stack is LIFO: reverse so the sorted-first entry is processed first.
         for entry in entries.into_iter().rev() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if (!include_git && name == ".git")
+                || (!include_root_target && rel.is_empty() && name == "target")
+            {
+                continue;
+            }
             entries_seen += 1;
             if entries_seen > CACHE_WALK_MAX_ENTRIES {
                 return Err(format!(
                     "workspace cache walk exceeded the {CACHE_WALK_MAX_ENTRIES}-entry DoS cap"
                 ));
             }
-            let name = entry.file_name().to_string_lossy().into_owned();
             let mut child_rel = rel.clone();
             child_rel.push(name);
             let rel_string = child_rel.join("/");
@@ -652,47 +703,98 @@ fn collect_workspace_files(root: &Path) -> Result<Vec<String>, String> {
     Ok(files)
 }
 
-/// Expand every `cache_inputs` pattern against `workspace`, sorting matched
-/// relative paths deterministically and hashing each file's bytes.
-///
-/// # Errors
-///
-/// Propagates any workspace walk or matched-file hash error so the cache key
-/// is never computed from a partial/unreadable expansion.
-fn expand_cache_inputs(
-    workspace: &Path,
-    patterns: &[String],
-) -> Result<Vec<CacheInputHash>, String> {
-    // Canonicalize the workspace root once so the walk and the confined hash
-    // helper share the same containment base (and a symlinked `--workspace`
-    // cannot confuse the `starts_with` check).
-    let root_canon = std::fs::canonicalize(workspace)
-        .map_err(|err| format!("canonicalize workspace {}: {err}", workspace.display()))?;
-    let all_files = collect_workspace_files(&root_canon)?;
-    let mut expanded = Vec::with_capacity(patterns.len());
-    for pattern in patterns {
-        let mut matches = Vec::new();
-        for rel in &all_files {
-            if glob_match(pattern, rel) {
-                // Round 4 Fix 3: lstat-first, canonical-contained, identity
-                // checked streaming hash. The walk already only enqueues
-                // regular files (DirEntry::file_type, no symlink follow), but
-                // the hash path re-verifies before opening so a swapped/special
-                // entry can never stall or escape.
-                let sha256 = sha256_confined_rel(&root_canon, rel)?;
-                matches.push(CacheMatchedFile {
-                    path: rel.clone(),
-                    sha256,
-                });
-            }
+#[cfg(test)]
+fn collect_workspace_files(root: &Path) -> Result<Vec<String>, String> {
+    collect_workspace_files_with_options(root, false, false)
+}
+
+/// Shared per-pipeline cache of canonicalized workspace root, enumerated
+/// workspace files, and per-file SHA-256 digests across stages.
+struct WorkspaceFileCache<'a> {
+    workspace: &'a Path,
+    canonical_root: OnceLock<Result<PathBuf, String>>,
+    pruned_files: OnceLock<Result<Vec<String>, String>>,
+    full_files: OnceLock<Result<Vec<String>, String>>,
+    file_hashes: Mutex<HashMap<String, String>>,
+}
+
+impl<'a> WorkspaceFileCache<'a> {
+    fn new(workspace: &'a Path) -> Self {
+        Self {
+            workspace,
+            canonical_root: OnceLock::new(),
+            pruned_files: OnceLock::new(),
+            full_files: OnceLock::new(),
+            file_hashes: Mutex::new(HashMap::new()),
         }
-        matches.sort_by(|a, b| a.path.cmp(&b.path));
-        expanded.push(CacheInputHash {
-            pattern: pattern.clone(),
-            matches,
-        });
     }
-    Ok(expanded)
+
+    fn root_canon(&self) -> Result<&Path, String> {
+        self.canonical_root
+            .get_or_init(|| {
+                std::fs::canonicalize(self.workspace).map_err(|err| {
+                    format!("canonicalize workspace {}: {err}", self.workspace.display())
+                })
+            })
+            .as_deref()
+            .map_err(Clone::clone)
+    }
+
+    fn files_for(&self, patterns: &[String]) -> Result<&[String], String> {
+        let root_canon = self.root_canon()?;
+        let (need_git, need_root_target) = patterns_need_git_or_root_target(patterns);
+        let slot = if need_git || need_root_target {
+            &self.full_files
+        } else {
+            &self.pruned_files
+        };
+        slot.get_or_init(|| {
+            collect_workspace_files_with_options(
+                root_canon,
+                need_git || need_root_target,
+                need_git || need_root_target,
+            )
+        })
+        .as_deref()
+        .map_err(Clone::clone)
+    }
+
+    fn hash_file(&self, rel: &str) -> Result<String, String> {
+        if let Ok(guard) = self.file_hashes.lock()
+            && let Some(cached) = guard.get(rel)
+        {
+            return Ok(cached.clone());
+        }
+        let root_canon = self.root_canon()?;
+        let digest = sha256_confined_rel(root_canon, rel)?;
+        if let Ok(mut guard) = self.file_hashes.lock() {
+            guard.insert(rel.to_string(), digest.clone());
+        }
+        Ok(digest)
+    }
+
+    fn expand_cache_inputs(&self, patterns: &[String]) -> Result<Vec<CacheInputHash>, String> {
+        let all_files = self.files_for(patterns)?;
+        let mut expanded = Vec::with_capacity(patterns.len());
+        for pattern in patterns {
+            let mut matches = Vec::new();
+            for rel in all_files {
+                if glob_match(pattern, rel) {
+                    let sha256 = self.hash_file(rel)?;
+                    matches.push(CacheMatchedFile {
+                        path: rel.clone(),
+                        sha256,
+                    });
+                }
+            }
+            matches.sort_by(|a, b| a.path.cmp(&b.path));
+            expanded.push(CacheInputHash {
+                pattern: pattern.clone(),
+                matches,
+            });
+        }
+        Ok(expanded)
+    }
 }
 
 /// Load a strict NUL-delimited changed-path list (`git diff --name-only -z`).
@@ -840,12 +942,12 @@ struct CacheKeyInputs<'a> {
 /// Returns a human-readable error when the workspace walk or a matched file
 /// hash fails; callers must turn that into a fail-closed CannotJudge record
 /// rather than caching a partial key.
-pub fn compute_stage_cache_key(
+fn compute_stage_cache_key_with_cache(
     stage: &StageDefIr,
     action_fingerprint: &str,
     floor: &EffectiveTrustFloor,
     changed: &[String],
-    workspace: &Path,
+    cache: &WorkspaceFileCache<'_>,
 ) -> Result<String, String> {
     let stage_spec = serde_json::to_string(stage).unwrap_or_default();
     let trust_floor = serde_json::to_string(floor).unwrap_or_default();
@@ -859,7 +961,7 @@ pub fn compute_stage_cache_key(
     let cache_inputs = if stage.cache_inputs.is_empty() {
         Vec::new()
     } else {
-        expand_cache_inputs(workspace, &stage.cache_inputs)?
+        cache.expand_cache_inputs(&stage.cache_inputs)?
     };
     let inputs = CacheKeyInputs {
         cache_contract: "spawn-gate-stage-cache-v1",
@@ -872,6 +974,28 @@ pub fn compute_stage_cache_key(
     };
     let canonical = serde_json::to_vec(&inputs).expect("cache key inputs serialize");
     Ok(sha256_hex(&canonical))
+}
+
+/// Compute the deterministic SHA-256 stage cache key from the full stage spec,
+/// resolved action fingerprint (including plugin content SHA), the effective
+/// trust floor, sorted changed paths, and the expanded+hashed `cache_inputs`
+/// glob matches (file bytes content hashes). Modifying any file matched by a
+/// `cache_inputs` glob changes the key.
+///
+/// # Errors
+///
+/// Returns a human-readable error when the workspace walk or a matched file
+/// hash fails; callers must turn that into a fail-closed CannotJudge record
+/// rather than caching a partial key.
+pub fn compute_stage_cache_key(
+    stage: &StageDefIr,
+    action_fingerprint: &str,
+    floor: &EffectiveTrustFloor,
+    changed: &[String],
+    workspace: &Path,
+) -> Result<String, String> {
+    let cache = WorkspaceFileCache::new(workspace);
+    compute_stage_cache_key_with_cache(stage, action_fingerprint, floor, changed, &cache)
 }
 
 // ---------------------------------------------------------------------------
@@ -1077,7 +1201,7 @@ fn resolve_action(
             })?;
             match loaded.kind {
                 super::ir::PluginKind::HttpJudge => Ok(ResolvedAction {
-                    fingerprint: format!("http_judge:{plugin}:{}", loaded.snapshot.location),
+                    fingerprint: format!("http_judge:{plugin}:{}", loaded.def.entrypoint),
                     http_judge: true,
                     builtin: None,
                     launch: None,
@@ -1266,6 +1390,8 @@ struct RunContext<'a> {
     /// When base-anchored, only quorum owners whose stage id belongs to the
     /// caller-supplied trusted/base stage set may record excusals.
     trusted_quorum_owners: Option<&'a BTreeSet<String>>,
+    /// Shared per-run workspace file list + file SHA-256 cache.
+    file_cache: WorkspaceFileCache<'a>,
 }
 
 impl RunContext<'_> {
@@ -1358,9 +1484,6 @@ fn run_stage(
         let message = violation.to_string();
         let mut record = base_record(StageStatus::Rejected, Some(message.clone()));
         record.trust_floor_violation = true;
-        record.cache_key =
-            compute_stage_cache_key(stage, "trust", ctx.floor, ctx.changed, ctx.workspace)
-                .unwrap_or_default();
         record.reasons.push(PolicyReason {
             combinator: "trust_floor".to_string(),
             verdict: StageVerdict::Rejected,
@@ -1369,19 +1492,13 @@ fn run_stage(
         return record;
     }
 
-    // Change-trigger skip (neutral for dependents).
+    // Change-trigger skip (neutral for dependents): skipped stages do not run
+    // and therefore avoid workspace-walk / cache-key hashing overhead.
     if !stage.when_changed.is_empty() && matched.is_empty() {
-        let cache_key =
-            match compute_stage_cache_key(stage, "skip", ctx.floor, ctx.changed, ctx.workspace) {
-                Ok(key) => key,
-                Err(message) => return cache_fault_record(stage, matched, message),
-            };
-        let mut record = base_record(
+        return base_record(
             StageStatus::SkippedUnchanged,
             Some("no changed path matched when_changed globs".to_string()),
         );
-        record.cache_key = cache_key;
-        return record;
     }
 
     // Resolve the action (scenario seals come from the eager pre-wave seal).
@@ -1389,14 +1506,6 @@ fn run_stage(
         Ok(resolved) => resolved,
         Err(message) => {
             let mut record = base_record(StageStatus::CannotJudge, Some(message.clone()));
-            record.cache_key = compute_stage_cache_key(
-                stage,
-                "resolve-error",
-                ctx.floor,
-                ctx.changed,
-                ctx.workspace,
-            )
-            .unwrap_or_default();
             record.reasons.push(PolicyReason {
                 combinator: "action_resolution".to_string(),
                 verdict: StageVerdict::CannotJudge,
@@ -1406,12 +1515,12 @@ fn run_stage(
         }
     };
 
-    let cache_key = match compute_stage_cache_key(
+    let cache_key = match compute_stage_cache_key_with_cache(
         stage,
         &resolved.fingerprint,
         ctx.floor,
         ctx.changed,
-        ctx.workspace,
+        &ctx.file_cache,
     ) {
         Ok(key) => key,
         Err(message) => return cache_fault_record(stage, matched, message),
@@ -1834,6 +1943,7 @@ pub fn run_pipeline_with_trusted_quorum_owners(
         scenario_seals: &scenario_seals,
         quorum_excused: Arc::clone(&quorum_excused),
         trusted_quorum_owners,
+        file_cache: WorkspaceFileCache::new(workspace),
     };
 
     let mut records: BTreeMap<String, StageRecord> = BTreeMap::new();
@@ -1861,19 +1971,6 @@ pub fn run_pipeline_with_trusted_quorum_owners(
             });
             if let Some((dep, dep_status)) = blocked_by {
                 let matched = matched_changed_paths(stage, changed);
-                let cache_key = match compute_stage_cache_key(
-                    stage,
-                    "dependency-skip",
-                    floor,
-                    changed,
-                    workspace,
-                ) {
-                    Ok(key) => key,
-                    Err(message) => {
-                        records.insert(id.clone(), cache_fault_record(stage, matched, message));
-                        continue;
-                    }
-                };
                 let mut record = StageRecord {
                     id: id.clone(),
                     kind: stage.kind.as_wire().to_string(),
@@ -1887,7 +1984,7 @@ pub fn run_pipeline_with_trusted_quorum_owners(
                     attempts: Vec::new(),
                     exit_code: None,
                     duration_ms: 0,
-                    cache_key,
+                    cache_key: String::new(),
                     matched_changed: matched,
                     stdout_preview: String::new(),
                     stderr_preview: String::new(),
@@ -3040,6 +3137,38 @@ mod audit47_dag_tests {
         );
         assert_ne!(action_a.fingerprint, action_b.fingerprint);
         let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn audit141_dag_cache_skips_git_and_root_target_and_shares_hashes() {
+        let dir = audit47_tmp("p0-4-cache");
+        fs::create_dir_all(dir.join(".git/objects")).unwrap();
+        fs::write(dir.join(".git/objects/obj"), b"git-obj").unwrap();
+        fs::create_dir_all(dir.join("target/debug")).unwrap();
+        fs::write(dir.join("target/debug/out.rs"), b"generated").unwrap();
+        fs::create_dir_all(dir.join("crates/a/target")).unwrap();
+        fs::write(dir.join("crates/a/target/kept.rs"), b"nested").unwrap();
+        fs::write(dir.join("src.rs"), b"pub fn x() {}\n").unwrap();
+
+        let files = collect_workspace_files(&dir).expect("walk skips .git and root target");
+        assert!(files.contains(&"src.rs".to_string()));
+        assert!(files.contains(&"crates/a/target/kept.rs".to_string()));
+        assert!(!files.iter().any(|p| p.starts_with(".git/")));
+        assert!(!files.iter().any(|p| p.starts_with("target/")));
+
+        // Explicit `target/**` pattern still reaches root `target/`.
+        let cache = WorkspaceFileCache::new(&dir);
+        let explicit = cache
+            .expand_cache_inputs(&["target/**".to_string()])
+            .expect("explicit target pattern walks root target");
+        assert_eq!(explicit[0].matches.len(), 1);
+        assert_eq!(explicit[0].matches[0].path, "target/debug/out.rs");
+
+        // Unicode-scalar `?` matching works without heap allocation.
+        assert!(segment_glob("a?c", "a中c"));
+        assert!(!segment_glob("a?c", "a中x"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn audit47_tmp(label: &str) -> PathBuf {
