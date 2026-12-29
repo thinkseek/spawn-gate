@@ -22,6 +22,11 @@ use syn::{
     TypeFnPtr, TypeTuple, UseGroup, WhereClause,
 };
 
+use crate::{
+    attr_path_is, guard_token_stream, ident_name as ident_normalized, item_attrs,
+    meta_path_last_is, parse_meta_entries, parse2_guarded, path_is_named, strip_raw_ident,
+};
+
 /// Non-fatal review flag emitted by [`verify_pure_move`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MoveFlag {
@@ -1114,8 +1119,7 @@ fn module_attrs_contain_cfg_attr_path(attrs: &[Attribute]) -> bool {
         let Meta::List(list) = &attr.meta else {
             return false;
         };
-        crate::lints::parse_meta_entries(&list.tokens)
-            .is_ok_and(|metas| metas.iter().any(meta_contains_path))
+        parse_meta_entries(&list.tokens).is_ok_and(|metas| metas.iter().any(meta_contains_path))
     })
 }
 
@@ -1129,8 +1133,7 @@ fn meta_contains_path(meta: &Meta) -> bool {
                 return true;
             }
             // Nested `cfg_attr(...)` payloads.
-            crate::lints::parse_meta_entries(&list.tokens)
-                .is_ok_and(|metas| metas.iter().any(meta_contains_path))
+            parse_meta_entries(&list.tokens).is_ok_and(|metas| metas.iter().any(meta_contains_path))
         }
     }
 }
@@ -1167,7 +1170,7 @@ fn cfg_attr_applies_dead_cfg(meta: &Meta) -> bool {
     if !meta_path_last_is(&list.path, "cfg_attr") {
         return false;
     }
-    let Ok(entries) = crate::lints::parse_meta_entries(&list.tokens) else {
+    let Ok(entries) = parse_meta_entries(&list.tokens) else {
         return false;
     };
     let Some(pred) = entries.first() else {
@@ -1236,7 +1239,7 @@ fn cfg_attr_meta_has_cfg_payload(meta: &Meta) -> bool {
     let Meta::List(list) = meta else {
         return true;
     };
-    let Ok(entries) = crate::lints::parse_meta_entries(&list.tokens) else {
+    let Ok(entries) = parse_meta_entries(&list.tokens) else {
         return true;
     };
     // Codex High R11 (Finding 3): an empty payload list such as
@@ -1319,7 +1322,7 @@ fn collect_cfg_attr_nested_cfg_atoms(meta: &Meta, out: &mut BTreeSet<String>) {
     if !meta_path_last_is(&list.path, "cfg_attr") {
         return;
     }
-    let Ok(entries) = crate::lints::parse_meta_entries(&list.tokens) else {
+    let Ok(entries) = parse_meta_entries(&list.tokens) else {
         return;
     };
     let Some(pred) = entries.first() else {
@@ -1395,7 +1398,7 @@ fn collect_cfg_attr_atoms(meta: &Meta, out: &mut BTreeSet<String>) {
     if let Meta::List(list) = meta
         && meta_path_last_is(&list.path, "cfg")
     {
-        match syn::parse2::<Meta>(list.tokens.clone()) {
+        match parse2_guarded::<Meta>(list.tokens.clone()) {
             Ok(predicate) => collect_cfg_predicate_atoms(&predicate, out),
             // Malformed predicate: keep the whole attribute as one opaque atom.
             Err(_) => {
@@ -1424,7 +1427,7 @@ fn collect_cfg_predicate_atoms(meta: &Meta, out: &mut BTreeSet<String>) {
             if name.as_deref() == Some("all") {
                 // `all(...)` splits into the union of its arm atoms. A parse
                 // failure falls back to the opaque whole predicate.
-                match crate::lints::parse_meta_entries(&list.tokens) {
+                match parse_meta_entries(&list.tokens) {
                     Ok(arms) => {
                         for arm in &arms {
                             collect_cfg_predicate_atoms(arm, out);
@@ -1461,7 +1464,7 @@ pub(crate) fn edge_cfgs_compatible(
 /// unknown cfg keys (e.g. `unix`, `feature = "x"`) which must never be assumed
 /// false.
 fn cfg_predicate_value(tokens: &TokenStream) -> Option<bool> {
-    let expr = syn::parse2::<Expr>(tokens.clone()).ok()?;
+    let expr = parse2_guarded::<Expr>(tokens.clone()).ok()?;
     eval_cfg_expr(&expr)
 }
 
@@ -5746,25 +5749,6 @@ fn classify_item(source: &str, item: Item) -> ParsedItem {
     }
 }
 
-/// Borrow the attribute list of any top-level item variant that carries one.
-fn item_attrs(item: &Item) -> &[Attribute] {
-    match item {
-        Item::Const(i) => &i.attrs,
-        Item::Enum(i) => &i.attrs,
-        Item::Fn(i) => &i.attrs,
-        Item::Impl(i) => &i.attrs,
-        Item::Macro(i) => &i.attrs,
-        Item::Mod(i) => &i.attrs,
-        Item::Static(i) => &i.attrs,
-        Item::Struct(i) => &i.attrs,
-        Item::Trait(i) => &i.attrs,
-        Item::Type(i) => &i.attrs,
-        Item::Union(i) => &i.attrs,
-        Item::Use(i) => &i.attrs,
-        _ => &[],
-    }
-}
-
 /// Extract the strict visibility class of a non-`mod` top-level item.
 fn item_visibility_kind(item: &Item) -> VisibilityKind {
     let vis = match item {
@@ -5928,39 +5912,6 @@ impl BoundaryEntry {
     }
 }
 
-/// Strip a leading raw-identifier prefix (`r#path` -> `path`).
-fn strip_raw_ident(raw: &str) -> &str {
-    raw.strip_prefix("r#").unwrap_or(raw)
-}
-
-/// Normalized spelling of an identifier for attribute-name matching.
-fn ident_normalized(ident: &syn::Ident) -> String {
-    strip_raw_ident(&ident.to_string()).to_string()
-}
-
-/// Whether `path` is an unqualified single-segment identifier named `name`,
-/// ignoring any `r#` raw-identifier prefix (SC-6).
-fn path_is_named(path: &syn::Path, name: &str) -> bool {
-    path.leading_colon.is_none()
-        && path.segments.len() == 1
-        && path
-            .segments
-            .first()
-            .is_some_and(|segment| ident_normalized(&segment.ident) == name)
-}
-
-/// Whether an attribute path is the unqualified identifier `name`.
-fn attr_path_is(attr: &Attribute, name: &str) -> bool {
-    path_is_named(attr.path(), name)
-}
-
-/// Whether the last segment of `path` is named `name` (raw-aware).
-fn meta_path_last_is(path: &syn::Path, name: &str) -> bool {
-    path.segments
-        .last()
-        .is_some_and(|segment| ident_normalized(&segment.ident) == name)
-}
-
 /// Strip the raw-identifier prefix from a macro name spelling. `r#stringify!`
 /// refers to the same `macro_rules! stringify` binding as `stringify!`
 /// (Codex High R14 P1-2).
@@ -6007,7 +5958,7 @@ fn meta_contains_macro_use(meta: &Meta) -> bool {
                 return true;
             }
             if path_is_named(&list.path, "cfg_attr") {
-                match crate::lints::parse_meta_entries(&list.tokens) {
+                match parse_meta_entries(&list.tokens) {
                     Ok(entries) => entries.iter().skip(1).any(meta_contains_macro_use),
                     // Malformed meta: fall back to the raw spelling so a
                     // `macro_use` payload is never silently missed.
@@ -6330,6 +6281,12 @@ impl MacroInvocationNameCollector {
         if depth > MACRO_ARG_SCAN_MAX_DEPTH {
             return;
         }
+        if guard_token_stream(&stream).is_err() {
+            // Adversarial / over-deep token stream: skip recursive `syn`
+            // parsing strategies and fall back to the bounded flat token walk.
+            self.collect_token_stream_flat(stream, depth);
+            return;
+        }
         // Strategy 1: comma-separated expressions (`assert_eq!(a, b)`,
         // `assert_eq!({ ... }, 2)`). syn 3 no longer implements `Parse` for
         // `Punctuated` directly; `parse_terminated` is the equivalent entry.
@@ -6355,7 +6312,7 @@ impl MacroInvocationNameCollector {
             return;
         }
         // Strategy 3: a full item sequence (file).
-        if let Ok(file) = syn::parse2::<syn::File>(stream.clone()) {
+        if let Ok(file) = parse2_guarded::<syn::File>(stream.clone()) {
             self.scopes.push(BTreeSet::new());
             for item in &file.items {
                 visit::visit_item(self, item);
@@ -6399,7 +6356,7 @@ impl MacroInvocationNameCollector {
                         // Model a brace group as a block so block-local
                         // `macro_rules!` shadows are registered (P2-1).
                         let block_stream = TokenStream::from(TokenTree::Group(group.clone()));
-                        if let Ok(block) = syn::parse2::<syn::Block>(block_stream) {
+                        if let Ok(block) = parse2_guarded::<syn::Block>(block_stream) {
                             self.visit_block(&block);
                         } else {
                             self.collect_macro_arg_invocations(group.stream(), depth + 1);
@@ -7483,7 +7440,7 @@ fn extract_path_attr(attrs: &[syn::Attribute]) -> Option<String> {
                 }
             }
             syn::Meta::List(list) => {
-                if let Ok(lit) = syn::parse2::<syn::LitStr>(list.tokens.clone()) {
+                if let Ok(lit) = parse2_guarded::<syn::LitStr>(list.tokens.clone()) {
                     return Some(lit.value());
                 }
             }

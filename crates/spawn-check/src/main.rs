@@ -12,12 +12,17 @@ use std::process::{Command, ExitCode};
 
 use syn::visit::{self, Visit};
 
+use spawn_check::invariants::{
+    audit_core_purity_ratcheted_with_context, extract_file_root_std_bindings,
+};
 use spawn_check::{
     CheckKind, Diagnostic, ExplicitPathRole, LintAuditMode, MoveCheckReport, RawDiffRecord,
-    Severity, TreeModeEntry, audit_cargo_manifest, audit_core_purity_ratcheted,
-    audit_crate_lint_attrs, audit_rust_lints, audit_rust_tests, audit_rust_tests_in_ranges,
-    check_explicit_path_endpoint, extract_cargo_target_roots, is_regular_diff_mode, module_fs_name,
-    parse_ls_tree_modes, parse_raw_diff_z, tree_mode_map, verify_pure_move_with_tree_modes,
+    Severity, TreeModeEntry, audit_cargo_manifest, audit_crate_lint_attrs, audit_rust_lints,
+    audit_rust_tests, audit_rust_tests_in_ranges, check_explicit_path_endpoint, expr_attrs,
+    extract_cargo_target_roots, ident_name, is_regular_diff_mode, item_attrs, meta_path_last_is,
+    module_fs_name, normalize_ident, parse_ls_tree_modes, parse_meta_entries, parse_raw_diff_z,
+    parse_rust_include_fragment, parse2_guarded, path_is_named, stmt_attrs, tree_mode_map,
+    verify_pure_move_with_tree_modes,
 };
 
 // Codex High R6 P1-1/P2-1: the trust-boundary git resolver moved out of the
@@ -395,36 +400,10 @@ fn collect_rust_files_strict(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), 
     Ok(())
 }
 
-/// Strip a leading raw-identifier prefix (`r#cfg` -> `cfg`).
-fn normalize_ident(raw: &str) -> String {
-    raw.strip_prefix("r#").unwrap_or(raw).to_string()
-}
-
-/// Whether `path` is an unqualified single-segment identifier named `name`,
-/// ignoring a raw-identifier prefix.
-fn attr_path_is_named(path: &syn::Path, name: &str) -> bool {
-    path.leading_colon.is_none()
-        && path.segments.len() == 1
-        && path
-            .segments
-            .last()
-            .is_some_and(|segment| normalize_ident(&segment.ident.to_string()) == name)
-}
-
-/// Whether a meta path is the single identifier `name` (raw-aware).
-fn meta_path_is_named(path: &syn::Path, name: &str) -> bool {
-    path.leading_colon.is_none()
-        && path.segments.len() == 1
-        && path
-            .segments
-            .last()
-            .is_some_and(|segment| normalize_ident(&segment.ident.to_string()) == name)
-}
-
 /// Extract an explicit `#[path = "..."]` value from a module's attributes.
 fn path_attr_value(attrs: &[syn::Attribute]) -> Option<String> {
     for attr in attrs {
-        if !attr_path_is_named(attr.path(), "path") {
+        if !path_is_named(attr.path(), "path") {
             continue;
         }
         if let syn::Meta::NameValue(nv) = &attr.meta
@@ -446,11 +425,11 @@ fn path_attr_value(attrs: &[syn::Attribute]) -> Option<String> {
 fn cfg_attr_path_values(attrs: &[syn::Attribute]) -> Vec<String> {
     let mut values = Vec::new();
     for attr in attrs {
-        if !attr_path_is_named(attr.path(), "cfg_attr") {
+        if !path_is_named(attr.path(), "cfg_attr") {
             continue;
         }
         if let syn::Meta::List(list) = &attr.meta
-            && let Ok(entries) = parse_cfg_meta_entries(&list.tokens)
+            && let Ok(entries) = parse_meta_entries(&list.tokens)
         {
             for meta in entries.iter().skip(1) {
                 collect_cfg_attr_paths(meta, &mut values);
@@ -462,7 +441,7 @@ fn cfg_attr_path_values(attrs: &[syn::Attribute]) -> Vec<String> {
 
 fn collect_cfg_attr_paths(meta: &syn::Meta, values: &mut Vec<String>) {
     match meta {
-        syn::Meta::NameValue(nv) if meta_path_is_named(&nv.path, "path") => {
+        syn::Meta::NameValue(nv) if path_is_named(&nv.path, "path") => {
             if let syn::Expr::Lit(syn::ExprLit {
                 lit: syn::Lit::Str(lit),
                 ..
@@ -471,8 +450,8 @@ fn collect_cfg_attr_paths(meta: &syn::Meta, values: &mut Vec<String>) {
                 values.push(lit.value());
             }
         }
-        syn::Meta::List(list) if meta_path_is_named(&list.path, "cfg_attr") => {
-            if let Ok(entries) = parse_cfg_meta_entries(&list.tokens) {
+        syn::Meta::List(list) if path_is_named(&list.path, "cfg_attr") => {
+            if let Ok(entries) = parse_meta_entries(&list.tokens) {
                 for inner in entries.iter().skip(1) {
                     collect_cfg_attr_paths(inner, values);
                 }
@@ -480,104 +459,6 @@ fn collect_cfg_attr_paths(meta: &syn::Meta, values: &mut Vec<String>) {
         }
         _ => {}
     }
-}
-
-/// Attributes attached to one `syn::Item` (for cfg-gating the include scan).
-fn audit_item_attrs(item: &syn::Item) -> &[syn::Attribute] {
-    match item {
-        syn::Item::Const(i) => &i.attrs,
-        syn::Item::Enum(i) => &i.attrs,
-        syn::Item::ExternCrate(i) => &i.attrs,
-        syn::Item::Fn(i) => &i.attrs,
-        syn::Item::ForeignMod(i) => &i.attrs,
-        syn::Item::Impl(i) => &i.attrs,
-        syn::Item::Macro(i) => &i.attrs,
-        syn::Item::Mod(i) => &i.attrs,
-        syn::Item::Static(i) => &i.attrs,
-        syn::Item::Struct(i) => &i.attrs,
-        syn::Item::Trait(i) => &i.attrs,
-        syn::Item::TraitAlias(i) => &i.attrs,
-        syn::Item::Type(i) => &i.attrs,
-        syn::Item::Union(i) => &i.attrs,
-        syn::Item::Use(i) => &i.attrs,
-        _ => &[],
-    }
-}
-
-fn audit_stmt_attrs(stmt: &syn::Stmt) -> &[syn::Attribute] {
-    match stmt {
-        syn::Stmt::Local(local) => &local.attrs,
-        syn::Stmt::Item(item) => audit_item_attrs(item),
-        syn::Stmt::Expr(expr, _) => audit_expr_attrs(expr),
-        syn::Stmt::Macro(mac) => &mac.attrs,
-    }
-}
-
-fn audit_expr_attrs(expr: &syn::Expr) -> &[syn::Attribute] {
-    match expr {
-        syn::Expr::Array(e) => &e.attrs,
-        syn::Expr::Assign(e) => &e.attrs,
-        syn::Expr::Async(e) => &e.attrs,
-        syn::Expr::Await(e) => &e.attrs,
-        syn::Expr::Binary(e) => &e.attrs,
-        syn::Expr::Block(e) => &e.attrs,
-        syn::Expr::Break(e) => &e.attrs,
-        syn::Expr::Call(e) => &e.attrs,
-        syn::Expr::Cast(e) => &e.attrs,
-        syn::Expr::Closure(e) => &e.attrs,
-        syn::Expr::Const(e) => &e.attrs,
-        syn::Expr::Continue(e) => &e.attrs,
-        syn::Expr::Field(e) => &e.attrs,
-        syn::Expr::ForLoop(e) => &e.attrs,
-        syn::Expr::Group(e) => &e.attrs,
-        syn::Expr::If(e) => &e.attrs,
-        syn::Expr::Index(e) => &e.attrs,
-        syn::Expr::Infer(e) => &e.attrs,
-        syn::Expr::Let(e) => &e.attrs,
-        syn::Expr::Lit(e) => &e.attrs,
-        syn::Expr::Loop(e) => &e.attrs,
-        syn::Expr::Macro(e) => &e.attrs,
-        syn::Expr::Match(e) => &e.attrs,
-        syn::Expr::MethodCall(e) => &e.attrs,
-        syn::Expr::Paren(e) => &e.attrs,
-        syn::Expr::Path(e) => &e.attrs,
-        syn::Expr::Range(e) => &e.attrs,
-        syn::Expr::RawAddr(e) => &e.attrs,
-        syn::Expr::Reference(e) => &e.attrs,
-        syn::Expr::Repeat(e) => &e.attrs,
-        syn::Expr::Return(e) => &e.attrs,
-        syn::Expr::Struct(e) => &e.attrs,
-        syn::Expr::Try(e) => &e.attrs,
-        syn::Expr::TryBlock(e) => &e.attrs,
-        syn::Expr::Tuple(e) => &e.attrs,
-        syn::Expr::Unary(e) => &e.attrs,
-        syn::Expr::Unsafe(e) => &e.attrs,
-        syn::Expr::While(e) => &e.attrs,
-        syn::Expr::Yield(e) => &e.attrs,
-        _ => &[],
-    }
-}
-
-/// Parse comma-separated `Meta` arms from a cfg predicate token stream
-/// (syn 3 has no direct `Parse` impl for `Punctuated`; mirror
-/// `lints::parse_meta_entries`).
-fn parse_cfg_meta_entries(tokens: &proc_macro2::TokenStream) -> Result<Vec<syn::Meta>, syn::Error> {
-    struct MetaEntries(Vec<syn::Meta>);
-
-    impl syn::parse::Parse for MetaEntries {
-        fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
-            let mut entries = Vec::new();
-            while !input.is_empty() {
-                entries.push(input.parse::<syn::Meta>()?);
-                if input.peek(syn::token::Comma) {
-                    input.parse::<syn::token::Comma>()?;
-                }
-            }
-            Ok(MetaEntries(entries))
-        }
-    }
-
-    syn::parse2::<MetaEntries>(tokens.clone()).map(|entries| entries.0)
 }
 
 /// Codex High R5 P2-2: whether a parsed `#[cfg(...)]` PREDICATE requires the
@@ -593,18 +474,18 @@ fn parse_cfg_meta_entries(tokens: &proc_macro2::TokenStream) -> Result<Vec<syn::
 /// - anything else (name-values, unknown lists) -> `false`.
 fn cfg_requires_test(meta: &syn::Meta) -> bool {
     match meta {
-        syn::Meta::Path(path) => meta_path_is_named(path, "test"),
+        syn::Meta::Path(path) => path_is_named(path, "test"),
         syn::Meta::NameValue(_) => false,
         syn::Meta::List(list) => {
             let name = list
                 .path
                 .segments
                 .last()
-                .map(|segment| normalize_ident(&segment.ident.to_string()));
+                .map(|segment| ident_name(&segment.ident));
             match name.as_deref() {
-                Some("all") => parse_cfg_meta_entries(&list.tokens)
+                Some("all") => parse_meta_entries(&list.tokens)
                     .is_ok_and(|arms| arms.iter().any(cfg_requires_test)),
-                Some("any") => parse_cfg_meta_entries(&list.tokens)
+                Some("any") => parse_meta_entries(&list.tokens)
                     .is_ok_and(|arms| !arms.is_empty() && arms.iter().all(cfg_requires_test)),
                 // `not(...)` and unknown combinators are never classified as
                 // test-only by the conservative audit walker.
@@ -621,16 +502,12 @@ fn cfg_requires_test(meta: &syn::Meta) -> bool {
 /// layer before evaluating the predicate.
 fn cfg_attrs_require_test(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
-        if !attr_path_is_named(attr.path(), "cfg") {
+        if !path_is_named(attr.path(), "cfg") {
             return false;
         }
         match &attr.meta {
-            syn::Meta::List(outer)
-                if outer.path.segments.last().is_some_and(|segment| {
-                    normalize_ident(&segment.ident.to_string()) == "cfg"
-                }) =>
-            {
-                match syn::parse2::<syn::Meta>(outer.tokens.clone()) {
+            syn::Meta::List(outer) if meta_path_last_is(&outer.path, "cfg") => {
+                match parse2_guarded::<syn::Meta>(outer.tokens.clone()) {
                     Ok(predicate) => cfg_requires_test(&predicate),
                     Err(_) => false,
                 }
@@ -943,6 +820,18 @@ struct AuditDeclCtx {
     include_base: PathBuf,
 }
 
+/// Syntactic context where an `include!` edge appeared (Audit 135 P2-4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IncludeContext {
+    /// Item/module position (`include!("items.inc");`): target must parse as a
+    /// full `syn::File`.
+    Item {},
+    /// Expression or statement position (`pub fn f() { include!("pure.inc"); }`):
+    /// target may parse as either a `syn::File` or a statement/expression
+    /// fragment under the pre-parse depth guard.
+    ExprOrStmt {},
+}
+
 /// One resolved module edge in the R6 P2-4 `(file_key, force_parent)` state
 /// graph. Unlike the old `(target, gated)` pair, the edge carries the force
 /// mode under which the TARGET file's own pathless children must resolve:
@@ -968,6 +857,11 @@ struct AuditEdge {
     /// `include!($p)` in macro tokens). Audit 101 P1-5: unresolved targets
     /// fail closed (exit 2).
     unresolved: Option<String>,
+    /// Syntactic context for `include!` edges (`None` for `mod` edges).
+    include_context: Option<IncludeContext>,
+    /// Normalized module identifier for out-of-line `mod <name>;` edges
+    /// (used for cross-file `crate::` / `super::` module-path mapping).
+    mod_name: Option<String>,
 }
 
 /// Extract a statically-known string path from an include macro argument token
@@ -1031,14 +925,6 @@ fn is_include_macro(macro_item: &syn::Macro) -> bool {
         .is_some_and(|last| normalize_ident(&last.ident.to_string()) == "include")
 }
 
-/// Extract the literal path argument of an `include!("...")` macro.
-fn include_macro_path(macro_item: &syn::Macro) -> Option<String> {
-    if !is_include_macro(macro_item) {
-        return None;
-    }
-    extract_include_tokens_path(macro_item.tokens.clone())
-}
-
 /// Parse a single string literal token tree (`"..."`, `r#"..."#`, ...).
 fn token_literal_string(tree: &proc_macro2::TokenTree) -> Option<String> {
     let proc_macro2::TokenTree::Literal(lit) = tree else {
@@ -1084,13 +970,25 @@ fn audit_relative_target(parent: &Path, raw: &str) -> String {
 
 /// AST visitor that models every `mod` / `#[path]` / `cfg_attr(path)` /
 /// `include!` edge in one physical file, including nested and local
-/// `Item::Mod` blocks and macros inside function bodies (Audit 86 P1-3/P1-4).
+/// `Item::Mod` blocks, `use std::include as inc;` / `use core::include as inc;`
+/// macro aliases (Audit 135 P1-7), and expression/statement include context
+/// (Audit 135 P2-4).
 struct AuditEdgeVisitor<'a> {
     declaring: PathBuf,
     force_parent: bool,
     root_abs: PathBuf,
     include_base: PathBuf,
     gate: bool,
+    /// Whether the visitor is currently inside an expression or statement
+    /// (rather than item/module level) so `include!` edges record their
+    /// syntactic context.
+    in_expr_or_stmt: bool,
+    /// Local macro names bound to `std::include` / `core::include` (or chained
+    /// aliases thereof) in the current or enclosing scope (Audit 135 P1-7).
+    include_aliases: BTreeSet<String>,
+    /// Local aliases of `std` / `core` roots (`use std as s;`, `extern crate
+    /// core as c;`) so chained `use s::include as inc;` resolves.
+    root_aliases: BTreeMap<String, String>,
     edges: &'a mut Vec<AuditEdge>,
 }
 
@@ -1105,14 +1003,137 @@ impl AuditEdgeVisitor<'_> {
         }
     }
 
+    fn is_include_macro_in_scope(&self, macro_item: &syn::Macro) -> bool {
+        if is_include_macro(macro_item) {
+            return true;
+        }
+        macro_item
+            .path
+            .segments
+            .last()
+            .is_some_and(|last| self.include_aliases.contains(&ident_name(&last.ident)))
+    }
+
+    fn prescan_include_aliases_from_items(&mut self, items: &[syn::Item]) {
+        // Two passes handle chained `use std as s; use s::include as inc;`
+        // regardless of declaration order.
+        for _ in 0..4 {
+            let prev_inc = self.include_aliases.len();
+            let prev_roots = self.root_aliases.len();
+            for item in items {
+                match item {
+                    syn::Item::ExternCrate(ext) if !cfg_attrs_require_test(&ext.attrs) => {
+                        let crate_name = ident_name(&ext.ident);
+                        if matches!(crate_name.as_str(), "std" | "core") {
+                            let bound = ext.rename.as_ref().map_or_else(
+                                || crate_name.clone(),
+                                |(_, rename)| ident_name(rename),
+                            );
+                            self.root_aliases.insert(bound, crate_name);
+                        }
+                    }
+                    syn::Item::Use(use_item) if !cfg_attrs_require_test(&use_item.attrs) => {
+                        self.register_include_use_tree(&use_item.tree, &[]);
+                    }
+                    _ => {}
+                }
+            }
+            if self.include_aliases.len() == prev_inc && self.root_aliases.len() == prev_roots {
+                break;
+            }
+        }
+    }
+
+    fn prescan_include_aliases_from_stmts(&mut self, stmts: &[syn::Stmt]) {
+        let items: Vec<syn::Item> = stmts
+            .iter()
+            .filter_map(|stmt| match stmt {
+                syn::Stmt::Item(item) => Some(item.clone()),
+                _ => None,
+            })
+            .collect();
+        if !items.is_empty() {
+            self.prescan_include_aliases_from_items(&items);
+        }
+    }
+
+    fn register_include_use_tree(&mut self, tree: &syn::UseTree, prefix: &[String]) {
+        match tree {
+            syn::UseTree::Path(path) => {
+                let mut next = prefix.to_vec();
+                next.push(ident_name(&path.ident));
+                self.register_include_use_tree(&path.tree, &next);
+            }
+            syn::UseTree::Name(name) => {
+                let mut full = prefix.to_vec();
+                let leaf = ident_name(&name.ident);
+                full.push(leaf.clone());
+                let bound = if leaf == "self" && full.len() >= 2 {
+                    full[full.len() - 2].clone()
+                } else {
+                    leaf
+                };
+                self.record_include_use_leaf(&full, &bound);
+            }
+            syn::UseTree::Rename(rename) => {
+                let mut full = prefix.to_vec();
+                full.push(ident_name(&rename.ident));
+                self.record_include_use_leaf(&full, &ident_name(&rename.rename));
+            }
+            syn::UseTree::Group(group) => {
+                for item in &group.items {
+                    self.register_include_use_tree(item, prefix);
+                }
+            }
+            syn::UseTree::Glob(_) => {}
+        }
+    }
+
+    fn record_include_use_leaf(&mut self, raw_segments: &[String], bound: &str) {
+        let mut segments = raw_segments.to_vec();
+        if segments.len() >= 2 && segments.last().is_some_and(|s| s == "self") {
+            segments.pop();
+        }
+        let Some(first) = segments.first() else {
+            return;
+        };
+        let resolved_root = self
+            .root_aliases
+            .get(first)
+            .map_or(first.as_str(), String::as_str);
+        if segments.len() == 1 && matches!(resolved_root, "std" | "core") {
+            self.root_aliases
+                .insert(bound.to_string(), resolved_root.to_string());
+            return;
+        }
+        let last = segments.last().map(String::as_str);
+        if matches!(resolved_root, "std" | "core") && last == Some("include") {
+            self.include_aliases.insert(bound.to_string());
+            return;
+        }
+        if let Some(last) = last
+            && (last == "include" || self.include_aliases.contains(last))
+            && (segments.len() == 1 || matches!(first.as_str(), "crate" | "self" | "super"))
+        {
+            self.include_aliases.insert(bound.to_string());
+        }
+    }
+
     fn push_include_edge(&mut self, raw_path: &str) {
         let target = audit_relative_target(&self.include_base, raw_path);
+        let ctx = if self.in_expr_or_stmt {
+            IncludeContext::ExprOrStmt {}
+        } else {
+            IncludeContext::Item {}
+        };
         self.edges.push(AuditEdge {
             target,
             gated: self.gate,
             target_force: true,
             explicit: true,
             unresolved: None,
+            include_context: Some(ctx),
+            mod_name: None,
         });
     }
 
@@ -1126,6 +1147,8 @@ impl AuditEdgeVisitor<'_> {
             target_force: true,
             explicit: true,
             unresolved: None,
+            include_context: None,
+            mod_name: None,
         });
     }
 
@@ -1137,6 +1160,8 @@ impl AuditEdgeVisitor<'_> {
             target_force: true,
             explicit: true,
             unresolved: Some(detail),
+            include_context: None,
+            mod_name: None,
         });
     }
 
@@ -1212,6 +1237,7 @@ impl AuditEdgeVisitor<'_> {
     /// invocations (`wrapper!(include!("evil.rs"))`, `cfg_if! { include!(..) }`)
     /// and attribute-context `#[path = "..."]` / `cfg_attr(..., path = "...")`
     /// tokens. Audit 101 P1-5/P1-6: unresolved include targets fail closed.
+    #[allow(clippy::too_many_lines)]
     fn scan_macro_tokens(&mut self, stream: &proc_macro2::TokenStream) {
         let trees: Vec<proc_macro2::TokenTree> = stream.clone().into_iter().collect();
         let mut i = 0usize;
@@ -1246,6 +1272,47 @@ impl AuditEdgeVisitor<'_> {
             }
             if let proc_macro2::TokenTree::Ident(ident) = &trees[i] {
                 let raw_ident = normalize_ident(&ident.to_string());
+                // Audit 135 P1-7: track `use std::include as inc;` /
+                // `use core::include as inc;` inside opaque macro token streams.
+                if raw_ident == "use" {
+                    let end = trees[i + 1..]
+                        .iter()
+                        .position(|t| token_is_punct(t, ';'))
+                        .map_or(trees.len(), |off| i + 1 + off);
+                    let stmt = &trees[i + 1..end];
+                    let mut segs = Vec::new();
+                    let mut k = 0usize;
+                    if stmt.len() >= 2
+                        && token_is_punct(&stmt[0], ':')
+                        && token_is_punct(&stmt[1], ':')
+                    {
+                        k = 2;
+                    }
+                    while k < stmt.len() {
+                        if let proc_macro2::TokenTree::Ident(seg) = &stmt[k] {
+                            segs.push(normalize_ident(&seg.to_string()));
+                            k += 1;
+                            if k + 1 < stmt.len()
+                                && token_is_punct(&stmt[k], ':')
+                                && token_is_punct(&stmt[k + 1], ':')
+                            {
+                                k += 2;
+                                continue;
+                            }
+                            break;
+                        }
+                        break;
+                    }
+                    if let Some(proc_macro2::TokenTree::Ident(as_kw)) = stmt.get(k)
+                        && *as_kw == "as"
+                        && let Some(proc_macro2::TokenTree::Ident(alias)) = stmt.get(k + 1)
+                    {
+                        let bound = normalize_ident(&alias.to_string());
+                        self.record_include_use_leaf(&segs, &bound);
+                    }
+                    i += 1;
+                    continue;
+                }
                 // Audit 116 P1-4: nested `macro_rules! name { ... }` token
                 // definitions scan only their RHS expansion sequences.
                 if raw_ident == "macro_rules"
@@ -1282,7 +1349,8 @@ impl AuditEdgeVisitor<'_> {
                     trees.get(j + 1),
                     Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '!'
                 );
-                if last_name == "include" && is_bang {
+                if (last_name == "include" || self.include_aliases.contains(&last_name)) && is_bang
+                {
                     let line = ident.span().start().line;
                     if let Some(proc_macro2::TokenTree::Group(group)) = trees.get(j + 2) {
                         if let Some(path) = extract_include_tokens_path(group.stream()) {
@@ -1310,11 +1378,17 @@ impl<'ast> Visit<'ast> for AuditEdgeVisitor<'_> {
     fn visit_item(&mut self, node: &'ast syn::Item) {
         if let syn::Item::Mod(module) = node {
             let ctx = self.current_ctx();
-            walk_audit_mod(module, &ctx, self.edges);
+            walk_audit_mod(
+                module,
+                &ctx,
+                &self.include_aliases,
+                &self.root_aliases,
+                self.edges,
+            );
             return;
         }
         let saved = self.gate;
-        if cfg_attrs_require_test(audit_item_attrs(node)) {
+        if cfg_attrs_require_test(item_attrs(node)) {
             self.gate = true;
         }
         if let syn::Item::Macro(macro_item) = node
@@ -1331,27 +1405,44 @@ impl<'ast> Visit<'ast> for AuditEdgeVisitor<'_> {
         self.gate = saved;
     }
 
+    fn visit_block(&mut self, node: &'ast syn::Block) {
+        let saved_inc = self.include_aliases.clone();
+        let saved_roots = self.root_aliases.clone();
+        self.prescan_include_aliases_from_stmts(&node.stmts);
+        visit::visit_block(self, node);
+        self.include_aliases = saved_inc;
+        self.root_aliases = saved_roots;
+    }
+
     fn visit_stmt(&mut self, node: &'ast syn::Stmt) {
         let saved = self.gate;
-        if cfg_attrs_require_test(audit_stmt_attrs(node)) {
+        let saved_ctx = self.in_expr_or_stmt;
+        if cfg_attrs_require_test(stmt_attrs(node)) {
             self.gate = true;
+        }
+        if !matches!(node, syn::Stmt::Item(_)) {
+            self.in_expr_or_stmt = true;
         }
         visit::visit_stmt(self, node);
         self.gate = saved;
+        self.in_expr_or_stmt = saved_ctx;
     }
 
     fn visit_expr(&mut self, node: &'ast syn::Expr) {
         let saved = self.gate;
-        if cfg_attrs_require_test(audit_expr_attrs(node)) {
+        let saved_ctx = self.in_expr_or_stmt;
+        if cfg_attrs_require_test(expr_attrs(node)) {
             self.gate = true;
         }
+        self.in_expr_or_stmt = true;
         visit::visit_expr(self, node);
         self.gate = saved;
+        self.in_expr_or_stmt = saved_ctx;
     }
 
     fn visit_macro(&mut self, node: &'ast syn::Macro) {
-        if is_include_macro(node) {
-            if let Some(path) = include_macro_path(node) {
+        if self.is_include_macro_in_scope(node) {
+            if let Some(path) = extract_include_tokens_path(node.tokens.clone()) {
                 self.push_include_edge(&path);
             } else {
                 let line = node
@@ -1374,9 +1465,16 @@ impl<'ast> Visit<'ast> for AuditEdgeVisitor<'_> {
 /// `#[path]` and `cfg_attr(..., path = ...)` branch plus the conventional
 /// pathless candidates; inline blocks recurse into ALL body items (modules,
 /// functions, local modules, macros) with each possible declaring base.
-fn walk_audit_mod(module: &syn::ItemMod, ctx: &AuditDeclCtx, edges: &mut Vec<AuditEdge>) {
+fn walk_audit_mod(
+    module: &syn::ItemMod,
+    ctx: &AuditDeclCtx,
+    parent_include_aliases: &BTreeSet<String>,
+    parent_root_aliases: &BTreeMap<String, String>,
+    edges: &mut Vec<AuditEdge>,
+) {
     let gate = ctx.test_stack || cfg_attrs_require_test(&module.attrs);
     let name = module.ident.to_string();
+    let norm_name = ident_name(&module.ident);
     let direct_path = path_attr_value(&module.attrs);
     let cfg_paths = cfg_attr_path_values(&module.attrs);
     let mut explicit_paths = Vec::new();
@@ -1395,6 +1493,8 @@ fn walk_audit_mod(module: &syn::ItemMod, ctx: &AuditDeclCtx, edges: &mut Vec<Aud
                         target_force: true,
                         explicit: true,
                         unresolved: None,
+                        include_context: None,
+                        mod_name: Some(norm_name.clone()),
                     });
                 }
             }
@@ -1414,6 +1514,8 @@ fn walk_audit_mod(module: &syn::ItemMod, ctx: &AuditDeclCtx, edges: &mut Vec<Aud
                         target_force: false,
                         explicit: false,
                         unresolved: None,
+                        include_context: None,
+                        mod_name: Some(norm_name.clone()),
                     });
                 }
             }
@@ -1456,8 +1558,12 @@ fn walk_audit_mod(module: &syn::ItemMod, ctx: &AuditDeclCtx, edges: &mut Vec<Aud
                     root_abs: child_ctx.root_abs.clone(),
                     include_base: child_ctx.include_base.clone(),
                     gate,
+                    in_expr_or_stmt: false,
+                    include_aliases: parent_include_aliases.clone(),
+                    root_aliases: parent_root_aliases.clone(),
                     edges,
                 };
+                visitor.prescan_include_aliases_from_items(items);
                 for item in items {
                     visitor.visit_item(item);
                 }
@@ -1491,8 +1597,12 @@ fn collect_audit_state_edges(
         root_abs,
         include_base,
         gate: false,
+        in_expr_or_stmt: false,
+        include_aliases: BTreeSet::new(),
+        root_aliases: BTreeMap::new(),
         edges: &mut edges,
     };
+    visitor.prescan_include_aliases_from_items(&file.items);
     for item in &file.items {
         visitor.visit_item(item);
     }
@@ -1545,8 +1655,29 @@ fn seed_audit_test_state(
 /// `any(test, ...)` are classified per the R5 `cfg_requires_test` contract.
 /// Files without any test marker — including `tests.rs` and `tests/evil.rs`
 /// at the crate root — remain audited.
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 fn cfg_test_excluded_paths(files: &[PathBuf], roots: &[PathBuf]) -> BTreeSet<String> {
+    let mut parsed: BTreeMap<String, syn::File> = BTreeMap::new();
+    for path in files {
+        let key = audit_abs_key(path);
+        let path_text = path.to_string_lossy();
+        let Ok(src) = read_regular_file_bounded(&path_text) else {
+            continue;
+        };
+        let Ok(file) = spawn_check::parse_rust_source(&path_text, &src) else {
+            continue;
+        };
+        parsed.insert(key, file);
+    }
+    cfg_test_excluded_paths_parsed(files, roots, &parsed)
+}
+
+#[allow(clippy::too_many_lines)]
+fn cfg_test_excluded_paths_parsed(
+    files: &[PathBuf],
+    roots: &[PathBuf],
+    parsed: &BTreeMap<String, syn::File>,
+) -> BTreeSet<String> {
     let root_abs: Vec<PathBuf> = roots.iter().map(|root| audit_abs_path(root)).collect();
 
     // Codex High R14 P2-3: the CLI accepts either the conventional source
@@ -1573,22 +1704,7 @@ fn cfg_test_excluded_paths(files: &[PathBuf], roots: &[PathBuf]) -> BTreeSet<Str
         }
     }
 
-    let mut keys: Vec<String> = Vec::with_capacity(files.len());
-    let mut parsed: BTreeMap<String, syn::File> = BTreeMap::new();
-    for path in files {
-        let key = audit_abs_key(path);
-        keys.push(key.clone());
-        let path_text = path.to_string_lossy();
-        let Ok(src) = read_regular_file_bounded(&path_text) else {
-            continue;
-        };
-        let Ok(file) = spawn_check::parse_rust_source(&path_text, &src) else {
-            // Unparseable files are left to audit_core_purity's parse
-            // diagnostic; never exclude them here.
-            continue;
-        };
-        parsed.insert(key, file);
-    }
+    let keys: Vec<String> = files.iter().map(|path| audit_abs_key(path)).collect();
     let collected: BTreeSet<String> = keys.iter().cloned().collect();
 
     // R6 P2-4: the module graph is a STATE graph keyed by
@@ -1635,7 +1751,7 @@ fn cfg_test_excluded_paths(files: &[PathBuf], roots: &[PathBuf]) -> BTreeSet<Str
         }
     }
     while let Some((from, force)) = prod_queue.pop_front() {
-        let edges = collect_audit_state_edges(&from, force, &parsed, &root_for);
+        let edges = collect_audit_state_edges(&from, force, parsed, &root_for);
         for edge in edges {
             if edge.gated || !collected.contains(&edge.target) {
                 continue;
@@ -1682,7 +1798,7 @@ fn cfg_test_excluded_paths(files: &[PathBuf], roots: &[PathBuf]) -> BTreeSet<Str
     let mut test_queue: VecDeque<(String, bool)> = VecDeque::new();
     for (key, modes) in &reached_forces_for_file {
         for force in modes.iter().copied() {
-            for edge in collect_audit_state_edges(key, force, &parsed, &root_for) {
+            for edge in collect_audit_state_edges(key, force, parsed, &root_for) {
                 if edge.gated && collected.contains(&edge.target) {
                     seed_audit_test_state(
                         &mut test_tree,
@@ -1699,7 +1815,7 @@ fn cfg_test_excluded_paths(files: &[PathBuf], roots: &[PathBuf]) -> BTreeSet<Str
         &mut test_tree,
         &mut test_queued,
         &mut test_queue,
-        &parsed,
+        parsed,
         &root_for,
         &collected,
     );
@@ -1717,7 +1833,7 @@ fn cfg_test_excluded_paths(files: &[PathBuf], roots: &[PathBuf]) -> BTreeSet<Str
     //     under those exact modes;
     //   * unreached inner-test orphan -> defer to phase 2, which honors an
     //     incoming explicit `#[path]` force before the default `force=false`.
-    for (key, file) in &parsed {
+    for (key, file) in parsed {
         if !file_has_inner_cfg_test(file) {
             continue;
         }
@@ -1740,7 +1856,7 @@ fn cfg_test_excluded_paths(files: &[PathBuf], roots: &[PathBuf]) -> BTreeSet<Str
         &mut test_tree,
         &mut test_queued,
         &mut test_queue,
-        &parsed,
+        parsed,
         &root_for,
         &collected,
     );
@@ -1782,7 +1898,7 @@ fn cfg_test_excluded_paths(files: &[PathBuf], roots: &[PathBuf]) -> BTreeSet<Str
     // edge scans) maps could diverge on an oscillating cyclic graph, so the
     // two passes resolved the same orphan's children against different
     // directories.
-    let active_modes = discover_phase2_incoming_forces(&phase2, &parsed, &root_for);
+    let active_modes = discover_phase2_incoming_forces(&phase2, parsed, &root_for);
     // (a) Inner-`#![cfg(test)]` orphan keys enter the test tree as their own
     // seed state under the resolved force mode(s) from the SAME unified map
     // that pass (b) scans.
@@ -1813,7 +1929,7 @@ fn cfg_test_excluded_paths(files: &[PathBuf], roots: &[PathBuf]) -> BTreeSet<Str
     // point never scan edges and never seed a stem-relative decoy helper.
     for (key, seed_modes) in &active_modes {
         for force in seed_modes.iter().copied() {
-            for edge in collect_audit_state_edges(key, force, &parsed, &root_for) {
+            for edge in collect_audit_state_edges(key, force, parsed, &root_for) {
                 if edge.gated && collected.contains(&edge.target) {
                     seed_audit_test_state(
                         &mut test_tree,
@@ -1830,7 +1946,7 @@ fn cfg_test_excluded_paths(files: &[PathBuf], roots: &[PathBuf]) -> BTreeSet<Str
         &mut test_tree,
         &mut test_queued,
         &mut test_queue,
-        &parsed,
+        parsed,
         &root_for,
         &collected,
     );
@@ -2140,12 +2256,27 @@ fn validate_audit_target_path(target_path: &Path, root_dir: &Path) -> Result<(),
     Ok(())
 }
 
+/// Cached read/parse outcome for one file in `cmd_audit_core` so each file is
+/// read and parsed at most once across discovery, cfg-test exclusion, and
+/// purity auditing (Audit 141).
+enum AuditFileCache {
+    Parsed { file: syn::File },
+    ParseError { diag: Diagnostic },
+    IoError { err: String },
+}
+
 /// Augment `files` with every regular file reachable through explicit
 /// `#[path]` / `cfg_attr(path)` / `include!` targets regardless of extension,
-/// and fail closed when an explicit/include edge escapes the audited roots,
-/// cannot be statically resolved, or resolves to a symlink / non-regular
-/// existing target (Audit 86 P1-3/P1-4; Audit 101 P1-5/P1-6/P2-6).
-fn discover_audit_targets(files: &mut Vec<PathBuf>, roots: &[PathBuf]) -> Result<(), String> {
+/// populating `cache` once per file, and fail closed when an explicit/include
+/// edge escapes the audited roots, cannot be statically resolved, or resolves
+/// to a symlink / non-regular existing target (Audit 86 P1-3/P1-4; Audit 101
+/// P1-5/P1-6/P2-6; Audit 135 P2-4; Audit 141 parsed-file reuse).
+#[allow(clippy::too_many_lines)]
+fn discover_audit_targets(
+    files: &mut Vec<PathBuf>,
+    roots: &[PathBuf],
+    cache: &mut BTreeMap<String, AuditFileCache>,
+) -> Result<(), String> {
     let root_dirs = audit_root_dirs(roots);
     let root_abs: Vec<PathBuf> = roots.iter().map(|root| audit_abs_path(root)).collect();
     let mut effective_roots: Vec<PathBuf> = Vec::new();
@@ -2158,23 +2289,73 @@ fn discover_audit_targets(files: &mut Vec<PathBuf>, roots: &[PathBuf]) -> Result
         }
     }
     let mut seen: BTreeSet<String> = files.iter().map(|path| audit_abs_key(path)).collect();
+    // Targets reached via `include!` in expression/statement context (eligible
+    // for fragment parsing when not also targeted as a crate root / item mod).
+    let mut expr_stmt_includes: BTreeSet<String> = BTreeSet::new();
+    let mut item_targets: BTreeSet<String> = BTreeSet::new();
+    for path in files.iter() {
+        let key = audit_abs_key(path);
+        let p = Path::new(&key);
+        for root in &root_abs {
+            for base in [root.clone(), root.join("src")] {
+                if let Ok(rel) = p.strip_prefix(&base) {
+                    let rel_slash = rel.to_string_lossy().replace('\\', "/");
+                    if audit_is_src_target_root(&rel_slash) {
+                        item_targets.insert(key.clone());
+                    }
+                }
+            }
+        }
+    }
     let mut parsed: BTreeMap<String, syn::File> = BTreeMap::new();
-    let mut idx = 0usize;
-    while idx < files.len() {
-        let path = files[idx].clone();
-        idx += 1;
+    let mut scanned_edges: BTreeSet<String> = BTreeSet::new();
+    let mut worklist: VecDeque<PathBuf> = files.iter().cloned().collect();
+    while let Some(path) = worklist.pop_front() {
         let key = audit_abs_key(&path);
-        if parsed.contains_key(&key) {
+        if scanned_edges.contains(&key) {
             continue;
         }
-        let path_text = path.to_string_lossy();
-        let Ok(src) = read_regular_file_bounded(&path_text) else {
-            continue;
+        let allow_fragment = expr_stmt_includes.contains(&key) && !item_targets.contains(&key);
+        let needs_parse = match cache.get(&key) {
+            None => true,
+            Some(AuditFileCache::ParseError { .. }) if allow_fragment => true,
+            _ => false,
         };
-        let Ok(file) = spawn_check::parse_rust_source(&path_text, &src) else {
-            continue;
-        };
-        parsed.insert(key.clone(), file);
+        if needs_parse {
+            let path_lossy = path.to_string_lossy();
+            let path_str = path_lossy.replace('\\', "/");
+            match read_regular_file_bounded(&path_lossy) {
+                Err(err) => {
+                    cache.insert(key.clone(), AuditFileCache::IoError { err });
+                    scanned_edges.insert(key);
+                    continue;
+                }
+                Ok(src) => {
+                    let res = if allow_fragment {
+                        parse_rust_include_fragment(&path_str, &src)
+                    } else {
+                        spawn_check::parse_rust_source(&path_str, &src)
+                    };
+                    match res {
+                        Ok(file) => {
+                            parsed.insert(key.clone(), file.clone());
+                            cache.insert(key.clone(), AuditFileCache::Parsed { file });
+                        }
+                        Err(diag) => {
+                            cache.insert(key.clone(), AuditFileCache::ParseError { diag });
+                            continue;
+                        }
+                    }
+                }
+            }
+        } else if !parsed.contains_key(&key) {
+            if let Some(AuditFileCache::Parsed { file }) = cache.get(&key) {
+                parsed.insert(key.clone(), file.clone());
+            } else {
+                continue;
+            }
+        }
+        scanned_edges.insert(key.clone());
         let root = audit_root_for_key(&key, &effective_roots);
         let mut root_for = BTreeMap::new();
         root_for.insert(key.clone(), root);
@@ -2229,8 +2410,28 @@ fn discover_audit_targets(files: &mut Vec<PathBuf>, roots: &[PathBuf]) -> Result
                             }
                             continue;
                         }
+                        match edge.include_context {
+                            Some(IncludeContext::ExprOrStmt {}) => {
+                                expr_stmt_includes.insert(edge.target.clone());
+                                // If this file was already seen earlier as an
+                                // unparseable `.rs` file before the `include!`
+                                // site was scanned, re-queue it for fragment
+                                // parsing.
+                                if matches!(
+                                    cache.get(&edge.target),
+                                    Some(AuditFileCache::ParseError { .. })
+                                ) {
+                                    worklist.push_back(PathBuf::from(&edge.target));
+                                }
+                            }
+                            Some(IncludeContext::Item {}) | None => {
+                                item_targets.insert(edge.target.clone());
+                            }
+                        }
                         if seen.insert(edge.target.clone()) {
-                            files.push(PathBuf::from(&edge.target));
+                            let target_buf = PathBuf::from(&edge.target);
+                            files.push(target_buf.clone());
+                            worklist.push_back(target_buf);
                         }
                     }
                 }
@@ -2239,6 +2440,124 @@ fn discover_audit_targets(files: &mut Vec<PathBuf>, roots: &[PathBuf]) -> Result
     }
     files.sort();
     Ok(())
+}
+
+/// Build per-file crate module paths and crate-wide ancestor `std` alias maps
+/// from already-parsed ASTs so cross-file `crate::s::fs` / `super::s::net`
+/// private aliases resolve during `cmd_audit_core` (Audit 135 P1-3).
+type CrateBindingsMap = BTreeMap<String, BTreeMap<String, BTreeSet<Vec<String>>>>;
+
+struct CrossFileModuleContext {
+    file_ctx: BTreeMap<String, (String, Vec<String>)>,
+    bindings_by_crate: BTreeMap<String, CrateBindingsMap>,
+}
+
+fn build_cross_file_module_context(
+    files: &[PathBuf],
+    roots: &[PathBuf],
+    parsed: &BTreeMap<String, syn::File>,
+) -> CrossFileModuleContext {
+    let root_abs: Vec<PathBuf> = roots.iter().map(|root| audit_abs_path(root)).collect();
+    let mut effective_roots: Vec<PathBuf> = Vec::new();
+    for root in &root_abs {
+        if root.is_file() {
+            effective_roots.push(parent_dir_or_dot(root));
+        } else {
+            effective_roots.push(root.clone());
+            effective_roots.push(root.join("src"));
+        }
+    }
+    let collected: BTreeSet<String> = files.iter().map(|p| audit_abs_key(p)).collect();
+    let mut root_for: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for key in &collected {
+        root_for.insert(key.clone(), audit_root_for_key(key, &effective_roots));
+    }
+
+    // Identify crate target roots (`lib.rs`, `main.rs`, `bin/...`).
+    let mut target_roots: Vec<String> = Vec::new();
+    for root in &root_abs {
+        for base in [root.clone(), root.join("src")] {
+            for key in &collected {
+                if let Ok(rel) = Path::new(key).strip_prefix(&base) {
+                    let rel_slash = rel.to_string_lossy().replace('\\', "/");
+                    if audit_is_src_target_root(&rel_slash) && !target_roots.contains(key) {
+                        target_roots.push(key.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // Assign each reachable file its `(crate_root_key, module_path)` by BFS
+    // from each target root over non-gated edges.
+    let mut file_ctx: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
+    for root_key in &target_roots {
+        let mut queue: VecDeque<(String, bool, Vec<String>)> = VecDeque::new();
+        let mut visited: BTreeSet<(String, bool)> = BTreeSet::new();
+        let root_path = vec!["crate".to_string()];
+        file_ctx
+            .entry(root_key.clone())
+            .or_insert_with(|| (root_key.clone(), root_path.clone()));
+        visited.insert((root_key.clone(), false));
+        queue.push_back((root_key.clone(), false, root_path));
+        while let Some((from, force, mod_path)) = queue.pop_front() {
+            for edge in collect_audit_state_edges(&from, force, parsed, &root_for) {
+                if edge.gated || !collected.contains(&edge.target) {
+                    continue;
+                }
+                let mut child_path = mod_path.clone();
+                if let Some(mod_name) = &edge.mod_name {
+                    child_path.push(mod_name.clone());
+                }
+                file_ctx
+                    .entry(edge.target.clone())
+                    .or_insert_with(|| (root_key.clone(), child_path.clone()));
+                if visited.insert((edge.target.clone(), edge.target_force)) {
+                    queue.push_back((edge.target, edge.target_force, child_path));
+                }
+            }
+        }
+    }
+
+    // Group files by crate root and iterate to a bounded fixed point so
+    // chained cross-file `use crate::s as p;` aliases propagate to children.
+    let mut by_crate: BTreeMap<String, Vec<(String, Vec<String>)>> = BTreeMap::new();
+    for (file_key, (crate_key, mod_path)) in &file_ctx {
+        by_crate
+            .entry(crate_key.clone())
+            .or_default()
+            .push((file_key.clone(), mod_path.clone()));
+    }
+    let mut bindings_by_crate: BTreeMap<String, CrateBindingsMap> = BTreeMap::new();
+    for (crate_key, members) in &by_crate {
+        let mut crate_bindings: CrateBindingsMap = BTreeMap::new();
+        let rounds = (members.len() + 2).min(16);
+        for _ in 0..rounds {
+            let snapshot = crate_bindings.clone();
+            for (file_key, mod_path) in members {
+                let Some(file) = parsed.get(file_key) else {
+                    continue;
+                };
+                let extracted = extract_file_root_std_bindings(file, mod_path, &crate_bindings);
+                if !extracted.is_empty() {
+                    let mod_key = mod_path.join("::");
+                    let entry = crate_bindings.entry(mod_key).or_default();
+                    for (name, prefixes) in extracted {
+                        entry.entry(name).or_default().extend(prefixes);
+                    }
+                }
+            }
+            if crate_bindings == snapshot {
+                break;
+            }
+        }
+        bindings_by_crate.insert(crate_key.clone(), crate_bindings);
+    }
+
+    CrossFileModuleContext {
+        file_ctx,
+        bindings_by_crate,
+    }
 }
 
 fn cmd_audit_core(args: &[String]) -> ExitCode {
@@ -2255,34 +2574,66 @@ fn cmd_audit_core(args: &[String]) -> ExitCode {
         }
     }
     files.sort();
-    if let Err(err) = discover_audit_targets(&mut files, &roots) {
+    let mut cache: BTreeMap<String, AuditFileCache> = BTreeMap::new();
+    if let Err(err) = discover_audit_targets(&mut files, &roots, &mut cache) {
         eprintln!("spawn-check audit-core: {}", escape_control_bytes(&err));
         return ExitCode::from(2);
     }
-    let excluded = cfg_test_excluded_paths(&files, &roots);
+    let parsed_map: BTreeMap<String, syn::File> = cache
+        .iter()
+        .filter_map(|(k, entry)| match entry {
+            AuditFileCache::Parsed { file } => Some((k.clone(), file.clone())),
+            AuditFileCache::ParseError { .. } | AuditFileCache::IoError { .. } => None,
+        })
+        .collect();
+    let excluded = cfg_test_excluded_paths_parsed(&files, &roots, &parsed_map);
+    let CrossFileModuleContext {
+        file_ctx,
+        bindings_by_crate,
+    } = build_cross_file_module_context(&files, &roots, &parsed_map);
+    let empty_bindings: CrateBindingsMap = BTreeMap::new();
+    let default_mod_path = vec!["crate".to_string()];
     let mut failed = false;
     let mut baselined_total = 0usize;
     for path in &files {
         let path_lossy = path.to_string_lossy();
         let path_str = path_lossy.replace('\\', "/");
+        let abs_key = audit_abs_key(path);
         // R5 P2-3: exclusion keys are absolute-normalized; compare against the
         // same key so relative and absolute audit invocations agree.
-        if excluded.contains(&audit_abs_key(path)) {
+        if excluded.contains(&abs_key) {
             continue;
         }
-        let src = match read_regular_file_bounded(&path_lossy) {
-            Ok(src) => src,
-            Err(err) => {
-                eprintln!("{}", escape_control_bytes(&err));
+        let (diags, suppressed) = match cache.get(&abs_key) {
+            Some(AuditFileCache::IoError { err }) => {
+                eprintln!("{}", escape_control_bytes(err));
                 return ExitCode::from(2);
             }
+            Some(AuditFileCache::ParseError { diag }) => (vec![diag.clone()], 0),
+            Some(AuditFileCache::Parsed { file }) => {
+                let (mod_path, crate_bindings) = match file_ctx.get(&abs_key) {
+                    Some((crate_key, mod_path)) => (
+                        mod_path.as_slice(),
+                        bindings_by_crate.get(crate_key).unwrap_or(&empty_bindings),
+                    ),
+                    None => (default_mod_path.as_slice(), &empty_bindings),
+                };
+                // R4 P2-5 reconciliation + Audit 135 P1-3 + Audit 141 reuse:
+                // reuse the cached `syn::File` with cross-file crate/ancestor
+                // bindings and apply the exact CORE_PURITY_BASELINE ratchet.
+                audit_core_purity_ratcheted_with_context(&path_str, file, mod_path, crate_bindings)
+            }
+            None => {
+                let src = match read_regular_file_bounded(&path_lossy) {
+                    Ok(src) => src,
+                    Err(err) => {
+                        eprintln!("{}", escape_control_bytes(&err));
+                        return ExitCode::from(2);
+                    }
+                };
+                spawn_check::audit_core_purity_ratcheted(&path_str, &src)
+            }
         };
-        // R4 P2-5 reconciliation: the strict walker/cfg exclusion is the fix;
-        // the eight pre-existing sanctioned host-boundary sites in spawn-core
-        // are pinned by the exact CORE_PURITY_BASELINE ratchet (same philosophy
-        // as dependency_guard's Phase-2d allowlist). Every other impurity —
-        // including any new kind in a baselined file — still fails.
-        let (diags, suppressed) = audit_core_purity_ratcheted(&path_str, &src);
         baselined_total += suppressed;
         if print_diagnostics(&diags) {
             failed = true;
@@ -5053,7 +5404,7 @@ mod r15_main_tests {
             include_base: src_root.clone(),
         };
         let mut edges = Vec::new();
-        walk_audit_mod(module, &ctx, &mut edges);
+        walk_audit_mod(module, &ctx, &BTreeSet::new(), &BTreeMap::new(), &mut edges);
 
         assert!(
             !edges.is_empty(),

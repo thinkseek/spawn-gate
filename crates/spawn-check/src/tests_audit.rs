@@ -21,8 +21,11 @@ use syn::{
     Lit, Macro, Meta, Pat, Stmt, UnOp,
 };
 
-use crate::lints::parse_meta_entries;
-use crate::{CheckKind, Diagnostic, Severity};
+use crate::{
+    CheckKind, Diagnostic, Severity, expr_attrs, guard_token_stream,
+    ident_name as normalized_ident, item_attrs, limit_for_reason, parse_meta_entries,
+    parse2_guarded, pat_bound_idents, path_is_named, stmt_attrs,
+};
 
 mod quote_free {
     use proc_macro2::{Delimiter, TokenStream, TokenTree};
@@ -218,23 +221,6 @@ impl TestFileVisitor<'_> {
             }
         }
     }
-}
-
-/// Normalize a single path segment identifier by stripping the raw-identifier
-/// prefix (`r#test` -> `test`).
-fn normalized_ident(ident: &syn::Ident) -> String {
-    let raw = ident.to_string();
-    raw.strip_prefix("r#").unwrap_or(&raw).to_string()
-}
-
-/// Whether `path` is a single segment naming `expected`, ignoring any `r#`
-/// raw-identifier prefix.
-fn path_is_named(path: &syn::Path, expected: &str) -> bool {
-    path.segments.len() == 1
-        && path
-            .segments
-            .first()
-            .is_some_and(|seg| normalized_ident(&seg.ident) == expected)
 }
 
 /// True when a path names the test attribute in any spelling: bare `test`,
@@ -597,8 +583,8 @@ impl<'ast> Visit<'ast> for BodyInspector<'_, 'ast> {
         let col = start.column + 1;
 
         match ident.as_str() {
-            "assert" | "debug_assert" => {
-                if let Some(reason) = check_single_assert(&mac.tokens) {
+            "assert" | "debug_assert" => match check_single_assert(&mac.tokens) {
+                Ok(Some(reason)) => {
                     self.diagnostics.push(Diagnostic::new(
                         self.path,
                         line,
@@ -610,25 +596,55 @@ impl<'ast> Visit<'ast> for BodyInspector<'_, 'ast> {
                             self.test_name
                         ),
                     ));
-                } else {
+                }
+                Ok(None) => {
                     self.meaningful_checks += 1;
                 }
-            }
-            "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => {
-                if let Some(reason) = check_binary_assert(&ident, &mac.tokens) {
+                Err(reason) => {
                     self.diagnostics.push(Diagnostic::new(
                         self.path,
                         line,
                         col,
                         Severity::Error,
-                        CheckKind::TautologicalAssertion,
+                        CheckKind::ParseError,
                         format!(
-                            "test `{}` contains tautological {ident}!({reason})",
-                            self.test_name
+                            "failed to parse {ident}! arguments: {reason} exceeds limit {}",
+                            limit_for_reason(reason)
                         ),
                     ));
-                } else {
-                    self.meaningful_checks += 1;
+                }
+            },
+            "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => {
+                match check_binary_assert(&ident, &mac.tokens) {
+                    Ok(Some(reason)) => {
+                        self.diagnostics.push(Diagnostic::new(
+                            self.path,
+                            line,
+                            col,
+                            Severity::Error,
+                            CheckKind::TautologicalAssertion,
+                            format!(
+                                "test `{}` contains tautological {ident}!({reason})",
+                                self.test_name
+                            ),
+                        ));
+                    }
+                    Ok(None) => {
+                        self.meaningful_checks += 1;
+                    }
+                    Err(reason) => {
+                        self.diagnostics.push(Diagnostic::new(
+                            self.path,
+                            line,
+                            col,
+                            Severity::Error,
+                            CheckKind::ParseError,
+                            format!(
+                                "failed to parse {ident}! arguments: {reason} exceeds limit {}",
+                                limit_for_reason(reason)
+                            ),
+                        ));
+                    }
                 }
             }
             "assert_matches" | "panic" | "unreachable" | "todo" => {
@@ -1086,109 +1102,37 @@ impl<'ast> BodyInspector<'_, 'ast> {
     }
 }
 
-/// Attributes attached to one statement node.
-fn stmt_attrs(stmt: &Stmt) -> &[Attribute] {
-    match stmt {
-        Stmt::Local(local) => &local.attrs,
-        Stmt::Item(item) => item_attrs(item),
-        Stmt::Expr(expr, _) => expr_attrs(expr),
-        Stmt::Macro(mac) => &mac.attrs,
-    }
-}
-
-/// Attributes attached to one item node.
-fn item_attrs(item: &syn::Item) -> &[Attribute] {
-    match item {
-        syn::Item::Const(i) => &i.attrs,
-        syn::Item::Enum(i) => &i.attrs,
-        syn::Item::ExternCrate(i) => &i.attrs,
-        syn::Item::Fn(i) => &i.attrs,
-        syn::Item::ForeignMod(i) => &i.attrs,
-        syn::Item::Impl(i) => &i.attrs,
-        syn::Item::Macro(i) => &i.attrs,
-        syn::Item::Mod(i) => &i.attrs,
-        syn::Item::Static(i) => &i.attrs,
-        syn::Item::Struct(i) => &i.attrs,
-        syn::Item::Trait(i) => &i.attrs,
-        syn::Item::TraitAlias(i) => &i.attrs,
-        syn::Item::Type(i) => &i.attrs,
-        syn::Item::Union(i) => &i.attrs,
-        syn::Item::Use(i) => &i.attrs,
-        _ => &[],
-    }
-}
-
-/// Attributes attached to one expression node.
-fn expr_attrs(expr: &Expr) -> &[Attribute] {
-    match expr {
-        Expr::Array(e) => &e.attrs,
-        Expr::Assign(e) => &e.attrs,
-        Expr::Async(e) => &e.attrs,
-        Expr::Await(e) => &e.attrs,
-        Expr::Binary(e) => &e.attrs,
-        Expr::Block(e) => &e.attrs,
-        Expr::Break(e) => &e.attrs,
-        Expr::Call(e) => &e.attrs,
-        Expr::Cast(e) => &e.attrs,
-        Expr::Closure(e) => &e.attrs,
-        Expr::Const(e) => &e.attrs,
-        Expr::Continue(e) => &e.attrs,
-        Expr::Field(e) => &e.attrs,
-        Expr::ForLoop(e) => &e.attrs,
-        Expr::Group(e) => &e.attrs,
-        Expr::If(e) => &e.attrs,
-        Expr::Index(e) => &e.attrs,
-        Expr::Infer(e) => &e.attrs,
-        Expr::Let(e) => &e.attrs,
-        Expr::Lit(e) => &e.attrs,
-        Expr::Loop(e) => &e.attrs,
-        Expr::Macro(e) => &e.attrs,
-        Expr::Match(e) => &e.attrs,
-        Expr::MethodCall(e) => &e.attrs,
-        Expr::Paren(e) => &e.attrs,
-        Expr::Path(e) => &e.attrs,
-        Expr::Range(e) => &e.attrs,
-        Expr::RawAddr(e) => &e.attrs,
-        Expr::Reference(e) => &e.attrs,
-        Expr::Repeat(e) => &e.attrs,
-        Expr::Return(e) => &e.attrs,
-        Expr::Struct(e) => &e.attrs,
-        Expr::Try(e) => &e.attrs,
-        Expr::TryBlock(e) => &e.attrs,
-        Expr::Tuple(e) => &e.attrs,
-        Expr::Unary(e) => &e.attrs,
-        Expr::Unsafe(e) => &e.attrs,
-        Expr::While(e) => &e.attrs,
-        Expr::Yield(e) => &e.attrs,
-        _ => &[],
-    }
-}
-
 /// Whether `path` names an example or bench target rather than a unit test
 /// or integration test (`tests/*.rs`). `rustc --test` always enables
 /// `cfg(test)` for unit and integration test targets, so only example/bench
-/// targets model `cfg(test)` as `false` (Audit 116 P1-6).
+/// targets model `cfg(test)` as `false` (Audit 116 P1-6; Audit 135 P2-3).
 ///
-/// Only the last crate-layout marker (`src`/`tests`/`examples`/`benches`) is
-/// inspected, so an absolute ancestor directory such as `/tmp/tests/...`
-/// never classifies a file. A marker nested inside `src/` is a source module.
+/// Anchors to the outermost crate target-root directory marker (`src`,
+/// `tests`, `examples`, or `benches`) after any workspace `crates/<name>/`
+/// prefix, excluding the filename itself:
+/// - `tests/benches/helper.rs` -> `tests` precedes `benches` -> `false`;
+/// - `src/a/examples/b.rs` -> `src` precedes `examples` -> `false`;
+/// - `examples/foo/src/bar.rs` -> `examples` precedes `src` -> `true`;
+/// - `/tmp/tests/workspace/crates/demo/src/lib.rs` -> scoped after
+///   `crates/demo`, first marker is `src` -> `false`.
 fn path_is_example_or_bench(path: &str) -> bool {
     let normalized = path.replace('\\', "/");
     let components: Vec<&str> = normalized
         .split('/')
         .filter(|component| !component.is_empty() && *component != "." && *component != "..")
         .collect();
-    let Some(marker_idx) = components
+    let dirs = &components[..components.len().saturating_sub(1)];
+    let scope = match dirs.iter().rposition(|component| *component == "crates") {
+        Some(idx) if idx + 2 <= dirs.len() => &dirs[idx + 2..],
+        _ => dirs,
+    };
+    let Some(marker) = scope
         .iter()
-        .rposition(|component| matches!(*component, "src" | "tests" | "examples" | "benches"))
+        .find(|component| matches!(**component, "src" | "tests" | "examples" | "benches"))
     else {
         return false;
     };
-    let marker = components[marker_idx];
-    if marker == "src" || (marker_idx > 0 && components[marker_idx - 1] == "src") {
-        return false;
-    }
-    matches!(marker, "examples" | "benches")
+    matches!(*marker, "examples" | "benches")
 }
 
 /// True when a condition expression is a provably false constant (`false`,
@@ -1206,7 +1150,7 @@ fn expr_is_const_false(expr: &Expr) -> bool {
 /// provably true when it is false); unknown keys yield `None` (conservatively
 /// active).
 fn eval_test_cfg_tokens(tokens: &TokenStream, test_config: bool) -> Option<bool> {
-    let expr = syn::parse2::<Expr>(tokens.clone()).ok()?;
+    let expr = parse2_guarded::<Expr>(tokens.clone()).ok()?;
     eval_test_cfg_expr(&expr, test_config)
 }
 
@@ -1410,59 +1354,6 @@ fn peel_outer_wrappers(expr: &Expr) -> &Expr {
     }
 }
 
-/// Collect every identifier bound by a pattern, recursively looking through
-/// type ascriptions, parentheses, references, tuple/tuple-struct/slice/struct/
-/// or-patterns, and `@` subpatterns (Codex High R11 Finding 6). Used to
-/// register `let f = ...` / `let (f, _g) = ...` closure bindings and to strip
-/// closure parameter names from the captured-environment map so a parameter
-/// that shadows an outer closure is not treated as the outer binding.
-///
-/// The old collector only handled `Ident`/`Type`/`Paren`/`Reference`/`Tuple`,
-/// so `|Arg(h)|` (tuple-struct), `|Pair { f: h }|` (struct), `|[h]|` (slice),
-/// `|(h | h)|` (or), and `|x @ Arg(h)|` (`@` subpattern) silently failed to
-/// bind `h`; the shadow swap then left the OUTER `h` in the captured map and a
-/// body call `h()` resolved to the outer closure, masking a real assertion.
-fn pat_bound_idents(pat: &Pat, out: &mut Vec<String>) {
-    match pat {
-        Pat::Ident(ident) => {
-            out.push(normalized_ident(&ident.ident));
-            // `x @ SubPat` binds `x` AND all idents inside the subpattern.
-            if let Some((_at, subpat)) = &ident.subpat {
-                pat_bound_idents(subpat, out);
-            }
-        }
-        Pat::Type(typed) => pat_bound_idents(&typed.pat, out),
-        Pat::Paren(paren) => pat_bound_idents(&paren.pat, out),
-        Pat::Reference(reference) => pat_bound_idents(&reference.pat, out),
-        Pat::Tuple(tuple) => {
-            for elem in &tuple.elems {
-                pat_bound_idents(elem, out);
-            }
-        }
-        Pat::TupleStruct(tuple_struct) => {
-            for elem in &tuple_struct.elems {
-                pat_bound_idents(elem, out);
-            }
-        }
-        Pat::Struct(struct_pat) => {
-            for field in &struct_pat.fields {
-                pat_bound_idents(&field.pat, out);
-            }
-        }
-        Pat::Slice(slice) => {
-            for elem in &slice.elems {
-                pat_bound_idents(elem, out);
-            }
-        }
-        Pat::Or(or_pat) => {
-            for case in &or_pat.cases {
-                pat_bound_idents(case, out);
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Audit a single-argument `assert!` / `debug_assert!` condition for a
 /// provably tautological literal (Codex High R3 P2-8 / R4 P2-7). Only bool
 /// literals and boolean-`not` of bool literals are flagged, with arbitrary
@@ -1471,11 +1362,16 @@ fn pat_bound_idents(pat: &Pat, out: &mut Vec<String>) {
 /// `assert!(!(false))`. Comparisons such as `assert!(x == x)` are NOT
 /// provably tautological here (overloaded `PartialEq` or side-effecting
 /// operands) and are left to the ordinary check count.
-fn check_single_assert(tokens: &TokenStream) -> Option<String> {
+fn check_single_assert(tokens: &TokenStream) -> Result<Option<String>, &'static str> {
     let args = split_top_level_args(tokens);
-    let cond_tokens = args.first()?;
-    let expr: Expr = syn::parse2(cond_tokens.clone()).ok()?;
-    eval_const_bool_literal(&expr)
+    let Some(cond_tokens) = args.first() else {
+        return Ok(None);
+    };
+    guard_token_stream(cond_tokens)?;
+    let Ok(expr) = syn::parse2::<Expr>(cond_tokens.clone()) else {
+        return Ok(None);
+    };
+    Ok(eval_const_bool_literal(&expr))
 }
 
 /// Evaluate a syntactically constant boolean condition through transparent
@@ -1513,18 +1409,27 @@ fn peel_outer_token_group(tokens: &TokenStream) -> TokenStream {
     tokens.clone()
 }
 
-fn check_binary_assert(macro_name: &str, tokens: &TokenStream) -> Option<String> {
+fn check_binary_assert(
+    macro_name: &str,
+    tokens: &TokenStream,
+) -> Result<Option<String>, &'static str> {
     let args = split_top_level_args(tokens);
     if args.len() < 2 {
-        return None;
+        return Ok(None);
     }
+    guard_token_stream(&args[0])?;
+    guard_token_stream(&args[1])?;
     // Codex High R3 P2-8: tautology requires BOTH sides to be syntactically
     // identical AND provably deterministic / reflexive literals. Variables
     // (`x`), arithmetic (`a + b`), negated variables (`-x`), field accesses,
     // calls, and float literals (NaN != NaN, overloaded operators) never
     // qualify, even when the raw token streams are identical.
-    let lhs_expr: Expr = syn::parse2(args[0].clone()).ok()?;
-    let rhs_expr: Expr = syn::parse2(args[1].clone()).ok()?;
+    let (Ok(lhs_expr), Ok(rhs_expr)) = (
+        syn::parse2::<Expr>(args[0].clone()),
+        syn::parse2::<Expr>(args[1].clone()),
+    ) else {
+        return Ok(None);
+    };
     // Codex High R6 P2-8: strip transparent parentheses/groups bottom-up
     // BEFORE the determinism gate so unary-wrapped literals such as
     // `[-(1)]` / `!(true)` classify through the peeled inner literal. The
@@ -1536,7 +1441,7 @@ fn check_binary_assert(macro_name: &str, tokens: &TokenStream) -> Option<String>
     if !is_deterministic_literal_expr(&lhs_stripped)
         || !is_deterministic_literal_expr(&rhs_stripped)
     {
-        return None;
+        return Ok(None);
     }
     let lhs = normalized_tokens(&args[0]);
     let rhs = normalized_tokens(&args[1]);
@@ -1546,14 +1451,14 @@ fn check_binary_assert(macro_name: &str, tokens: &TokenStream) -> Option<String>
         "!="
     };
     if !lhs.is_empty() && lhs == rhs {
-        return Some(format!("{lhs} {op} {rhs}"));
+        return Ok(Some(format!("{lhs} {op} {rhs}")));
     }
     // R4 P2-7: `assert_eq!((1), 1)` / `assert_eq!(((1)), (1))` differ only by
     // transparent parentheses/groups; compare the peeled token streams.
     let lhs_peeled = normalized_tokens(&peel_outer_token_group(&args[0]));
     let rhs_peeled = normalized_tokens(&peel_outer_token_group(&args[1]));
     if !lhs_peeled.is_empty() && lhs_peeled == rhs_peeled {
-        return Some(format!("{lhs_peeled} {op} {rhs_peeled}"));
+        return Ok(Some(format!("{lhs_peeled} {op} {rhs_peeled}")));
     }
     // R5 P2-8: transparent parentheses/groups nested INSIDE composite
     // operands (`assert_eq!([(1)], [1])`, `assert_eq!((2, (3)), (2, 3))`)
@@ -1562,9 +1467,11 @@ fn check_binary_assert(macro_name: &str, tokens: &TokenStream) -> Option<String>
     let lhs_stripped_norm = normalized_tokens(&lhs_stripped.to_token_stream());
     let rhs_stripped_norm = normalized_tokens(&rhs_stripped.to_token_stream());
     if !lhs_stripped_norm.is_empty() && lhs_stripped_norm == rhs_stripped_norm {
-        return Some(format!("{lhs_stripped_norm} {op} {rhs_stripped_norm}"));
+        return Ok(Some(format!(
+            "{lhs_stripped_norm} {op} {rhs_stripped_norm}"
+        )));
     }
-    None
+    Ok(None)
 }
 
 /// Bottom-up visitor that removes every transparent `Expr::Paren` and
