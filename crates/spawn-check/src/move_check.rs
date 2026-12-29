@@ -1040,12 +1040,7 @@ fn mod_inner_attr_signature(source: &str, attrs: &[Attribute]) -> Vec<String> {
 
 fn parse_rust_source_guarded(source: &str) -> Result<syn::File, String> {
     if let Some((line, column, reason)) = crate::preparse_limit_exceeded(source) {
-        let limit = match reason {
-            "angle-bracket nesting" => crate::MAX_PARSE_ANGLE_DEPTH,
-            "unary prefix operator nesting" => crate::MAX_PARSE_UNARY_DEPTH,
-            "else-if chain nesting" => crate::MAX_PARSE_ELSE_IF_DEPTH,
-            _ => crate::MAX_PARSE_DELIMITER_DEPTH,
-        };
+        let limit = crate::limit_for_reason(reason);
         return Err(format!("{reason} exceeds limit {limit} at {line}:{column}"));
     }
     syn::parse_file(source).map_err(|err| err.to_string())

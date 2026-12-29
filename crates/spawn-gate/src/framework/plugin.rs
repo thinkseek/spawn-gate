@@ -244,6 +244,25 @@ fn apply_sandbox_wrapper_classification(result: &mut StageExecResult, token: &st
     result.host_fault = true;
 }
 
+/// Parse the fd-guard trampoline exec-failure sentinel
+/// (`SPAWN_TRAMPOLINE_EXEC_ERR=<errno>`) from captured stderr and return
+/// `(stderr_without_sentinel_line, Some(errno))`. Audit 101 P1-10.
+fn parse_and_strip_trampoline_exec_err(stderr: &str) -> (String, Option<i32>) {
+    let mut filtered = String::with_capacity(stderr.len());
+    let mut errno = None;
+    for segment in stderr.split_inclusive('\n') {
+        let line = segment.trim_end_matches(['\n', '\r']);
+        if let Some(value) = line.strip_prefix("SPAWN_TRAMPOLINE_EXEC_ERR=")
+            && let Ok(parsed) = value.trim().parse::<i32>()
+        {
+            errno = Some(parsed);
+            continue;
+        }
+        filtered.push_str(segment);
+    }
+    (filtered, errno)
+}
+
 /// Errors raised while loading or reloading the plugin registry.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum PluginError {
@@ -1943,6 +1962,20 @@ impl SubprocessStageExecutor {
             .map_err(|err| StageExecError::Spawn(err.to_string()))?;
         let mut result =
             self.capture_child(child, Duration::from_secs(request.timeout_s.max(1)))?;
+        // Audit 101 P1-10: an fd-guard trampoline exec failure (e.g. an
+        // unresolved/empty target program) exits 127 with the sentinel errno
+        // line. Map it to a host Spawn error and strip the sentinel from any
+        // stderr carried in the message rather than reporting it as a guest
+        // exit 127.
+        let (stripped_stderr, trampoline_errno) =
+            parse_and_strip_trampoline_exec_err(&result.stderr);
+        if let Some(errno) = trampoline_errno {
+            result.stderr = stripped_stderr;
+            return Err(StageExecError::Spawn(format!(
+                "fd-guard trampoline failed to exec stage program (errno {errno}): {}",
+                result.stderr.trim()
+            )));
+        }
         // Round 4 Fix 4: in direct (`sandbox: none`) mode there is no bind
         // protecting the snapshot inode, so re-verify `(dev,ino)` + SHA-256
         // AFTER execution too. If the sealed artifact was altered during the
@@ -3386,5 +3419,63 @@ mod audit86_plugin_tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod audit101_plugin_tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn p1_10_trampoline_sentinel_is_parsed_and_stripped() {
+        let (stripped, errno) =
+            parse_and_strip_trampoline_exec_err("before\nSPAWN_TRAMPOLINE_EXEC_ERR=2\nafter\n");
+        assert_eq!(errno, Some(2));
+        assert!(!stripped.contains("SPAWN_TRAMPOLINE_EXEC_ERR"));
+        assert!(stripped.contains("before"));
+        assert!(stripped.contains("after"));
+        assert_eq!(
+            parse_and_strip_trampoline_exec_err("plain stderr\n"),
+            ("plain stderr\n".to_string(), None)
+        );
+    }
+
+    #[test]
+    fn p1_10_run_direct_maps_trampoline_exec_sentinel_to_spawn_error() {
+        // Force the fd-guard trampoline by holding a non-CLOEXEC descriptor
+        // above 2 in this test process.
+        let file = fs::File::open("/etc/hostname").expect("open fixture file");
+        let inherited = rustix::io::dup(&file).expect("dup inherited fd");
+        assert!(inherited.as_raw_fd() > 2);
+        let missing = PathBuf::from("/definitely/no/such/spawn-stage-binary-a101");
+        let dir = std::env::temp_dir();
+        let executor = SubprocessStageExecutor::new(PathBuf::from("bwrap"), dir.clone());
+        let request = StageExecRequest {
+            argv: vec![missing.to_string_lossy().into_owned()],
+            work_dir: dir,
+            env: BTreeMap::new(),
+            timeout_s: 5,
+            sandbox: SandboxLevel::None,
+            ro_binds: Vec::new(),
+            pre_spawn_verify: None,
+        };
+        let err = executor
+            .execute(&request)
+            .expect_err("missing program through trampoline must be a host Spawn error");
+        match err {
+            StageExecError::Spawn(message) => {
+                assert!(
+                    !message.contains("SPAWN_TRAMPOLINE_EXEC_ERR"),
+                    "sentinel must be stripped from the error text: {message}"
+                );
+                assert!(
+                    message.contains("errno 2") || message.contains("No such file"),
+                    "spawn error should carry the exec errno: {message}"
+                );
+            }
+            other => panic!("expected StageExecError::Spawn, got {other:?}"),
+        }
+        drop(inherited);
     }
 }
