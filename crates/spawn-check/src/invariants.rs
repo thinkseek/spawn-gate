@@ -5,6 +5,7 @@
 //! - [`audit_commit_map_usage`]: flags direct raw commit comparisons when
 //!   commit-map resolution is expected (issues #173 / #177 / #178 / #385).
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path as StdPath, PathBuf};
@@ -57,19 +58,9 @@ pub fn audit_core_purity_parsed_with_context(
 
 /// Extract file-root `use`/`extern crate`/`type` aliases that resolve to
 /// `std`-rooted prefixes for cross-file `crate::`/`super::` propagation in
-/// `audit-core` (Audit 135 P1-3).
-#[doc(hidden)]
-pub fn extract_file_root_std_bindings(
-    parsed: &syn::File,
-    module_path: &[String],
-    external_module_bindings: &BTreeMap<String, BTreeMap<String, BTreeSet<Vec<String>>>>,
-) -> BTreeMap<String, BTreeSet<Vec<String>>> {
-    extract_file_root_std_bindings_checked(parsed, module_path, external_module_bindings).0
-}
-
-/// Same as [`extract_file_root_std_bindings`] but also returns deferred
-/// resolution diagnostics (Audit 158 P2-9) so cross-file `audit-core` can fail
-/// closed instead of silently dropping a non-convergent alias expansion.
+/// `audit-core` (Audit 135 P1-3) and also return deferred resolution
+/// diagnostics (Audit 158 P2-9) so cross-file `audit-core` can fail closed
+/// instead of silently dropping a non-convergent alias expansion.
 #[doc(hidden)]
 #[allow(clippy::type_complexity)]
 pub fn extract_file_root_std_bindings_checked(
@@ -386,16 +377,6 @@ pub fn audit_core_purity_ratcheted(path: &str, source: &str) -> (Vec<Diagnostic>
     ratchet_core_purity_diagnostics(path, raw)
 }
 
-/// Run [`audit_core_purity_parsed`] on an already-parsed `syn::File` and apply
-/// the runtime-capped [`CORE_PURITY_BASELINE`] ratchet.
-pub fn audit_core_purity_ratcheted_parsed(
-    path: &str,
-    parsed: &syn::File,
-) -> (Vec<Diagnostic>, usize) {
-    let raw = audit_core_purity_parsed(path, parsed);
-    ratchet_core_purity_diagnostics(path, raw)
-}
-
 /// Run [`audit_core_purity_parsed_with_context`] on an already-parsed
 /// `syn::File` with crate/ancestor module bindings and apply the ratchet.
 #[doc(hidden)]
@@ -468,6 +449,10 @@ fn collect_inline_modules<'ast>(
         });
     }
 }
+
+/// Maximum recursive depth for expression clock/type inference
+/// (Audit 167 P1-2); beyond this the conservative answer is `None`.
+const MAX_EXPR_INFERENCE_DEPTH: usize = 128;
 
 struct PurityVisitor<'a> {
     path: &'a str,
@@ -574,6 +559,20 @@ struct PurityVisitor<'a> {
     /// fixed point (Audit 158 P2-9), flushed into `diagnostics` at the end of
     /// file traversal or cross-file binding extraction.
     deferred_module_expansion_diag: std::cell::RefCell<Option<String>>,
+    /// Memoized clock classification per expression AST node pointer
+    /// (Audit 167 P1-2) to eliminate repeated exponential re-traversal.
+    clock_type_memo: RefCell<BTreeMap<usize, Option<&'static str>>>,
+    /// Memoized receiver type name per expression AST node pointer
+    /// (Audit 167 P1-2).
+    type_name_memo: RefCell<BTreeMap<usize, Option<String>>>,
+    /// Active recursion depth across clock/type inference (Audit 167 P1-2).
+    inference_depth: Cell<usize>,
+    /// Clock type bound to closure parameters while visiting/inferring a
+    /// closure body (Audit 167 P2-3), e.g. `o.map(|t| t.elapsed())`.
+    closure_param_clocks: RefCell<BTreeMap<String, &'static str>>,
+    /// Pending closure-parameter clock binding keyed by closure node pointer,
+    /// installed by `visit_expr_method_call` for `map`/`and_then` arguments.
+    pending_closure_clocks: RefCell<BTreeMap<usize, &'static str>>,
 }
 
 impl<'a> PurityVisitor<'a> {
@@ -613,7 +612,17 @@ impl<'a> PurityVisitor<'a> {
             type_param_bounds: BTreeMap::new(),
             trait_supertraits: BTreeMap::new(),
             deferred_module_expansion_diag: std::cell::RefCell::new(None),
+            clock_type_memo: RefCell::new(BTreeMap::new()),
+            type_name_memo: RefCell::new(BTreeMap::new()),
+            inference_depth: Cell::new(0),
+            closure_param_clocks: RefCell::new(BTreeMap::new()),
+            pending_closure_clocks: RefCell::new(BTreeMap::new()),
         }
+    }
+
+    fn clear_inference_memo(&self) {
+        self.clock_type_memo.borrow_mut().clear();
+        self.type_name_memo.borrow_mut().clear();
     }
 
     fn with_fn_scope(&mut self, sig: &syn::Signature, walk: impl FnOnce(&mut Self)) {
@@ -622,7 +631,9 @@ impl<'a> PurityVisitor<'a> {
         let parent_local_traits = std::mem::take(&mut self.local_trait_bounds);
         let parent_bounds = self.type_param_bounds.clone();
         self.bind_fn_signature_params(sig);
+        self.clear_inference_memo();
         walk(self);
+        self.clear_inference_memo();
         self.clock_locals = parent_clocks;
         self.local_types = parent_local_types;
         self.local_trait_bounds = parent_local_traits;
@@ -665,6 +676,7 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
             self.module_bindings.insert(root_key, self.aliases.clone());
         }
         self.prescan_clock_fns(&items);
+        self.clear_inference_memo();
         visit::visit_file(self, node);
         self.flush_deferred_diagnostics();
     }
@@ -718,6 +730,7 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
                     .insert(module_key.clone(), self.aliases.clone());
             }
             self.prescan_clock_fns(&item_refs);
+            self.clear_inference_memo();
             let exports = self.collect_module_exports(items);
             if exports.is_empty() {
                 self.module_exports.remove(&module_key);
@@ -850,6 +863,7 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
         }
         if let Some(init) = &node.init {
             self.bind_pattern_from_expr(&node.pat, &init.expr);
+            self.clear_inference_memo();
         }
         visit::visit_local(self, node);
     }
@@ -918,6 +932,7 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
         self.precollect_inline_modules(&direct_items);
         self.prescan_scope(&uses, &direct_items);
         self.prescan_clock_fns(&direct_items);
+        self.clear_inference_memo();
         for stmt in &node.stmts {
             if let Stmt::Macro(macro_stmt) = stmt
                 && use_attrs_may_be_active_in_production(&macro_stmt.attrs)
@@ -1019,10 +1034,25 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
     }
 
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        let method = ident_name(&node.method);
+        // Audit 167 P2-3: for `map` / `and_then`, bind the closure's first
+        // parameter to the receiver's clock while visiting the closure body.
+        let mut pending_closure_key = None;
+        if matches!(method.as_str(), "map" | "and_then")
+            && let Some(arg) = node.args.first()
+            && let Expr::Closure(closure) = peel_expr_wrappers(arg)
+            && let Some(clock) = self
+                .receiver_clock_type(&node.receiver)
+                .or_else(|| self.element_clock(&node.receiver))
+        {
+            let key = std::ptr::from_ref(closure) as usize;
+            self.pending_closure_clocks.borrow_mut().insert(key, clock);
+            pending_closure_key = Some(key);
+        }
         // Audit 67 P2-2: `.elapsed()` on a `SystemTime` / `Instant` receiver is
         // a wall-clock/monotonic-clock read even when the receiver is the
         // `SystemTime::UNIX_EPOCH` constant rather than a `::now()` call.
-        if ident_name(&node.method) == "elapsed"
+        if method == "elapsed"
             && let Some(clock) = self.receiver_clock_type(&node.receiver)
         {
             let start = node.method.span().start();
@@ -1036,6 +1066,59 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
             ));
         }
         visit::visit_expr_method_call(self, node);
+        if let Some(key) = pending_closure_key {
+            self.pending_closure_clocks.borrow_mut().remove(&key);
+        }
+    }
+
+    fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
+        let mut bindings: Vec<(String, &'static str)> = Vec::new();
+        let key = std::ptr::from_ref(node) as usize;
+        if let Some(clock) = self.pending_closure_clocks.borrow_mut().remove(&key)
+            && let Some(first) = node.inputs.first()
+        {
+            let mut names = Vec::new();
+            pat_bound_idents(first, &mut names);
+            for name in names {
+                bindings.push((name, clock));
+            }
+        }
+        for input in &node.inputs {
+            if let syn::Pat::Type(pat_type) = input
+                && let Some(clock) = self.type_clock(&pat_type.ty)
+            {
+                let mut names = Vec::new();
+                pat_bound_idents(&pat_type.pat, &mut names);
+                for name in names {
+                    bindings.push((name, clock));
+                }
+            }
+        }
+        if bindings.is_empty() {
+            visit::visit_expr_closure(self, node);
+            return;
+        }
+        let mut saved = Vec::with_capacity(bindings.len());
+        {
+            let mut guard = self.closure_param_clocks.borrow_mut();
+            for (name, clock) in bindings {
+                saved.push((name.clone(), guard.insert(name, clock)));
+            }
+        }
+        visit::visit_expr_closure(self, node);
+        {
+            let mut guard = self.closure_param_clocks.borrow_mut();
+            for (name, previous) in saved.into_iter().rev() {
+                match previous {
+                    Some(prev) => {
+                        guard.insert(name, prev);
+                    }
+                    None => {
+                        guard.remove(&name);
+                    }
+                }
+            }
+        }
     }
 
     fn visit_item_extern_crate(&mut self, node: &'ast syn::ItemExternCrate) {
@@ -1834,9 +1917,10 @@ impl PurityVisitor<'_> {
     /// token order).
     #[allow(clippy::too_many_lines)]
     fn scan_macro_token_stream_emit(&mut self, stream: &TokenStream, emit: bool) {
-        let mut stack: Vec<(Vec<TokenTree>, usize)> =
-            vec![(stream.clone().into_iter().collect(), 0)];
-        while let Some((tokens, idx)) = stack.last_mut() {
+        let initial: Vec<TokenTree> = stream.clone().into_iter().collect();
+        let initial_next = macro_next_semi_table(&initial);
+        let mut stack: Vec<(Vec<TokenTree>, usize, Vec<usize>)> = vec![(initial, 0, initial_next)];
+        while let Some((tokens, idx, next_semi)) = stack.last_mut() {
             if *idx >= tokens.len() {
                 stack.pop();
                 continue;
@@ -1845,7 +1929,9 @@ impl PurityVisitor<'_> {
             match token {
                 TokenTree::Group(group) => {
                     *idx += 1;
-                    stack.push((group.stream().clone().into_iter().collect(), 0));
+                    let inner: Vec<TokenTree> = group.stream().clone().into_iter().collect();
+                    let inner_next = macro_next_semi_table(&inner);
+                    stack.push((inner, 0, inner_next));
                 }
                 TokenTree::Punct(punct) if punct.as_char() == '$' => {
                     let current_idx = *idx;
@@ -1881,21 +1967,27 @@ impl PurityVisitor<'_> {
                     let current_idx = *idx;
                     match raw.as_str() {
                         "use" => {
-                            self.handle_macro_use_decl(&tokens[current_idx + 1..], emit);
+                            let start = current_idx + 1;
+                            let end = next_semi.get(start).copied().unwrap_or(tokens.len());
+                            let statement = &tokens[start..end];
+                            if !self.macro_use_is_already_bound_ident(statement) {
+                                self.handle_macro_use_decl(statement, emit);
+                            }
                             *idx = current_idx + 1;
                         }
                         "type" => {
-                            self.handle_macro_type_decl(&tokens[current_idx + 1..], emit);
+                            let start = current_idx + 1;
+                            let end = next_semi.get(start).copied().unwrap_or(tokens.len());
+                            self.handle_macro_type_decl(&tokens[start..end], emit);
                             *idx = current_idx + 1;
                         }
                         "extern" => {
                             if let Some(TokenTree::Ident(next_ident)) = tokens.get(current_idx + 1)
                                 && *next_ident == "crate"
                             {
-                                self.handle_macro_extern_crate_decl(
-                                    &tokens[current_idx + 2..],
-                                    emit,
-                                );
+                                let start = current_idx + 2;
+                                let end = next_semi.get(start).copied().unwrap_or(tokens.len());
+                                self.handle_macro_extern_crate_decl(&tokens[start..end], emit);
                             }
                             *idx = current_idx + 1;
                         }
@@ -1913,19 +2005,27 @@ impl PurityVisitor<'_> {
                                     break;
                                 }
                             }
-                            let canonical = self.canonicalize_segments_all(&segments);
-                            if emit {
-                                if let Some(forbidden) = canonical
-                                    .iter()
-                                    .find_map(|segs| forbidden_path_segments(segs))
-                                {
-                                    self.push_macro_path_diag(span, &forbidden);
-                                } else if is_elapsed_following(tokens, next)
-                                    && let Some(clock) = canonical
+                            let elapsed_following = is_elapsed_following(tokens, next);
+                            // A single-segment path that is not followed by
+                            // `.elapsed` can neither match a forbidden
+                            // `std::...` route nor a clock receiver, so skip
+                            // the expensive module-alias expansion for it
+                            // during the diagnostic pass (Audit 167 P1-3).
+                            if !emit || segments.len() >= 2 || elapsed_following {
+                                let canonical = self.canonicalize_segments_all(&segments);
+                                if emit {
+                                    if let Some(forbidden) = canonical
                                         .iter()
-                                        .find_map(|segs| clock_receiver_segments(segs))
-                                {
-                                    self.push_clock_elapsed_diag(span, clock);
+                                        .find_map(|segs| forbidden_path_segments(segs))
+                                    {
+                                        self.push_macro_path_diag(span, &forbidden);
+                                    } else if elapsed_following
+                                        && let Some(clock) = canonical
+                                            .iter()
+                                            .find_map(|segs| clock_receiver_segments(segs))
+                                    {
+                                        self.push_clock_elapsed_diag(span, clock);
+                                    }
                                 }
                             }
                             *idx = next;
@@ -1966,15 +2066,38 @@ impl PurityVisitor<'_> {
         }
     }
 
+    /// Whether a macro-stream bare-ident `use a;` statement already maps `a`
+    /// to its module-path binding, so re-running the additive alias binder is
+    /// a no-op (Audit 167 P1-3 linear scan optimization).
+    fn macro_use_is_already_bound_ident(&self, statement: &[TokenTree]) -> bool {
+        let Some(TokenTree::Ident(ident)) = statement.first() else {
+            return false;
+        };
+        if let Some(next) = statement.get(1) {
+            match next {
+                TokenTree::Punct(p) if matches!(p.as_char(), ':' | '*' | '$') => return false,
+                TokenTree::Group(_) => return false,
+                TokenTree::Ident(next_ident) if next_ident == "as" => return false,
+                _ => {}
+            }
+        }
+        let name = normalize_ident(&ident.to_string());
+        let Some(existing) = self.aliases.get(&name) else {
+            return false;
+        };
+        if existing.len() != 1 {
+            return false;
+        }
+        let expected = self.resolve_module_path(std::slice::from_ref(&name));
+        existing.contains(&expected)
+    }
+
     /// Token-level `use ... as ...;` declaration inside a macro token stream
     /// (Audit 67 P1-1). Registers conservative additive aliases and fails
-    /// closed on metavariable binding positions.
-    fn handle_macro_use_decl(&mut self, rest: &[TokenTree], emit: bool) {
-        let end = rest
-            .iter()
-            .position(|tree| is_punct(tree, ';'))
-            .unwrap_or(rest.len());
-        let statement = &rest[..end];
+    /// closed on metavariable binding positions. The statement slice is
+    /// already terminated by the caller's precomputed `next_semi` table
+    /// (Audit 167 P1-3) so repeated `use` tokens scan linearly.
+    fn handle_macro_use_decl(&mut self, statement: &[TokenTree], emit: bool) {
         if statement.is_empty() {
             return;
         }
@@ -1983,12 +2106,7 @@ impl PurityVisitor<'_> {
 
     /// Token-level `type X = path;` declaration inside a macro token stream
     /// (Audit 67 P1-1).
-    fn handle_macro_type_decl(&mut self, rest: &[TokenTree], emit: bool) {
-        let end = rest
-            .iter()
-            .position(|tree| is_punct(tree, ';'))
-            .unwrap_or(rest.len());
-        let statement = &rest[..end];
+    fn handle_macro_type_decl(&mut self, statement: &[TokenTree], emit: bool) {
         let Some(first) = statement.first() else {
             return;
         };
@@ -2065,12 +2183,7 @@ impl PurityVisitor<'_> {
 
     /// Token-level `extern crate ... as ...;` declaration inside a macro token
     /// stream (Audit 67 P1-1).
-    fn handle_macro_extern_crate_decl(&mut self, rest: &[TokenTree], emit: bool) {
-        let end = rest
-            .iter()
-            .position(|tree| is_punct(tree, ';'))
-            .unwrap_or(rest.len());
-        let statement = &rest[..end];
+    fn handle_macro_extern_crate_decl(&mut self, statement: &[TokenTree], emit: bool) {
         let Some(first) = statement.first() else {
             return;
         };
@@ -3420,12 +3533,31 @@ impl PurityVisitor<'_> {
     /// deref, wrappers).
     #[allow(clippy::too_many_lines)]
     fn expr_type_name(&self, expr: &Expr) -> Option<String> {
+        let key = std::ptr::from_ref(expr) as usize;
+        if let Some(cached) = self.type_name_memo.borrow().get(&key) {
+            return cached.clone();
+        }
+        let depth = self.inference_depth.get();
+        if depth >= MAX_EXPR_INFERENCE_DEPTH {
+            return None;
+        }
+        self.inference_depth.set(depth + 1);
+        let result = self.expr_type_name_inner(expr);
+        self.inference_depth.set(depth);
+        self.type_name_memo.borrow_mut().insert(key, result.clone());
+        result
+    }
+
+    fn expr_type_name_inner(&self, expr: &Expr) -> Option<String> {
         match expr {
             Expr::Path(path) if path.qself.is_none() => {
                 if path.path.segments.len() == 1
                     && let Some(segment) = path.path.segments.first()
                 {
                     let name = ident_name(&segment.ident);
+                    if let Some(&clock) = self.closure_param_clocks.borrow().get(&name) {
+                        return Some(clock.to_string());
+                    }
                     if let Some(ty) = self.local_types.get(&name) {
                         return Some(ty.clone());
                     }
@@ -3455,20 +3587,15 @@ impl PurityVisitor<'_> {
             }
             Expr::Try(try_expr) => self.expr_type_name(&try_expr.expr),
             Expr::If(if_expr) => {
+                let (_, else_expr) = if_expr.else_branch.as_ref()?;
                 if let Some(clock) = self.block_value_clock(&if_expr.then_branch) {
                     return Some(clock.to_string());
                 }
-                if let Some((_, else_expr)) = &if_expr.else_branch
-                    && let Some(clock) = self.receiver_clock_type(else_expr)
-                {
+                if let Some(clock) = self.receiver_clock_type(else_expr) {
                     return Some(clock.to_string());
                 }
-                self.block_type_name(&if_expr.then_branch).or_else(|| {
-                    if_expr
-                        .else_branch
-                        .as_ref()
-                        .and_then(|(_, else_expr)| self.branch_type_name(else_expr))
-                })
+                self.block_type_name(&if_expr.then_branch)
+                    .or_else(|| self.branch_type_name(else_expr))
             }
             Expr::Match(match_expr) => {
                 if let Some(clock) = match_expr
@@ -3511,230 +3638,209 @@ impl PurityVisitor<'_> {
                     name
                 }
             }),
-            Expr::Call(call) => {
-                let Expr::Path(path) = &*call.func else {
-                    return None;
-                };
-                let last = ident_name(&path.path.segments.last()?.ident);
-                if let Some(qself) = &path.qself {
-                    let qtype = type_name_of(&qself.ty).map(|n| {
-                        if n == "Self" {
-                            self.enclosing_self_type.clone().unwrap_or(n)
-                        } else {
-                            n
-                        }
-                    });
-                    if let Some(qtype) = &qtype {
-                        let (_, candidates) =
-                            self.expand_receiver_types(std::slice::from_ref(qtype));
-                        for cand in &candidates {
-                            if let Some(return_type) = self.resolve_assoc_return(cand, qtype, &last)
-                            {
-                                return Some(return_type);
-                            }
-                        }
-                    }
-                    if path.path.segments.len() >= 2 {
-                        let trait_segment =
-                            ident_name(&path.path.segments[path.path.segments.len() - 2].ident);
-                        let fallback = qtype.as_deref().unwrap_or(&trait_segment);
-                        if let Some(return_type) =
-                            self.resolve_assoc_return(&trait_segment, fallback, &last)
-                        {
-                            return Some(return_type);
-                        }
-                    }
-                    return None;
-                }
-                if path.path.segments.len() == 1 {
-                    let name = last;
-                    if matches!(name.as_str(), "Some" | "Ok") {
-                        return call.args.first().and_then(|arg| self.branch_type_name(arg));
-                    }
-                    if self.clock_fields.contains_key(&name)
-                        || self.known_structs.contains(&name)
-                        || self.deref_clock_targets.contains_key(&name)
-                        || self.deref_type_targets.contains_key(&name)
-                    {
-                        return Some(name);
-                    }
-                    if let Some(ty) = self.return_type_names.get(&name) {
-                        return Some(ty.clone());
-                    }
-                    if let Some(clock) = self.clock_fns.get(&name) {
-                        return Some((*clock).to_string());
-                    }
-                    return None;
-                }
-                let raw_type_segment =
-                    ident_name(&path.path.segments[path.path.segments.len() - 2].ident);
-                let type_segment = if raw_type_segment == "Self" {
-                    self.enclosing_self_type.clone().unwrap_or(raw_type_segment)
-                } else {
-                    raw_type_segment
-                };
-                let (_, candidates) =
-                    self.expand_receiver_types(std::slice::from_ref(&type_segment));
-                for cand in &candidates {
-                    if let Some(return_type) = self.resolve_assoc_return(cand, &type_segment, &last)
-                    {
-                        return Some(return_type);
-                    }
-                }
-                let first = ident_name(&path.path.segments.first()?.ident);
-                if self.clock_fields.contains_key(&first) || self.known_structs.contains(&first) {
-                    return Some(first);
-                }
-                None
-            }
-            Expr::MethodCall(method_call) => {
-                let method = ident_name(&method_call.method);
-                // Audit 158 P1-6: Option/Result adapter methods preserve the
-                // wrapped clock/type name (or supply it from a fallback).
-                if matches!(
-                    method.as_str(),
-                    "unwrap"
-                        | "expect"
-                        | "unwrap_err"
-                        | "expect_err"
-                        | "unwrap_or_default"
-                        | "as_ref"
-                        | "as_mut"
-                        | "cloned"
-                        | "copied"
-                        | "ok"
-                        | "err"
-                ) {
-                    return self.branch_type_name(&method_call.receiver);
-                }
-                if matches!(method.as_str(), "unwrap_or" | "or" | "ok_or") {
-                    if let Some(clock) =
-                        self.receiver_clock_type(&method_call.receiver).or_else(|| {
-                            method_call
-                                .args
-                                .first()
-                                .and_then(|arg| self.receiver_clock_type(arg))
-                        })
-                    {
-                        return Some(clock.to_string());
-                    }
-                    return self.expr_type_name(&method_call.receiver).or_else(|| {
-                        method_call
-                            .args
-                            .first()
-                            .and_then(|arg| self.branch_type_name(arg))
-                    });
-                }
-                if matches!(method.as_str(), "unwrap_or_else" | "or_else" | "ok_or_else") {
-                    if let Some(clock) =
-                        self.receiver_clock_type(&method_call.receiver).or_else(|| {
-                            method_call
-                                .args
-                                .first()
-                                .and_then(|arg| self.closure_body_clock(arg))
-                        })
-                    {
-                        return Some(clock.to_string());
-                    }
-                    return self.expr_type_name(&method_call.receiver).or_else(|| {
-                        method_call
-                            .args
-                            .first()
-                            .and_then(|arg| self.closure_body_type_name(arg))
-                    });
-                }
-                let initial = self.expr_type_names(&method_call.receiver);
-                if initial.is_empty() {
-                    return None;
-                }
-                let primary = initial[0].clone();
-                let (_, candidates) = self.expand_receiver_types(&initial);
-                for cand in &candidates {
-                    if let Some(return_type) = self.resolve_assoc_return(cand, &primary, &method) {
-                        return Some(return_type);
-                    }
-                }
-                None
-            }
+            Expr::Call(call) => self.expr_type_name_call(call),
+            Expr::MethodCall(method_call) => self.expr_type_name_method_call(method_call),
             _ => None,
         }
     }
 
+    fn expr_type_name_call(&self, call: &ExprCall) -> Option<String> {
+        let Expr::Path(path) = &*call.func else {
+            return None;
+        };
+        let last = ident_name(&path.path.segments.last()?.ident);
+        if let Some(qself) = &path.qself {
+            let qtype = type_name_of(&qself.ty).map(|n| {
+                if n == "Self" {
+                    self.enclosing_self_type.clone().unwrap_or(n)
+                } else {
+                    n
+                }
+            });
+            if let Some(qtype) = &qtype {
+                let (_, candidates) = self.expand_receiver_types(std::slice::from_ref(qtype));
+                for cand in &candidates {
+                    if let Some(return_type) = self.resolve_assoc_return(cand, qtype, &last) {
+                        return Some(return_type);
+                    }
+                }
+            }
+            if path.path.segments.len() >= 2 {
+                let trait_segment =
+                    ident_name(&path.path.segments[path.path.segments.len() - 2].ident);
+                let fallback = qtype.as_deref().unwrap_or(&trait_segment);
+                if let Some(return_type) =
+                    self.resolve_assoc_return(&trait_segment, fallback, &last)
+                {
+                    return Some(return_type);
+                }
+            }
+            return None;
+        }
+        if path.path.segments.len() == 1 {
+            let name = last;
+            if matches!(name.as_str(), "Some" | "Ok") {
+                return call.args.first().and_then(|arg| self.branch_type_name(arg));
+            }
+            if self.clock_fields.contains_key(&name)
+                || self.known_structs.contains(&name)
+                || self.deref_clock_targets.contains_key(&name)
+                || self.deref_type_targets.contains_key(&name)
+            {
+                return Some(name);
+            }
+            if let Some(ty) = self.return_type_names.get(&name) {
+                return Some(ty.clone());
+            }
+            if let Some(clock) = self.clock_fns.get(&name) {
+                return Some((*clock).to_string());
+            }
+            return None;
+        }
+        let raw_type_segment = ident_name(&path.path.segments[path.path.segments.len() - 2].ident);
+        let type_segment = if raw_type_segment == "Self" {
+            self.enclosing_self_type.clone().unwrap_or(raw_type_segment)
+        } else {
+            raw_type_segment
+        };
+        let (_, candidates) = self.expand_receiver_types(std::slice::from_ref(&type_segment));
+        for cand in &candidates {
+            if let Some(return_type) = self.resolve_assoc_return(cand, &type_segment, &last) {
+                return Some(return_type);
+            }
+        }
+        let first = ident_name(&path.path.segments.first()?.ident);
+        if self.clock_fields.contains_key(&first) || self.known_structs.contains(&first) {
+            return Some(first);
+        }
+        None
+    }
+
+    fn expr_type_name_method_call(&self, method_call: &syn::ExprMethodCall) -> Option<String> {
+        let method = ident_name(&method_call.method);
+        // Audit 158 P1-6: Option/Result adapter methods preserve the
+        // wrapped clock/type name (or supply it from a fallback).
+        if matches!(
+            method.as_str(),
+            "unwrap"
+                | "expect"
+                | "unwrap_err"
+                | "expect_err"
+                | "unwrap_or_default"
+                | "as_ref"
+                | "as_mut"
+                | "cloned"
+                | "copied"
+                | "ok"
+                | "err"
+                | "flatten"
+        ) {
+            return self.branch_type_name(&method_call.receiver);
+        }
+        // Audit 167 P2-3: preserve clock/type through map/and_then and
+        // iterator next/iter/into_iter adapters, propagating the
+        // receiver clock into closure parameters.
+        if matches!(method.as_str(), "map" | "and_then") {
+            if let Some(arg) = method_call.args.first() {
+                if let Some(clock) = self
+                    .receiver_clock_type(&method_call.receiver)
+                    .or_else(|| self.element_clock(&method_call.receiver))
+                    && let Some(ty) = self.closure_body_type_name_with_binding(arg, clock)
+                {
+                    return Some(ty);
+                }
+                if let Some(ty) = self.closure_body_type_name(arg) {
+                    return Some(ty);
+                }
+            }
+            return None;
+        }
+        if matches!(
+            method.as_str(),
+            "next" | "iter" | "iter_mut" | "into_iter" | "rev"
+        ) && let Some(ty) = self.branch_type_name(&method_call.receiver)
+        {
+            return Some(ty);
+        }
+        if matches!(method.as_str(), "unwrap_or" | "or" | "ok_or") {
+            if let Some(clock) = self.receiver_clock_type(&method_call.receiver).or_else(|| {
+                method_call
+                    .args
+                    .first()
+                    .and_then(|arg| self.receiver_clock_type(arg))
+            }) {
+                return Some(clock.to_string());
+            }
+            return self.expr_type_name(&method_call.receiver).or_else(|| {
+                method_call
+                    .args
+                    .first()
+                    .and_then(|arg| self.branch_type_name(arg))
+            });
+        }
+        if matches!(method.as_str(), "unwrap_or_else" | "or_else" | "ok_or_else") {
+            if let Some(clock) = self.receiver_clock_type(&method_call.receiver).or_else(|| {
+                method_call
+                    .args
+                    .first()
+                    .and_then(|arg| self.closure_body_clock(arg))
+            }) {
+                return Some(clock.to_string());
+            }
+            return self.expr_type_name(&method_call.receiver).or_else(|| {
+                method_call
+                    .args
+                    .first()
+                    .and_then(|arg| self.closure_body_type_name(arg))
+            });
+        }
+        let initial = self.expr_type_names(&method_call.receiver);
+        if initial.is_empty() {
+            return None;
+        }
+        let primary = initial[0].clone();
+        let (_, candidates) = self.expand_receiver_types(&initial);
+        for cand in &candidates {
+            if let Some(return_type) = self.resolve_assoc_return(cand, &primary, &method) {
+                return Some(return_type);
+            }
+        }
+        None
+    }
+
     #[allow(clippy::too_many_lines)]
     fn receiver_clock_type(&self, expr: &Expr) -> Option<&'static str> {
+        let key = std::ptr::from_ref(expr) as usize;
+        if let Some(cached) = self.clock_type_memo.borrow().get(&key) {
+            return *cached;
+        }
+        let depth = self.inference_depth.get();
+        if depth >= MAX_EXPR_INFERENCE_DEPTH {
+            return None;
+        }
+        self.inference_depth.set(depth + 1);
+        let result = self.receiver_clock_type_inner(expr);
+        self.inference_depth.set(depth);
+        self.clock_type_memo.borrow_mut().insert(key, result);
+        result
+    }
+
+    fn receiver_clock_type_inner(&self, expr: &Expr) -> Option<&'static str> {
         let direct = match expr {
-            Expr::Path(path) => {
-                if path.qself.is_none()
-                    && path.path.segments.len() == 1
-                    && let Some(segment) = path.path.segments.first()
-                {
-                    let name = ident_name(&segment.ident);
-                    if let Some(clock) = self.clock_locals.get(&name) {
-                        return Some(*clock);
-                    }
-                    if !self.local_types.contains_key(&name)
-                        && let Some(clock) = self.clock_consts.get(&name)
-                    {
-                        return Some(*clock);
-                    }
-                }
-                if path.qself.is_none() && path.path.segments.len() >= 2 {
-                    let last = ident_name(&path.path.segments.last()?.ident);
-                    let raw_type_seg =
-                        ident_name(&path.path.segments[path.path.segments.len() - 2].ident);
-                    let type_seg = if raw_type_seg == "Self" {
-                        self.enclosing_self_type.clone().unwrap_or(raw_type_seg)
-                    } else {
-                        raw_type_seg
-                    };
-                    let (_, candidates) =
-                        self.expand_receiver_types(std::slice::from_ref(&type_seg));
-                    for cand in &candidates {
-                        if let Some(clock) =
-                            self.clock_assoc_consts.get(&(cand.clone(), last.clone()))
-                        {
-                            return Some(*clock);
-                        }
-                    }
-                }
-                if let Some(qself) = &path.qself
-                    && let Some(clock) = self.type_clock(&qself.ty)
-                {
-                    return Some(clock);
-                }
-                self.expr_path_clock(path)
-            }
+            Expr::Path(path) => self.receiver_clock_type_path(path),
             Expr::Paren(paren) => self.receiver_clock_type(&paren.expr),
             Expr::Group(group) => self.receiver_clock_type(&group.expr),
             Expr::Reference(reference) => self.receiver_clock_type(&reference.expr),
             Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Deref(_)) => {
                 self.receiver_clock_type(&unary.expr)
             }
-            Expr::Field(field) => {
-                let field_key = match &field.member {
-                    syn::Member::Named(ident) => ident_name(ident),
-                    syn::Member::Unnamed(index) => index.index.to_string(),
-                };
-                let initial = self.expr_type_names(&field.base);
-                let (_, candidates) = self.expand_receiver_types(&initial);
-                for cand in &candidates {
-                    if let Some(clock) = self
-                        .clock_fields
-                        .get(cand)
-                        .and_then(|fields| fields.get(&field_key))
-                    {
-                        return Some(*clock);
-                    }
-                }
-                self.receiver_clock_type(&field.base)
-            }
+            Expr::Field(field) => self.receiver_clock_type_field(field),
             Expr::Try(try_expr) => self.receiver_clock_type(&try_expr.expr),
-            Expr::If(if_expr) => self.block_value_clock(&if_expr.then_branch).or_else(|| {
-                if_expr
-                    .else_branch
-                    .as_ref()
-                    .and_then(|(_, else_expr)| self.receiver_clock_type(else_expr))
-            }),
+            Expr::If(if_expr) => {
+                let (_, else_expr) = if_expr.else_branch.as_ref()?;
+                self.block_value_clock(&if_expr.then_branch)
+                    .or_else(|| self.receiver_clock_type(else_expr))
+            }
             Expr::Match(match_expr) => match_expr
                 .arms
                 .iter()
@@ -3746,145 +3852,8 @@ impl PurityVisitor<'_> {
                 .or_else(|| self.receiver_clock_type(&index_expr.index)),
             Expr::Await(await_expr) => self.receiver_clock_type(&await_expr.base),
             Expr::Loop(loop_expr) => self.block_break_clock(&loop_expr.body),
-            Expr::Call(call) => match &*call.func {
-                Expr::Path(path) => {
-                    if let Some(clock) = self.expr_path_clock(path) {
-                        return Some(clock);
-                    }
-                    let last = path
-                        .path
-                        .segments
-                        .last()
-                        .map(|segment| ident_name(&segment.ident));
-                    if let Some(qself) = &path.qself {
-                        let qtype = type_name_of(&qself.ty);
-                        if let Some(qtype) = &qtype
-                            && let Some(last) = &last
-                        {
-                            let (_, candidates) =
-                                self.expand_receiver_types(std::slice::from_ref(qtype));
-                            for cand in &candidates {
-                                if let Some(clock) =
-                                    self.clock_methods.get(&(cand.clone(), last.clone()))
-                                {
-                                    return Some(*clock);
-                                }
-                            }
-                        }
-                        if path.path.segments.len() >= 2
-                            && let Some(last) = &last
-                        {
-                            let trait_segment =
-                                ident_name(&path.path.segments[path.path.segments.len() - 2].ident);
-                            let (_, candidates) =
-                                self.expand_receiver_types(std::slice::from_ref(&trait_segment));
-                            for cand in &candidates {
-                                if let Some(clock) =
-                                    self.clock_methods.get(&(cand.clone(), last.clone()))
-                                {
-                                    return Some(*clock);
-                                }
-                            }
-                        }
-                    } else if path.path.segments.len() >= 2
-                        && let Some(last) = &last
-                    {
-                        let raw_type_segment =
-                            ident_name(&path.path.segments[path.path.segments.len() - 2].ident);
-                        let type_segment = if raw_type_segment == "Self" {
-                            self.enclosing_self_type.clone().unwrap_or(raw_type_segment)
-                        } else {
-                            raw_type_segment
-                        };
-                        let (_, candidates) =
-                            self.expand_receiver_types(std::slice::from_ref(&type_segment));
-                        for cand in &candidates {
-                            if let Some(clock) =
-                                self.clock_methods.get(&(cand.clone(), last.clone()))
-                            {
-                                return Some(*clock);
-                            }
-                        }
-                    }
-                    if let Some(last) = &last
-                        && let Some(clock) = self.clock_fns.get(last)
-                    {
-                        return Some(*clock);
-                    }
-                    if path.qself.is_none()
-                        && path.path.segments.len() == 1
-                        && let Some(last) = &last
-                        && matches!(last.as_str(), "Some" | "Ok")
-                        && let Some(arg) = call.args.first()
-                        && let Some(clock) = self.receiver_clock_type(arg)
-                    {
-                        return Some(clock);
-                    }
-                    path.qself
-                        .as_ref()
-                        .and_then(|qself| self.type_clock(&qself.ty))
-                }
-                _ => None,
-            },
-            Expr::MethodCall(method_call) => {
-                let method = ident_name(&method_call.method);
-                if matches!(
-                    method.as_str(),
-                    "unwrap"
-                        | "expect"
-                        | "unwrap_err"
-                        | "expect_err"
-                        | "unwrap_or_default"
-                        | "as_ref"
-                        | "as_mut"
-                        | "cloned"
-                        | "copied"
-                        | "ok"
-                        | "err"
-                ) && let Some(clock) = self.receiver_clock_type(&method_call.receiver)
-                {
-                    return Some(clock);
-                }
-                // Audit 158 P1-6: propagate clock types through Option/Result
-                // fallback adapters, inspecting both the receiver and the
-                // fallback argument/closure body.
-                if matches!(method.as_str(), "unwrap_or" | "or" | "ok_or") {
-                    if let Some(clock) = self.receiver_clock_type(&method_call.receiver) {
-                        return Some(clock);
-                    }
-                    if let Some(clock) = method_call
-                        .args
-                        .first()
-                        .and_then(|arg| self.receiver_clock_type(arg))
-                    {
-                        return Some(clock);
-                    }
-                }
-                if matches!(method.as_str(), "unwrap_or_else" | "or_else" | "ok_or_else") {
-                    if let Some(clock) = self.receiver_clock_type(&method_call.receiver) {
-                        return Some(clock);
-                    }
-                    if let Some(clock) = method_call
-                        .args
-                        .first()
-                        .and_then(|arg| self.closure_body_clock(arg))
-                    {
-                        return Some(clock);
-                    }
-                }
-                // Audit 135 P1-5 / P1-6 / P2-2: resolve method receivers
-                // strictly through their inferred type, Deref targets, and
-                // generic/trait-object bounds (no receiver-type-blind
-                // method-name-only fallback).
-                let initial = self.expr_type_names(&method_call.receiver);
-                let (_, candidates) = self.expand_receiver_types(&initial);
-                for cand in &candidates {
-                    if let Some(clock) = self.clock_methods.get(&(cand.clone(), method.clone())) {
-                        return Some(*clock);
-                    }
-                }
-                None
-            }
+            Expr::Call(call) => self.receiver_clock_type_call(call),
+            Expr::MethodCall(method_call) => self.receiver_clock_type_method_call(method_call),
             _ => None,
         };
         if direct.is_some() {
@@ -3897,6 +3866,233 @@ impl PurityVisitor<'_> {
         deref_clock
     }
 
+    fn receiver_clock_type_path(&self, path: &ExprPath) -> Option<&'static str> {
+        if path.qself.is_none()
+            && path.path.segments.len() == 1
+            && let Some(segment) = path.path.segments.first()
+        {
+            let name = ident_name(&segment.ident);
+            if let Some(&clock) = self.closure_param_clocks.borrow().get(&name) {
+                return Some(clock);
+            }
+            if let Some(clock) = self.clock_locals.get(&name) {
+                return Some(*clock);
+            }
+            if !self.local_types.contains_key(&name)
+                && let Some(clock) = self.clock_consts.get(&name)
+            {
+                return Some(*clock);
+            }
+        }
+        if path.qself.is_none() && path.path.segments.len() >= 2 {
+            let last = ident_name(&path.path.segments.last()?.ident);
+            let raw_type_seg = ident_name(&path.path.segments[path.path.segments.len() - 2].ident);
+            let type_seg = if raw_type_seg == "Self" {
+                self.enclosing_self_type.clone().unwrap_or(raw_type_seg)
+            } else {
+                raw_type_seg
+            };
+            let (_, candidates) = self.expand_receiver_types(std::slice::from_ref(&type_seg));
+            for cand in &candidates {
+                if let Some(clock) = self.clock_assoc_consts.get(&(cand.clone(), last.clone())) {
+                    return Some(*clock);
+                }
+            }
+        }
+        if let Some(qself) = &path.qself
+            && let Some(clock) = self.type_clock(&qself.ty)
+        {
+            return Some(clock);
+        }
+        self.expr_path_clock(path)
+    }
+
+    fn receiver_clock_type_field(&self, field: &syn::ExprField) -> Option<&'static str> {
+        let field_key = match &field.member {
+            syn::Member::Named(ident) => ident_name(ident),
+            syn::Member::Unnamed(index) => index.index.to_string(),
+        };
+        let initial = self.expr_type_names(&field.base);
+        let (_, candidates) = self.expand_receiver_types(&initial);
+        for cand in &candidates {
+            if let Some(clock) = self
+                .clock_fields
+                .get(cand)
+                .and_then(|fields| fields.get(&field_key))
+            {
+                return Some(*clock);
+            }
+        }
+        self.receiver_clock_type(&field.base)
+    }
+
+    fn receiver_clock_type_call(&self, call: &ExprCall) -> Option<&'static str> {
+        let Expr::Path(path) = &*call.func else {
+            return None;
+        };
+        if let Some(clock) = self.expr_path_clock(path) {
+            return Some(clock);
+        }
+        let last = path
+            .path
+            .segments
+            .last()
+            .map(|segment| ident_name(&segment.ident));
+        if let Some(qself) = &path.qself {
+            let qtype = type_name_of(&qself.ty);
+            if let Some(qtype) = &qtype
+                && let Some(last) = &last
+            {
+                let (_, candidates) = self.expand_receiver_types(std::slice::from_ref(qtype));
+                for cand in &candidates {
+                    if let Some(clock) = self.clock_methods.get(&(cand.clone(), last.clone())) {
+                        return Some(*clock);
+                    }
+                }
+            }
+            if path.path.segments.len() >= 2
+                && let Some(last) = &last
+            {
+                let trait_segment =
+                    ident_name(&path.path.segments[path.path.segments.len() - 2].ident);
+                let (_, candidates) =
+                    self.expand_receiver_types(std::slice::from_ref(&trait_segment));
+                for cand in &candidates {
+                    if let Some(clock) = self.clock_methods.get(&(cand.clone(), last.clone())) {
+                        return Some(*clock);
+                    }
+                }
+            }
+        } else if path.path.segments.len() >= 2
+            && let Some(last) = &last
+        {
+            let raw_type_segment =
+                ident_name(&path.path.segments[path.path.segments.len() - 2].ident);
+            let type_segment = if raw_type_segment == "Self" {
+                self.enclosing_self_type.clone().unwrap_or(raw_type_segment)
+            } else {
+                raw_type_segment
+            };
+            let (_, candidates) = self.expand_receiver_types(std::slice::from_ref(&type_segment));
+            for cand in &candidates {
+                if let Some(clock) = self.clock_methods.get(&(cand.clone(), last.clone())) {
+                    return Some(*clock);
+                }
+            }
+        }
+        if let Some(last) = &last
+            && let Some(clock) = self.clock_fns.get(last)
+        {
+            return Some(*clock);
+        }
+        if path.qself.is_none()
+            && path.path.segments.len() == 1
+            && let Some(last) = &last
+            && matches!(last.as_str(), "Some" | "Ok")
+            && let Some(arg) = call.args.first()
+            && let Some(clock) = self.receiver_clock_type(arg)
+        {
+            return Some(clock);
+        }
+        path.qself
+            .as_ref()
+            .and_then(|qself| self.type_clock(&qself.ty))
+    }
+
+    fn receiver_clock_type_method_call(
+        &self,
+        method_call: &syn::ExprMethodCall,
+    ) -> Option<&'static str> {
+        let method = ident_name(&method_call.method);
+        if matches!(
+            method.as_str(),
+            "unwrap"
+                | "expect"
+                | "unwrap_err"
+                | "expect_err"
+                | "unwrap_or_default"
+                | "as_ref"
+                | "as_mut"
+                | "cloned"
+                | "copied"
+                | "ok"
+                | "err"
+                | "flatten"
+        ) && let Some(clock) = self.receiver_clock_type(&method_call.receiver)
+        {
+            return Some(clock);
+        }
+        // Audit 167 P2-3: map/and_then closure pass-through; bind the
+        // closure's first parameter to the receiver's clock so
+        // `o.map(|t| t)` and `o.map(|t| t.elapsed())` propagate.
+        if matches!(method.as_str(), "map" | "and_then")
+            && let Some(arg) = method_call.args.first()
+        {
+            if let Some(clock) = self
+                .receiver_clock_type(&method_call.receiver)
+                .or_else(|| self.element_clock(&method_call.receiver))
+                && let Some(propagated) = self.closure_body_clock_with_binding(arg, clock)
+            {
+                return Some(propagated);
+            }
+            if let Some(clock) = self.closure_body_clock(arg) {
+                return Some(clock);
+            }
+        }
+        // Audit 167 P2-3: iterator `next` and iteration adapters
+        // preserve the element clock classification.
+        if matches!(
+            method.as_str(),
+            "next" | "iter" | "iter_mut" | "into_iter" | "rev"
+        ) {
+            if let Some(clock) = self.receiver_clock_type(&method_call.receiver) {
+                return Some(clock);
+            }
+            if let Some(clock) = self.element_clock(&method_call.receiver) {
+                return Some(clock);
+            }
+        }
+        // Audit 158 P1-6: propagate clock types through Option/Result
+        // fallback adapters, inspecting both the receiver and the
+        // fallback argument/closure body.
+        if matches!(method.as_str(), "unwrap_or" | "or" | "ok_or") {
+            if let Some(clock) = self.receiver_clock_type(&method_call.receiver) {
+                return Some(clock);
+            }
+            if let Some(clock) = method_call
+                .args
+                .first()
+                .and_then(|arg| self.receiver_clock_type(arg))
+            {
+                return Some(clock);
+            }
+        }
+        if matches!(method.as_str(), "unwrap_or_else" | "or_else" | "ok_or_else") {
+            if let Some(clock) = self.receiver_clock_type(&method_call.receiver) {
+                return Some(clock);
+            }
+            if let Some(clock) = method_call
+                .args
+                .first()
+                .and_then(|arg| self.closure_body_clock(arg))
+            {
+                return Some(clock);
+            }
+        }
+        // Audit 135 P1-5 / P1-6 / P2-2: resolve method receivers
+        // strictly through their inferred type, Deref targets, and
+        // generic/trait-object bounds (no receiver-type-blind
+        // method-name-only fallback).
+        let initial = self.expr_type_names(&method_call.receiver);
+        let (_, candidates) = self.expand_receiver_types(&initial);
+        for cand in &candidates {
+            if let Some(clock) = self.clock_methods.get(&(cand.clone(), method.clone())) {
+                return Some(*clock);
+            }
+        }
+        None
+    }
+
     /// Type name of one branch expression, preferring a clock classification
     /// when any branch yields a clock (Audit 158 P1-6).
     fn branch_type_name(&self, expr: &Expr) -> Option<String> {
@@ -3906,44 +4102,31 @@ impl PurityVisitor<'_> {
         self.expr_type_name(expr)
     }
 
-    /// Clock classification of any expression statement / local initializer in
-    /// a block (Audit 158 P1-6).
-    fn block_value_clock(&self, block: &Block) -> Option<&'static str> {
-        for stmt in &block.stmts {
-            let expr = match stmt {
-                Stmt::Expr(expr, _) => Some(expr),
-                Stmt::Local(local) => local.init.as_ref().map(|init| init.expr.as_ref()),
-                _ => None,
-            };
-            if let Some(expr) = expr
-                && let Some(clock) = self.receiver_clock_type(expr)
-            {
-                return Some(clock);
-            }
+    /// Final tail expression of a block, if any (`Stmt::Expr(_, None)`).
+    /// Audit 167 P2-3: block value inference must ignore statement-local
+    /// initializers such as `{ let _ = t; X }`.
+    fn block_tail_expr(block: &Block) -> Option<&Expr> {
+        match block.stmts.last()? {
+            Stmt::Expr(expr, None) => Some(expr),
+            _ => None,
         }
-        None
     }
 
-    /// Type name of a block branch, preferring any clock-typed statement
-    /// (Audit 158 P1-6).
+    /// Clock classification of a block's final tail expression
+    /// (Audit 158 P1-6; Audit 167 P2-3).
+    fn block_value_clock(&self, block: &Block) -> Option<&'static str> {
+        let expr = Self::block_tail_expr(block)?;
+        self.receiver_clock_type(expr)
+    }
+
+    /// Type name of a block's final tail expression, preferring a clock
+    /// classification (Audit 158 P1-6; Audit 167 P2-3).
     fn block_type_name(&self, block: &Block) -> Option<String> {
-        let mut fallback = None;
-        for stmt in &block.stmts {
-            let expr = match stmt {
-                Stmt::Expr(expr, _) => Some(expr),
-                Stmt::Local(local) => local.init.as_ref().map(|init| init.expr.as_ref()),
-                _ => None,
-            };
-            if let Some(expr) = expr {
-                if let Some(clock) = self.receiver_clock_type(expr) {
-                    return Some(clock.to_string());
-                }
-                if fallback.is_none() {
-                    fallback = self.expr_type_name(expr);
-                }
-            }
+        let expr = Self::block_tail_expr(block)?;
+        if let Some(clock) = self.receiver_clock_type(expr) {
+            return Some(clock.to_string());
         }
-        fallback
+        self.expr_type_name(expr)
     }
 
     /// Clock classification of array/repeat/tuple element expressions
@@ -3995,6 +4178,74 @@ impl PurityVisitor<'_> {
             Expr::Closure(closure) => self.branch_type_name(&closure.body),
             _ => None,
         }
+    }
+
+    /// Temporarily bind closure parameter names to a clock classification
+    /// while running `walk` (Audit 167 P2-3).
+    fn with_closure_bindings<T>(
+        &self,
+        bindings: &[(String, &'static str)],
+        walk: impl FnOnce() -> T,
+    ) -> T {
+        let mut saved = Vec::with_capacity(bindings.len());
+        {
+            let mut guard = self.closure_param_clocks.borrow_mut();
+            for (name, clock) in bindings {
+                saved.push((name.clone(), guard.insert(name.clone(), *clock)));
+            }
+        }
+        let result = walk();
+        {
+            let mut guard = self.closure_param_clocks.borrow_mut();
+            for (name, previous) in saved.into_iter().rev() {
+                match previous {
+                    Some(prev) => {
+                        guard.insert(name, prev);
+                    }
+                    None => {
+                        guard.remove(&name);
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    /// Clock classification of a closure body with its first parameter bound
+    /// to `clock` (Audit 167 P2-3 `o.map(|t| t)` / `and_then`).
+    fn closure_body_clock_with_binding(
+        &self,
+        expr: &Expr,
+        clock: &'static str,
+    ) -> Option<&'static str> {
+        let Expr::Closure(closure) = peel_expr_wrappers(expr) else {
+            return None;
+        };
+        let mut names = Vec::new();
+        if let Some(first) = closure.inputs.first() {
+            pat_bound_idents(first, &mut names);
+        }
+        let bindings: Vec<(String, &'static str)> =
+            names.into_iter().map(|name| (name, clock)).collect();
+        self.with_closure_bindings(&bindings, || self.receiver_clock_type(&closure.body))
+    }
+
+    /// Type name of a closure body with its first parameter bound to `clock`.
+    fn closure_body_type_name_with_binding(
+        &self,
+        expr: &Expr,
+        clock: &'static str,
+    ) -> Option<String> {
+        let Expr::Closure(closure) = peel_expr_wrappers(expr) else {
+            return None;
+        };
+        let mut names = Vec::new();
+        if let Some(first) = closure.inputs.first() {
+            pat_bound_idents(first, &mut names);
+        }
+        let bindings: Vec<(String, &'static str)> =
+            names.into_iter().map(|name| (name, clock)).collect();
+        self.with_closure_bindings(&bindings, || self.branch_type_name(&closure.body))
     }
 
     /// Clock classification of any `break` value inside a loop body (Audit 158
@@ -4729,7 +4980,18 @@ fn type_all_names(ty: &syn::Type) -> Vec<String> {
             let name = ident_name(&last.ident);
             if matches!(
                 name.as_str(),
-                "Option" | "Result" | "Box" | "Arc" | "Rc" | "Pin"
+                "Option"
+                    | "Result"
+                    | "Box"
+                    | "Arc"
+                    | "Rc"
+                    | "Pin"
+                    | "Vec"
+                    | "VecDeque"
+                    | "HashSet"
+                    | "BTreeSet"
+                    | "BinaryHeap"
+                    | "LinkedList"
             ) && let syn::PathArguments::AngleBracketed(args) = &last.arguments
             {
                 for arg in &args.args {
@@ -4764,6 +5026,22 @@ fn type_name_of(ty: &syn::Type) -> Option<String> {
 
 fn is_punct(tree: &TokenTree, expected: char) -> bool {
     matches!(tree, TokenTree::Punct(punct) if punct.as_char() == expected)
+}
+
+/// Precompute, for every token index, the index of the next `;` at or after it
+/// (`tokens.len()` when none remains). Macro token-stream `use` / `type` /
+/// `extern crate` scanning uses this table so repeated declaration keywords
+/// do not rescan the token suffix in O(N²) (Audit 167 P1-3).
+fn macro_next_semi_table(tokens: &[TokenTree]) -> Vec<usize> {
+    let mut table = vec![tokens.len(); tokens.len() + 1];
+    let mut next = tokens.len();
+    for i in (0..tokens.len()).rev() {
+        if is_punct(&tokens[i], ';') {
+            next = i;
+        }
+        table[i] = next;
+    }
+    table
 }
 
 fn is_double_colon(first: &TokenTree, second: &TokenTree) -> bool {

@@ -865,6 +865,747 @@ struct AuditEdge {
     mod_name: Option<String>,
 }
 
+/// Flattened directive collected from a module's direct `use` /
+/// `extern crate` items for include-macro export analysis (Audit 167 P1-1).
+#[derive(Debug, Clone)]
+enum IncludeExportAction {
+    ExternCrate {
+        crate_name: String,
+        bound: String,
+    },
+    Use {
+        segments: Vec<String>,
+        bound: String,
+        exported: bool,
+    },
+    Glob {
+        prefix: Vec<String>,
+        exported: bool,
+    },
+}
+
+/// Static blueprint and mutable fixed-point state for one module scope in a
+/// parsed file, keyed by `(absolute_file_key, module_path_segments)` where an
+/// empty module path is the file root module.
+#[derive(Debug, Clone, Default)]
+struct IncludeModuleState {
+    actions: Vec<IncludeExportAction>,
+    /// Inline child modules: normalized name -> full child module path.
+    inline_children: BTreeMap<String, Vec<String>>,
+    /// Out-of-line child modules: normalized name -> resolved candidate file
+    /// keys that are present in the parsed file map.
+    out_of_line_children: BTreeMap<String, BTreeSet<String>>,
+    root_aliases: BTreeMap<String, String>,
+    include_aliases: BTreeSet<String>,
+    exports: BTreeSet<String>,
+}
+
+/// Immutable-snapshot projection used during fixed-point resolution.
+#[derive(Debug, Clone, Default)]
+struct IncludeModuleSnapshot {
+    inline_children: BTreeMap<String, Vec<String>>,
+    out_of_line_children: BTreeMap<String, BTreeSet<String>>,
+    root_aliases: BTreeMap<String, String>,
+    include_aliases: BTreeSet<String>,
+    exports: BTreeSet<String>,
+}
+
+type IncludeModuleKey = (String, Vec<String>);
+type IncludeParentEdge = (String, Vec<String>, String);
+type IncludeParentMap = BTreeMap<String, Vec<IncludeParentEdge>>;
+
+/// Module export tables for `mod m { pub use std::include as go; }` include
+/// alias resolution, including re-exports and cross-file out-of-line module
+/// export propagation (Audit 167 P1-1).
+#[derive(Debug, Clone, Default)]
+struct IncludeExportTables {
+    states: BTreeMap<IncludeModuleKey, IncludeModuleState>,
+    /// Reverse out-of-line parent edges: target file key -> parent
+    /// `(file_key, parent_module_path, child_module_name)` entries.
+    parents: IncludeParentMap,
+    /// Best-effort crate root file key for each file (`src/lib.rs` /
+    /// `src/main.rs` candidates under the file's effective audit root).
+    crate_roots: BTreeMap<String, String>,
+    files: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct TableModCtx {
+    declaring: PathBuf,
+    force_parent: bool,
+    root_abs: PathBuf,
+}
+
+impl IncludeExportTables {
+    fn build(parsed: &BTreeMap<String, syn::File>, root_for: &BTreeMap<String, PathBuf>) -> Self {
+        let mut collector = IncludeModuleCollector {
+            parsed,
+            states: BTreeMap::new(),
+            parents: BTreeMap::new(),
+        };
+        let mut files = BTreeSet::new();
+        for (file_key, file) in parsed {
+            files.insert(file_key.clone());
+            let root_abs = root_for
+                .get(file_key)
+                .cloned()
+                .unwrap_or_else(|| parent_dir_or_dot(Path::new(file_key)));
+            let ctx = TableModCtx {
+                declaring: PathBuf::from(file_key),
+                force_parent: false,
+                root_abs,
+            };
+            collector
+                .states
+                .entry((file_key.clone(), Vec::new()))
+                .or_default();
+            let scope = IncludeModuleScope {
+                file_key,
+                mod_path: &[],
+                ctx: &ctx,
+            };
+            collector.collect_items(&file.items, scope);
+        }
+        let IncludeModuleCollector {
+            states, parents, ..
+        } = collector;
+
+        let mut crate_roots = BTreeMap::new();
+        for file_key in &files {
+            let root = root_for
+                .get(file_key)
+                .cloned()
+                .unwrap_or_else(|| parent_dir_or_dot(Path::new(file_key)));
+            let candidate_keys = [
+                audit_abs_key(&root.join("lib.rs")),
+                audit_abs_key(&root.join("main.rs")),
+                audit_abs_key(&root.join("src").join("lib.rs")),
+                audit_abs_key(&root.join("src").join("main.rs")),
+            ];
+            let resolved = candidate_keys
+                .iter()
+                .find(|key| parsed.contains_key(*key))
+                .cloned()
+                .unwrap_or_else(|| file_key.clone());
+            crate_roots.insert(file_key.clone(), resolved);
+        }
+
+        let mut tables = Self {
+            states,
+            parents,
+            crate_roots,
+            files,
+        };
+        tables.solve_fixed_point();
+        tables
+    }
+
+    fn contains_file(&self, file_key: &str) -> bool {
+        self.files.contains(file_key)
+    }
+
+    fn snapshot_map(&self) -> BTreeMap<IncludeModuleKey, IncludeModuleSnapshot> {
+        self.states
+            .iter()
+            .map(|(key, state)| {
+                (
+                    key.clone(),
+                    IncludeModuleSnapshot {
+                        inline_children: state.inline_children.clone(),
+                        out_of_line_children: state.out_of_line_children.clone(),
+                        root_aliases: state.root_aliases.clone(),
+                        include_aliases: state.include_aliases.clone(),
+                        exports: state.exports.clone(),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn solve_fixed_point(&mut self) {
+        let mut snapshot = self.snapshot_map();
+        let keys: Vec<IncludeModuleKey> = self.states.keys().cloned().collect();
+        let total_actions: usize = self.states.values().map(|state| state.actions.len()).sum();
+        let max_rounds = (keys.len().saturating_add(total_actions).saturating_add(4)).max(16);
+        for _ in 0..max_rounds {
+            let mut changed = false;
+            for key in &keys {
+                let Some(state) = self.states.get(key) else {
+                    continue;
+                };
+                if state.actions.is_empty() {
+                    continue;
+                }
+                // Iterate this module's actions to a local fixed point so
+                // same-module alias chains converge within one round.
+                let local_rounds = state.actions.len().saturating_add(2);
+                for _ in 0..local_rounds {
+                    let mut module_changed = false;
+                    for action in &state.actions {
+                        let effects = evaluate_include_action(
+                            &snapshot,
+                            &self.crate_roots,
+                            &self.parents,
+                            key,
+                            action,
+                        );
+                        let Some(entry) = snapshot.get_mut(key) else {
+                            continue;
+                        };
+                        for (name, root) in effects.root_aliases {
+                            if entry.root_aliases.insert(name, root).is_none() {
+                                module_changed = true;
+                                changed = true;
+                            }
+                        }
+                        for name in effects.include_aliases {
+                            if entry.include_aliases.insert(name) {
+                                module_changed = true;
+                                changed = true;
+                            }
+                        }
+                        for name in effects.exports {
+                            if entry.exports.insert(name) {
+                                module_changed = true;
+                                changed = true;
+                            }
+                        }
+                    }
+                    if !module_changed {
+                        break;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for key in &keys {
+            if let (Some(state), Some(snap)) = (self.states.get_mut(key), snapshot.get(key)) {
+                state.root_aliases.clone_from(&snap.root_aliases);
+                state.include_aliases.clone_from(&snap.include_aliases);
+                state.exports.clone_from(&snap.exports);
+            }
+        }
+    }
+
+    fn exports_for_key(&self, key: &IncludeModuleKey) -> Option<&BTreeSet<String>> {
+        self.states.get(key).map(|state| &state.exports)
+    }
+
+    fn resolve_module_paths(
+        &self,
+        file_key: &str,
+        module_scope: &[String],
+        segments: &[String],
+    ) -> BTreeSet<IncludeModuleKey> {
+        if !self.files.contains(file_key) {
+            return BTreeSet::new();
+        }
+        let mut current: BTreeSet<IncludeModuleKey> =
+            BTreeSet::from([(file_key.to_string(), module_scope.to_vec())]);
+        let mut idx = 0usize;
+        while idx < segments.len() {
+            let seg = &segments[idx];
+            match seg.as_str() {
+                "crate" => {
+                    let root_file = self
+                        .crate_roots
+                        .get(file_key)
+                        .cloned()
+                        .unwrap_or_else(|| file_key.to_string());
+                    current = BTreeSet::from([(root_file, Vec::new())]);
+                    idx += 1;
+                }
+                "self" => idx += 1,
+                "super" => {
+                    let mut next = BTreeSet::new();
+                    for (file, path) in current {
+                        if !path.is_empty() {
+                            let mut parent = path.clone();
+                            parent.pop();
+                            next.insert((file, parent));
+                        } else if let Some(parents_list) = self.parents.get(&file) {
+                            for (parent_file, parent_path, child_name) in parents_list {
+                                let mut child_path = parent_path.clone();
+                                child_path.push(child_name.clone());
+                                next.insert((parent_file.clone(), child_path));
+                            }
+                        }
+                    }
+                    current = next;
+                    idx += 1;
+                }
+                _ => break,
+            }
+        }
+        while idx < segments.len() {
+            let seg = &segments[idx];
+            let mut next = BTreeSet::new();
+            for key in &current {
+                let Some(state) = self.states.get(key) else {
+                    continue;
+                };
+                if let Some(child_path) = state.inline_children.get(seg) {
+                    next.insert((key.0.clone(), child_path.clone()));
+                }
+                if let Some(targets) = state.out_of_line_children.get(seg) {
+                    for target in targets {
+                        next.insert((target.clone(), Vec::new()));
+                    }
+                }
+            }
+            current = next;
+            idx += 1;
+        }
+        current
+    }
+}
+
+#[derive(Clone, Copy)]
+struct IncludeModuleScope<'a> {
+    file_key: &'a str,
+    mod_path: &'a [String],
+    ctx: &'a TableModCtx,
+}
+
+struct IncludeModuleCollector<'a> {
+    parsed: &'a BTreeMap<String, syn::File>,
+    states: BTreeMap<IncludeModuleKey, IncludeModuleState>,
+    parents: IncludeParentMap,
+}
+
+impl IncludeModuleCollector<'_> {
+    fn collect_items(&mut self, items: &[syn::Item], scope: IncludeModuleScope<'_>) {
+        let mut local = IncludeModuleState::default();
+        for item in items {
+            match item {
+                syn::Item::Use(use_item) => {
+                    if cfg_attrs_require_test(&use_item.attrs) {
+                        continue;
+                    }
+                    let exported = !matches!(use_item.vis, syn::Visibility::Inherited);
+                    let mut prefix = Vec::new();
+                    flatten_include_use_tree(
+                        &use_item.tree,
+                        &mut prefix,
+                        exported,
+                        &mut local.actions,
+                    );
+                }
+                syn::Item::ExternCrate(ext) => {
+                    if cfg_attrs_require_test(&ext.attrs) {
+                        continue;
+                    }
+                    let crate_name = ident_name(&ext.ident);
+                    let bound = ext
+                        .rename
+                        .as_ref()
+                        .map_or_else(|| crate_name.clone(), |(_, rename)| ident_name(rename));
+                    local
+                        .actions
+                        .push(IncludeExportAction::ExternCrate { crate_name, bound });
+                }
+                syn::Item::Mod(module) => {
+                    if cfg_attrs_require_test(&module.attrs) {
+                        continue;
+                    }
+                    let name = ident_name(&module.ident);
+                    if let Some((_, child_items)) = &module.content {
+                        self.collect_inline(module, child_items, &name, scope, &mut local);
+                    } else {
+                        self.collect_out_of_line(module, name, scope, &mut local);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let entry = self
+            .states
+            .entry((scope.file_key.to_string(), scope.mod_path.to_vec()))
+            .or_default();
+        entry.actions.extend(local.actions);
+        entry.inline_children.extend(local.inline_children);
+        for (name, targets) in local.out_of_line_children {
+            entry
+                .out_of_line_children
+                .entry(name)
+                .or_default()
+                .extend(targets);
+        }
+    }
+
+    fn collect_inline(
+        &mut self,
+        module: &syn::ItemMod,
+        child_items: &[syn::Item],
+        name: &str,
+        scope: IncludeModuleScope<'_>,
+        local: &mut IncludeModuleState,
+    ) {
+        let raw_name = module.ident.to_string();
+        let fs_name = module_fs_name(&raw_name);
+        let mut child_path = scope.mod_path.to_vec();
+        child_path.push(name.to_string());
+        local
+            .inline_children
+            .insert(name.to_string(), child_path.clone());
+        self.states
+            .entry((scope.file_key.to_string(), child_path.clone()))
+            .or_default();
+        let explicit_paths = module_explicit_paths(&module.attrs);
+        let parent = parent_dir_or_dot(&scope.ctx.declaring);
+        let mut bases: Vec<PathBuf> = Vec::new();
+        for attr_path in &explicit_paths {
+            let attr_slash = attr_path.replace('\\', "/");
+            let attr = Path::new(&attr_slash);
+            let joined = if attr.is_absolute() {
+                audit_abs_path(attr)
+            } else {
+                audit_abs_path(&parent.join(attr))
+            };
+            if !bases.contains(&joined) {
+                bases.push(joined);
+            }
+        }
+        if path_attr_value(&module.attrs).is_none() {
+            let default_base = if scope.ctx.force_parent {
+                parent.join(fs_name)
+            } else {
+                audit_module_directory(&scope.ctx.declaring, &scope.ctx.root_abs).join(fs_name)
+            };
+            if !bases.contains(&default_base) {
+                bases.push(default_base);
+            }
+        }
+        for base in bases {
+            let child_ctx = TableModCtx {
+                declaring: base.join("mod.rs"),
+                force_parent: false,
+                root_abs: scope.ctx.root_abs.clone(),
+            };
+            let child_scope = IncludeModuleScope {
+                file_key: scope.file_key,
+                mod_path: &child_path,
+                ctx: &child_ctx,
+            };
+            self.collect_items(child_items, child_scope);
+        }
+    }
+
+    fn collect_out_of_line(
+        &mut self,
+        module: &syn::ItemMod,
+        name: String,
+        scope: IncludeModuleScope<'_>,
+        local: &mut IncludeModuleState,
+    ) {
+        let explicit_paths = module_explicit_paths(&module.attrs);
+        let direct_path = path_attr_value(&module.attrs);
+        let mut targets: BTreeSet<String> = BTreeSet::new();
+        if !explicit_paths.is_empty() {
+            let parent = parent_dir_or_dot(&scope.ctx.declaring);
+            for attr_path in &explicit_paths {
+                let target = audit_relative_target(&parent, attr_path);
+                if self.parsed.contains_key(&target) {
+                    targets.insert(target);
+                }
+            }
+        }
+        if direct_path.is_none() {
+            for candidate in resolve_audit_mod_candidates(
+                &scope.ctx.declaring,
+                &module.ident.to_string(),
+                scope.ctx.force_parent,
+                &scope.ctx.root_abs,
+            ) {
+                if self.parsed.contains_key(&candidate) {
+                    targets.insert(candidate);
+                }
+            }
+        }
+        for target in &targets {
+            self.parents.entry(target.clone()).or_default().push((
+                scope.file_key.to_string(),
+                scope.mod_path.to_vec(),
+                name.clone(),
+            ));
+        }
+        local.out_of_line_children.insert(name, targets);
+    }
+}
+
+fn module_explicit_paths(attrs: &[syn::Attribute]) -> Vec<String> {
+    let mut paths = cfg_attr_path_values(attrs);
+    if let Some(direct) = path_attr_value(attrs) {
+        paths.insert(0, direct);
+    }
+    paths
+}
+
+fn flatten_include_use_tree(
+    tree: &syn::UseTree,
+    prefix: &mut Vec<String>,
+    exported: bool,
+    out: &mut Vec<IncludeExportAction>,
+) {
+    match tree {
+        syn::UseTree::Path(path) => {
+            prefix.push(ident_name(&path.ident));
+            flatten_include_use_tree(&path.tree, prefix, exported, out);
+            prefix.pop();
+        }
+        syn::UseTree::Name(name) => {
+            let leaf = ident_name(&name.ident);
+            let mut full = prefix.clone();
+            full.push(leaf.clone());
+            let bound = if leaf == "self" && full.len() >= 2 {
+                full[full.len() - 2].clone()
+            } else {
+                leaf
+            };
+            out.push(IncludeExportAction::Use {
+                segments: full,
+                bound,
+                exported,
+            });
+        }
+        syn::UseTree::Rename(rename) => {
+            let mut full = prefix.clone();
+            full.push(ident_name(&rename.ident));
+            out.push(IncludeExportAction::Use {
+                segments: full,
+                bound: ident_name(&rename.rename),
+                exported,
+            });
+        }
+        syn::UseTree::Group(group) => {
+            for item in &group.items {
+                flatten_include_use_tree(item, prefix, exported, out);
+            }
+        }
+        syn::UseTree::Glob(_) => {
+            out.push(IncludeExportAction::Glob {
+                prefix: prefix.clone(),
+                exported,
+            });
+        }
+    }
+}
+
+#[derive(Default)]
+struct IncludeActionEffects {
+    root_aliases: Vec<(String, String)>,
+    include_aliases: BTreeSet<String>,
+    exports: BTreeSet<String>,
+}
+
+fn effective_root_aliases(
+    snapshot: &BTreeMap<IncludeModuleKey, IncludeModuleSnapshot>,
+    file_key: &str,
+    mod_path: &[String],
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for depth in 0..=mod_path.len() {
+        let key = (file_key.to_string(), mod_path[..depth].to_vec());
+        if let Some(state) = snapshot.get(&key) {
+            for (name, root) in &state.root_aliases {
+                out.insert(name.clone(), root.clone());
+            }
+        }
+    }
+    out
+}
+
+fn effective_include_aliases(
+    snapshot: &BTreeMap<IncludeModuleKey, IncludeModuleSnapshot>,
+    file_key: &str,
+    mod_path: &[String],
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for depth in 0..=mod_path.len() {
+        let key = (file_key.to_string(), mod_path[..depth].to_vec());
+        if let Some(state) = snapshot.get(&key) {
+            out.extend(state.include_aliases.iter().cloned());
+        }
+    }
+    out
+}
+
+fn evaluate_include_action(
+    snapshot: &BTreeMap<IncludeModuleKey, IncludeModuleSnapshot>,
+    crate_roots: &BTreeMap<String, String>,
+    parents: &IncludeParentMap,
+    key: &IncludeModuleKey,
+    action: &IncludeExportAction,
+) -> IncludeActionEffects {
+    let file_key = &key.0;
+    let mod_path = &key.1;
+    let mut effects = IncludeActionEffects::default();
+    match action {
+        IncludeExportAction::ExternCrate { crate_name, bound } => {
+            if matches!(crate_name.as_str(), "std" | "core") {
+                effects
+                    .root_aliases
+                    .push((bound.clone(), crate_name.clone()));
+            }
+        }
+        IncludeExportAction::Use {
+            segments,
+            bound,
+            exported,
+        } => {
+            let mut segments = segments.clone();
+            if segments.len() >= 2 && segments.last().is_some_and(|s| s == "self") {
+                segments.pop();
+            }
+            let Some(first) = segments.first().cloned() else {
+                return effects;
+            };
+            let roots = effective_root_aliases(snapshot, file_key, mod_path);
+            let resolved_root = roots.get(&first).cloned().unwrap_or_else(|| first.clone());
+            if segments.len() == 1 && matches!(resolved_root.as_str(), "std" | "core") {
+                effects.root_aliases.push((bound.clone(), resolved_root));
+                return effects;
+            }
+            let last = segments.last().cloned().unwrap_or_default();
+            let local_includes = effective_include_aliases(snapshot, file_key, mod_path);
+            let mut is_include = false;
+            if (matches!(resolved_root.as_str(), "std" | "core") && last == "include")
+                || (segments.len() == 1 && (last == "include" || local_includes.contains(&last)))
+            {
+                is_include = true;
+            } else if segments.len() >= 2 {
+                let prefix = &segments[..segments.len() - 1];
+                let target_modules = resolve_module_paths_snapshot(
+                    snapshot,
+                    crate_roots,
+                    parents,
+                    file_key,
+                    mod_path,
+                    prefix,
+                );
+                for target in &target_modules {
+                    if let Some(state) = snapshot.get(target)
+                        && (state.exports.contains(&last) || state.include_aliases.contains(&last))
+                    {
+                        is_include = true;
+                        break;
+                    }
+                    if target == key && local_includes.contains(&last) {
+                        is_include = true;
+                        break;
+                    }
+                }
+            }
+            if is_include {
+                effects.include_aliases.insert(bound.clone());
+                if *exported {
+                    effects.exports.insert(bound.clone());
+                }
+            }
+        }
+        IncludeExportAction::Glob { prefix, exported } => {
+            if prefix.is_empty() {
+                return effects;
+            }
+            let target_modules = resolve_module_paths_snapshot(
+                snapshot,
+                crate_roots,
+                parents,
+                file_key,
+                mod_path,
+                prefix,
+            );
+            for target in target_modules {
+                if let Some(state) = snapshot.get(&target) {
+                    for name in &state.exports {
+                        effects.include_aliases.insert(name.clone());
+                        if *exported {
+                            effects.exports.insert(name.clone());
+                        }
+                    }
+                    if &target == key {
+                        for name in &state.include_aliases {
+                            effects.include_aliases.insert(name.clone());
+                            if *exported {
+                                effects.exports.insert(name.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    effects
+}
+
+fn resolve_module_paths_snapshot(
+    snapshot: &BTreeMap<IncludeModuleKey, IncludeModuleSnapshot>,
+    crate_roots: &BTreeMap<String, String>,
+    parents: &IncludeParentMap,
+    file_key: &str,
+    module_scope: &[String],
+    segments: &[String],
+) -> BTreeSet<IncludeModuleKey> {
+    let mut current: BTreeSet<IncludeModuleKey> =
+        BTreeSet::from([(file_key.to_string(), module_scope.to_vec())]);
+    let mut idx = 0usize;
+    while idx < segments.len() {
+        let seg = &segments[idx];
+        match seg.as_str() {
+            "crate" => {
+                let root_file = crate_roots
+                    .get(file_key)
+                    .cloned()
+                    .unwrap_or_else(|| file_key.to_string());
+                current = BTreeSet::from([(root_file, Vec::new())]);
+                idx += 1;
+            }
+            "self" => idx += 1,
+            "super" => {
+                let mut next = BTreeSet::new();
+                for (file, path) in current {
+                    if !path.is_empty() {
+                        let mut parent = path.clone();
+                        parent.pop();
+                        next.insert((file, parent));
+                    } else if let Some(parents_list) = parents.get(&file) {
+                        for (parent_file, parent_path, child_name) in parents_list {
+                            let mut child_path = parent_path.clone();
+                            child_path.push(child_name.clone());
+                            next.insert((parent_file.clone(), child_path));
+                        }
+                    }
+                }
+                current = next;
+                idx += 1;
+            }
+            _ => break,
+        }
+    }
+    while idx < segments.len() {
+        let seg = &segments[idx];
+        let mut next = BTreeSet::new();
+        for key in &current {
+            let Some(state) = snapshot.get(key) else {
+                continue;
+            };
+            if let Some(child_path) = state.inline_children.get(seg) {
+                next.insert((key.0.clone(), child_path.clone()));
+            }
+            if let Some(targets) = state.out_of_line_children.get(seg) {
+                for target in targets {
+                    next.insert((target.clone(), Vec::new()));
+                }
+            }
+        }
+        current = next;
+        idx += 1;
+    }
+    current
+}
+
 /// Extract a statically-known string path from an include macro argument token
 /// list: a single string literal or `concat!("a", "b", ...)` of literals.
 fn extract_include_tokens_path(tokens: proc_macro2::TokenStream) -> Option<String> {
@@ -990,6 +1731,14 @@ struct AuditEdgeVisitor<'a> {
     /// Local aliases of `std` / `core` roots (`use std as s;`, `extern crate
     /// core as c;`) so chained `use s::include as inc;` resolves.
     root_aliases: BTreeMap<String, String>,
+    /// Physical parsed file key; preserved while recursing into inline modules.
+    file_key: String,
+    /// Current module scope path relative to the physical file root (empty at
+    /// the file root).
+    module_scope: Vec<String>,
+    /// Module export tables for re-exported/qualified/glob include macro
+    /// resolution (Audit 167 P1-1).
+    include_tables: &'a IncludeExportTables,
     edges: &'a mut Vec<AuditEdge>,
 }
 
@@ -1008,11 +1757,61 @@ impl AuditEdgeVisitor<'_> {
         if is_include_macro(macro_item) {
             return true;
         }
-        macro_item
+        let segments: Vec<String> = macro_item
             .path
             .segments
-            .last()
-            .is_some_and(|last| self.include_aliases.contains(&ident_name(&last.ident)))
+            .iter()
+            .map(|segment| ident_name(&segment.ident))
+            .collect();
+        self.macro_path_is_include(&segments)
+    }
+
+    fn macro_path_is_include(&self, segments: &[String]) -> bool {
+        let Some(last) = segments.last() else {
+            return false;
+        };
+        if segments.len() == 1 {
+            return last == "include" || self.include_aliases.contains(last);
+        }
+        if last == "include" {
+            return true;
+        }
+        let prefix = &segments[..segments.len() - 1];
+        let resolved =
+            self.include_tables
+                .resolve_module_paths(&self.file_key, &self.module_scope, prefix);
+        for key in resolved {
+            if self
+                .include_tables
+                .exports_for_key(&key)
+                .is_some_and(|exports| exports.contains(last))
+            {
+                return true;
+            }
+            if key.0 == self.file_key
+                && key.1 == self.module_scope
+                && self.include_aliases.contains(last)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn module_exports_for_prefix(&self, prefix: &[String]) -> BTreeSet<String> {
+        let resolved =
+            self.include_tables
+                .resolve_module_paths(&self.file_key, &self.module_scope, prefix);
+        let mut exports = BTreeSet::new();
+        for key in resolved {
+            if let Some(names) = self.include_tables.exports_for_key(&key) {
+                exports.extend(names.iter().cloned());
+            }
+            if key.0 == self.file_key && key.1 == self.module_scope {
+                exports.extend(self.include_aliases.iter().cloned());
+            }
+        }
+        exports
     }
 
     fn prescan_include_aliases_from_items(&mut self, items: &[syn::Item]) {
@@ -1098,7 +1897,12 @@ impl AuditEdgeVisitor<'_> {
                     self.register_include_use_tree(item, prefix);
                 }
             }
-            syn::UseTree::Glob(_) => {}
+            syn::UseTree::Glob(_) => {
+                if !prefix.is_empty() {
+                    let names = self.module_exports_for_prefix(prefix);
+                    self.include_aliases.extend(names);
+                }
+            }
         }
     }
 
@@ -1129,6 +1933,19 @@ impl AuditEdgeVisitor<'_> {
             && (segments.len() == 1 || matches!(first.as_str(), "crate" | "self" | "super"))
         {
             self.include_aliases.insert(bound.to_string());
+            return;
+        }
+        // Audit 167 P1-1: resolve `use m::go;` / `use crate::m::go as g;`
+        // against module-scoped include macro exports (inline modules and
+        // cross-file module export tables).
+        if segments.len() >= 2
+            && let Some(last) = segments.last()
+        {
+            let prefix = &segments[..segments.len() - 1];
+            let exports = self.module_exports_for_prefix(prefix);
+            if exports.contains(last) {
+                self.include_aliases.insert(bound.to_string());
+            }
         }
     }
 
@@ -1258,7 +2075,17 @@ impl AuditEdgeVisitor<'_> {
     /// alias chains cannot hide an aliased include!.
     fn scan_macro_tokens(&mut self, stream: &proc_macro2::TokenStream) {
         let mut include_items = Vec::new();
-        collect_macro_include_items(stream, &mut include_items);
+        if !collect_macro_include_items(stream, &mut include_items) {
+            let line = stream
+                .clone()
+                .into_iter()
+                .next()
+                .map_or(0, |tree| tree.span().start().line);
+            self.push_unresolved(format!(
+                "macro token stream at line {line} exceeds the include-scan token budget"
+            ));
+            return;
+        }
         if !include_items.is_empty() {
             self.prescan_include_aliases_from_items(&include_items);
         }
@@ -1318,7 +2145,7 @@ impl AuditEdgeVisitor<'_> {
                         continue;
                     }
                 }
-                let mut last_name = raw_ident;
+                let mut path_segments = vec![raw_ident];
                 let mut j = i;
                 loop {
                     let is_colon = |tree: Option<&proc_macro2::TokenTree>| matches!(tree, Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == ':');
@@ -1326,7 +2153,7 @@ impl AuditEdgeVisitor<'_> {
                         && is_colon(trees.get(j + 2))
                         && let Some(proc_macro2::TokenTree::Ident(next)) = trees.get(j + 3)
                     {
-                        last_name = normalize_ident(&next.to_string());
+                        path_segments.push(normalize_ident(&next.to_string()));
                         j += 3;
                     } else {
                         break;
@@ -1336,8 +2163,7 @@ impl AuditEdgeVisitor<'_> {
                     trees.get(j + 1),
                     Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '!'
                 );
-                if (last_name == "include" || self.include_aliases.contains(&last_name)) && is_bang
-                {
+                if self.macro_path_is_include(&path_segments) && is_bang {
                     let line = ident.span().start().line;
                     if let Some(proc_macro2::TokenTree::Group(group)) = trees.get(j + 2) {
                         if let Some(path) = extract_include_tokens_path(group.stream()) {
@@ -1361,15 +2187,45 @@ impl AuditEdgeVisitor<'_> {
     }
 }
 
+/// Maximum total token-tree nodes inspected while collecting `use` /
+/// `extern crate` declarations from one opaque macro token stream
+/// (Audit 167 P1-3). Exceeding the budget fails closed as an unresolved edge
+/// instead of allowing adversarial token floods to consume unbounded work.
+const MAX_MACRO_INCLUDE_SCAN_TOKENS: usize = 65_536;
+
 /// Collect `use` (`syn::ItemUse`) and `extern crate` (`syn::ItemExternCrate`)
 /// declarations found anywhere inside an opaque macro token stream (Audit 158
 /// P1-5). Parses through `parse2_guarded` so token nesting/chain guards apply
 /// before `syn::parse2`, and skips `macro_rules!` matcher (LHS) token sequences
 /// just like the main scanner.
-fn collect_macro_include_items(stream: &proc_macro2::TokenStream, items: &mut Vec<syn::Item>) {
+///
+/// Returns `false` when the token-count budget is exceeded so the caller can
+/// fail closed.
+///
+/// Audit 167 P1-3: the terminator `;` search uses a single monotone cursor per
+/// token list (every token is scanned at most once) instead of rescanning the
+/// remaining token suffix for every `use`, eliminating the O(N²) adversarial
+/// worst case. When no `;` remains after a `use`, a short trailing declaration
+/// is still parsed with a synthetic `;`; a long unterminated token tail is
+/// skipped in O(1) instead of feeding an invalid repeated-`use` stream to
+/// `syn::parse2`.
+fn collect_macro_include_items(
+    stream: &proc_macro2::TokenStream,
+    items: &mut Vec<syn::Item>,
+) -> bool {
     let mut stack: Vec<Vec<proc_macro2::TokenTree>> = vec![stream.clone().into_iter().collect()];
+    let mut token_budget = 0usize;
     while let Some(trees) = stack.pop() {
+        token_budget = token_budget.saturating_add(trees.len());
+        if token_budget > MAX_MACRO_INCLUDE_SCAN_TOKENS {
+            return false;
+        }
         let mut i = 0usize;
+        // Monotone positions of the next `;` in this token list. `semi_cursor`
+        // only moves forward, so the total scanning work over all `use` items
+        // in one list is linear in the token count.
+        let mut semi_cursor = 0usize;
+        let mut next_semi: Option<usize> = None;
         while i < trees.len() {
             match &trees[i] {
                 proc_macro2::TokenTree::Group(group) => {
@@ -1386,30 +2242,27 @@ fn collect_macro_include_items(stream: &proc_macro2::TokenStream, items: &mut Ve
                                 if normalize_ident(&next.to_string()) == "crate"
                         );
                     if raw_ident == "use" || is_extern_crate {
-                        let semi = trees[i + 1..].iter().position(|t| token_is_punct(t, ';'));
-                        let (end, next) = match semi {
-                            Some(off) => (i + 1 + off, i + 2 + off),
-                            None => (trees.len(), trees.len()),
-                        };
-                        let mut item_tokens: Vec<proc_macro2::TokenTree> = trees[i..end].to_vec();
-                        if end < trees.len() {
-                            item_tokens.push(trees[end].clone());
-                        } else {
-                            item_tokens.push(proc_macro2::TokenTree::Punct(
-                                proc_macro2::Punct::new(';', proc_macro2::Spacing::Alone),
-                            ));
-                        }
-                        let item_stream: proc_macro2::TokenStream =
-                            item_tokens.into_iter().collect();
-                        if raw_ident == "use" {
-                            if let Ok(use_item) = parse2_guarded::<syn::ItemUse>(item_stream) {
-                                items.push(syn::Item::Use(use_item));
+                        let search_from = i + 1;
+                        if next_semi.is_none_or(|semi| semi < search_from) {
+                            semi_cursor = semi_cursor.max(search_from);
+                            next_semi = None;
+                            while semi_cursor < trees.len() {
+                                if token_is_punct(&trees[semi_cursor], ';') {
+                                    next_semi = Some(semi_cursor);
+                                    break;
+                                }
+                                semi_cursor += 1;
                             }
-                        } else if let Ok(ext_item) =
-                            parse2_guarded::<syn::ItemExternCrate>(item_stream)
-                        {
-                            items.push(syn::Item::ExternCrate(ext_item));
                         }
+                        let (end, next) = if let Some(semi) = next_semi {
+                            (semi, semi + 1)
+                        } else {
+                            if trees.len().saturating_sub(i) > 64 {
+                                break;
+                            }
+                            (trees.len(), trees.len())
+                        };
+                        parse_macro_include_item(&raw_ident, &trees, i, end, items);
                         i = next;
                         continue;
                     }
@@ -1424,30 +2277,7 @@ fn collect_macro_include_items(stream: &proc_macro2::TokenStream, items: &mut Ve
                             j += 1;
                         }
                         if let Some(proc_macro2::TokenTree::Group(group)) = trees.get(j) {
-                            let inner: Vec<proc_macro2::TokenTree> =
-                                group.stream().into_iter().collect();
-                            let mut idx = 0usize;
-                            while idx < inner.len() {
-                                if idx + 1 < inner.len()
-                                    && token_is_punct(&inner[idx], '=')
-                                    && token_is_punct(&inner[idx + 1], '>')
-                                {
-                                    let start = idx + 2;
-                                    let mut end = inner.len();
-                                    let mut cursor = start;
-                                    while cursor < inner.len() {
-                                        if token_is_punct(&inner[cursor], ';') {
-                                            end = cursor;
-                                            break;
-                                        }
-                                        cursor += 1;
-                                    }
-                                    stack.push(inner[start..end].to_vec());
-                                    idx = if end < inner.len() { end + 1 } else { end };
-                                    continue;
-                                }
-                                idx += 1;
-                            }
+                            collect_macro_rules_include_rhs(group, &mut stack);
                             i = j + 1;
                             continue;
                         }
@@ -1458,17 +2288,79 @@ fn collect_macro_include_items(stream: &proc_macro2::TokenStream, items: &mut Ve
             i += 1;
         }
     }
+    true
+}
+
+fn parse_macro_include_item(
+    raw_ident: &str,
+    trees: &[proc_macro2::TokenTree],
+    start: usize,
+    end: usize,
+    items: &mut Vec<syn::Item>,
+) {
+    let mut item_tokens: Vec<proc_macro2::TokenTree> = trees[start..end].to_vec();
+    if end < trees.len() {
+        item_tokens.push(trees[end].clone());
+    } else {
+        item_tokens.push(proc_macro2::TokenTree::Punct(proc_macro2::Punct::new(
+            ';',
+            proc_macro2::Spacing::Alone,
+        )));
+    }
+    let item_stream: proc_macro2::TokenStream = item_tokens.into_iter().collect();
+    if raw_ident == "use" {
+        if let Ok(use_item) = parse2_guarded::<syn::ItemUse>(item_stream) {
+            items.push(syn::Item::Use(use_item));
+        }
+    } else if let Ok(ext_item) = parse2_guarded::<syn::ItemExternCrate>(item_stream) {
+        items.push(syn::Item::ExternCrate(ext_item));
+    }
+}
+
+fn collect_macro_rules_include_rhs(
+    group: &proc_macro2::Group,
+    stack: &mut Vec<Vec<proc_macro2::TokenTree>>,
+) {
+    let inner: Vec<proc_macro2::TokenTree> = group.stream().into_iter().collect();
+    let mut idx = 0usize;
+    while idx < inner.len() {
+        if idx + 1 < inner.len()
+            && token_is_punct(&inner[idx], '=')
+            && token_is_punct(&inner[idx + 1], '>')
+        {
+            let start = idx + 2;
+            let mut end = inner.len();
+            let mut cursor = start;
+            while cursor < inner.len() {
+                if token_is_punct(&inner[cursor], ';') {
+                    end = cursor;
+                    break;
+                }
+                cursor += 1;
+            }
+            stack.push(inner[start..end].to_vec());
+            idx = if end < inner.len() { end + 1 } else { end };
+            continue;
+        }
+        idx += 1;
+    }
 }
 
 impl<'ast> Visit<'ast> for AuditEdgeVisitor<'_> {
     fn visit_item(&mut self, node: &'ast syn::Item) {
         if let syn::Item::Mod(module) = node {
             let ctx = self.current_ctx();
+            let scope = AuditModWalkScope {
+                module_scope: &self.module_scope,
+                file_key: &self.file_key,
+                include_tables: self.include_tables,
+            };
             walk_audit_mod(
                 module,
                 &ctx,
                 &self.include_aliases,
                 &self.root_aliases,
+                &scope,
                 self.edges,
             );
             return;
@@ -1546,6 +2438,13 @@ impl<'ast> Visit<'ast> for AuditEdgeVisitor<'_> {
     }
 }
 
+/// Scope/tables passed through recursive inline-module edge walking.
+struct AuditModWalkScope<'a> {
+    module_scope: &'a [String],
+    file_key: &'a str,
+    include_tables: &'a IncludeExportTables,
+}
+
 /// Recursively enumerate module/include edges from one `syn::ItemMod`.
 /// Out-of-line declarations emit resolved candidate keys for every direct
 /// `#[path]` and `cfg_attr(..., path = ...)` branch plus the conventional
@@ -1556,6 +2455,7 @@ fn walk_audit_mod(
     ctx: &AuditDeclCtx,
     parent_include_aliases: &BTreeSet<String>,
     parent_root_aliases: &BTreeMap<String, String>,
+    scope: &AuditModWalkScope<'_>,
     edges: &mut Vec<AuditEdge>,
 ) {
     let gate = ctx.test_stack || cfg_attrs_require_test(&module.attrs);
@@ -1638,6 +2538,8 @@ fn walk_audit_mod(
                     root_abs: ctx.root_abs.clone(),
                     include_base: ctx.include_base.clone(),
                 };
+                let mut child_scope = scope.module_scope.to_vec();
+                child_scope.push(norm_name.clone());
                 let mut visitor = AuditEdgeVisitor {
                     declaring: child_ctx.declaring.clone(),
                     force_parent: child_ctx.force_parent,
@@ -1647,6 +2549,9 @@ fn walk_audit_mod(
                     in_expr_or_stmt: false,
                     include_aliases: parent_include_aliases.clone(),
                     root_aliases: parent_root_aliases.clone(),
+                    file_key: scope.file_key.to_string(),
+                    module_scope: child_scope,
+                    include_tables: scope.include_tables,
                     edges,
                 };
                 visitor.prescan_include_aliases_from_items(items);
@@ -1666,6 +2571,7 @@ fn collect_audit_state_edges(
     force_parent: bool,
     parsed: &BTreeMap<String, syn::File>,
     root_for: &BTreeMap<String, PathBuf>,
+    include_tables: &IncludeExportTables,
 ) -> Vec<AuditEdge> {
     let Some(file) = parsed.get(key) else {
         return Vec::new();
@@ -1677,6 +2583,13 @@ fn collect_audit_state_edges(
         .unwrap_or_else(|| parent_dir_or_dot(&declaring));
     let include_base = parent_dir_or_dot(&declaring);
     let mut edges = Vec::new();
+    let fallback_tables;
+    let tables = if include_tables.contains_file(key) {
+        include_tables
+    } else {
+        fallback_tables = IncludeExportTables::build(parsed, root_for);
+        &fallback_tables
+    };
     let mut visitor = AuditEdgeVisitor {
         declaring,
         force_parent,
@@ -1686,6 +2599,9 @@ fn collect_audit_state_edges(
         in_expr_or_stmt: false,
         include_aliases: BTreeSet::new(),
         root_aliases: BTreeMap::new(),
+        file_key: key.to_string(),
+        module_scope: Vec::new(),
+        include_tables: tables,
         edges: &mut edges,
     };
     visitor.prescan_include_aliases_from_items(&file.items);
@@ -1810,6 +2726,7 @@ fn cfg_test_excluded_paths_parsed(
             .unwrap_or_else(|| parent_dir_or_dot(&declaring));
         root_for.insert(key.clone(), root);
     }
+    let include_tables = IncludeExportTables::build(parsed, &root_for);
 
     // Production reachability from the audited crate roots over non-test edges.
     // Both `<root>/lib.rs` (root is the `src` dir) and
@@ -1837,7 +2754,7 @@ fn cfg_test_excluded_paths_parsed(
         }
     }
     while let Some((from, force)) = prod_queue.pop_front() {
-        let edges = collect_audit_state_edges(&from, force, parsed, &root_for);
+        let edges = collect_audit_state_edges(&from, force, parsed, &root_for, &include_tables);
         for edge in edges {
             if edge.gated || !collected.contains(&edge.target) {
                 continue;
@@ -1884,7 +2801,7 @@ fn cfg_test_excluded_paths_parsed(
     let mut test_queue: VecDeque<(String, bool)> = VecDeque::new();
     for (key, modes) in &reached_forces_for_file {
         for force in modes.iter().copied() {
-            for edge in collect_audit_state_edges(key, force, parsed, &root_for) {
+            for edge in collect_audit_state_edges(key, force, parsed, &root_for, &include_tables) {
                 if edge.gated && collected.contains(&edge.target) {
                     seed_audit_test_state(
                         &mut test_tree,
@@ -1903,6 +2820,7 @@ fn cfg_test_excluded_paths_parsed(
         &mut test_queue,
         parsed,
         &root_for,
+        &include_tables,
         &collected,
     );
 
@@ -1944,6 +2862,7 @@ fn cfg_test_excluded_paths_parsed(
         &mut test_queue,
         parsed,
         &root_for,
+        &include_tables,
         &collected,
     );
 
@@ -1984,7 +2903,7 @@ fn cfg_test_excluded_paths_parsed(
     // edge scans) maps could diverge on an oscillating cyclic graph, so the
     // two passes resolved the same orphan's children against different
     // directories.
-    let active_modes = discover_phase2_incoming_forces(&phase2, parsed, &root_for);
+    let active_modes = discover_phase2_incoming_forces(&phase2, parsed, &root_for, &include_tables);
     // (a) Inner-`#![cfg(test)]` orphan keys enter the test tree as their own
     // seed state under the resolved force mode(s) from the SAME unified map
     // that pass (b) scans.
@@ -2015,7 +2934,7 @@ fn cfg_test_excluded_paths_parsed(
     // point never scan edges and never seed a stem-relative decoy helper.
     for (key, seed_modes) in &active_modes {
         for force in seed_modes.iter().copied() {
-            for edge in collect_audit_state_edges(key, force, parsed, &root_for) {
+            for edge in collect_audit_state_edges(key, force, parsed, &root_for, &include_tables) {
                 if edge.gated && collected.contains(&edge.target) {
                     seed_audit_test_state(
                         &mut test_tree,
@@ -2034,6 +2953,7 @@ fn cfg_test_excluded_paths_parsed(
         &mut test_queue,
         parsed,
         &root_for,
+        &include_tables,
         &collected,
     );
 
@@ -2207,6 +3127,7 @@ fn discover_phase2_incoming_forces(
     phase2: &BTreeSet<String>,
     parsed: &BTreeMap<String, syn::File>,
     root_for: &BTreeMap<String, PathBuf>,
+    include_tables: &IncludeExportTables,
 ) -> BTreeMap<String, BTreeSet<bool>> {
     let keys: Vec<String> = phase2.iter().cloned().collect();
     let index: BTreeMap<String, usize> = keys
@@ -2216,7 +3137,7 @@ fn discover_phase2_incoming_forces(
         .collect();
 
     let masks = solve_phase2_mode_masks(keys.len(), |node, force| {
-        let raw = collect_audit_state_edges(&keys[node], force, parsed, root_for);
+        let raw = collect_audit_state_edges(&keys[node], force, parsed, root_for, include_tables);
         raw.into_iter()
             .filter_map(|edge| {
                 index
@@ -2254,10 +3175,11 @@ fn drain_audit_test_queue(
     test_queue: &mut VecDeque<(String, bool)>,
     parsed: &BTreeMap<String, syn::File>,
     root_for: &BTreeMap<String, PathBuf>,
+    include_tables: &IncludeExportTables,
     collected: &BTreeSet<String>,
 ) {
     while let Some((from, force)) = test_queue.pop_front() {
-        let edges = collect_audit_state_edges(&from, force, parsed, root_for);
+        let edges = collect_audit_state_edges(&from, force, parsed, root_for, include_tables);
         for edge in edges {
             if !collected.contains(&edge.target) {
                 continue;
@@ -2394,10 +3316,51 @@ fn discover_audit_targets(
         }
     }
     let mut parsed: BTreeMap<String, syn::File> = BTreeMap::new();
+    let mut root_for: BTreeMap<String, PathBuf> = BTreeMap::new();
+    // Pre-parse every initially collected file before building module include
+    // export tables so cross-file `mod m;` export lookup is order-independent
+    // during edge discovery (Audit 167 P1-1).
+    for path in files.clone() {
+        let key = audit_abs_key(&path);
+        root_for
+            .entry(key.clone())
+            .or_insert_with(|| audit_root_for_key(&key, &effective_roots));
+        if cache.contains_key(&key) {
+            if let Some(AuditFileCache::Parsed { file }) = cache.get(&key) {
+                parsed.insert(key, file.clone());
+            }
+            continue;
+        }
+        let path_lossy = path.to_string_lossy();
+        let path_str = path_lossy.replace('\\', "/");
+        match read_regular_file_bounded(&path_lossy) {
+            Err(err) => {
+                cache.insert(key, AuditFileCache::IoError { err });
+            }
+            Ok(src) => match spawn_check::parse_rust_source(&path_str, &src) {
+                Ok(file) => {
+                    parsed.insert(key.clone(), file.clone());
+                    cache.insert(key, AuditFileCache::Parsed { file });
+                }
+                Err(diag) => {
+                    cache.insert(key, AuditFileCache::ParseError { diag });
+                }
+            },
+        }
+    }
+    let mut include_tables = IncludeExportTables::build(&parsed, &root_for);
+    let mut tables_dirty = false;
     let mut scanned_edges: BTreeSet<String> = BTreeSet::new();
     let mut worklist: VecDeque<PathBuf> = files.iter().cloned().collect();
     while let Some(path) = worklist.pop_front() {
         let key = audit_abs_key(&path);
+        root_for
+            .entry(key.clone())
+            .or_insert_with(|| audit_root_for_key(&key, &effective_roots));
+        if tables_dirty {
+            include_tables = IncludeExportTables::build(&parsed, &root_for);
+            tables_dirty = false;
+        }
         if scanned_edges.contains(&key) {
             continue;
         }
@@ -2426,6 +3389,7 @@ fn discover_audit_targets(
                         Ok(file) => {
                             parsed.insert(key.clone(), file.clone());
                             cache.insert(key.clone(), AuditFileCache::Parsed { file });
+                            tables_dirty = true;
                         }
                         Err(diag) => {
                             cache.insert(key.clone(), AuditFileCache::ParseError { diag });
@@ -2437,16 +3401,18 @@ fn discover_audit_targets(
         } else if !parsed.contains_key(&key) {
             if let Some(AuditFileCache::Parsed { file }) = cache.get(&key) {
                 parsed.insert(key.clone(), file.clone());
+                tables_dirty = true;
             } else {
                 continue;
             }
         }
+        if tables_dirty {
+            include_tables = IncludeExportTables::build(&parsed, &root_for);
+            tables_dirty = false;
+        }
         scanned_edges.insert(key.clone());
-        let root = audit_root_for_key(&key, &effective_roots);
-        let mut root_for = BTreeMap::new();
-        root_for.insert(key.clone(), root);
         for force in [false, true] {
-            let edges = collect_audit_state_edges(&key, force, &parsed, &root_for);
+            let edges = collect_audit_state_edges(&key, force, &parsed, &root_for, &include_tables);
             for edge in edges {
                 if let Some(detail) = &edge.unresolved {
                     if edge.gated {
@@ -2559,6 +3525,7 @@ fn build_cross_file_module_context(
     for key in &collected {
         root_for.insert(key.clone(), audit_root_for_key(key, &effective_roots));
     }
+    let include_tables = IncludeExportTables::build(parsed, &root_for);
 
     // Identify crate target roots (`lib.rs`, `main.rs`, `bin/...`).
     let mut target_roots: Vec<String> = Vec::new();
@@ -2588,7 +3555,8 @@ fn build_cross_file_module_context(
         visited.insert((root_key.clone(), false));
         queue.push_back((root_key.clone(), false, root_path));
         while let Some((from, force, mod_path)) = queue.pop_front() {
-            for edge in collect_audit_state_edges(&from, force, parsed, &root_for) {
+            for edge in collect_audit_state_edges(&from, force, parsed, &root_for, &include_tables)
+            {
                 if edge.gated || !collected.contains(&edge.target) {
                     continue;
                 }
@@ -2821,19 +3789,155 @@ fn cmd_audit_manifests(args: &[String]) -> ExitCode {
     }
 }
 
-/// Build a `git` subprocess with every inherited `GIT_*` environment variable
-/// scrubbed so a candidate/operator environment cannot redirect move-check's
-/// git reads (repository/work tree/index/attributes/config/external helpers).
-/// Explicit variables required by a call are set by the caller afterward.
-fn git_command(git_bin: &Path, repo: &str, git_args: &[&str]) -> Command {
-    let mut command = Command::new(git_bin);
-    command.arg("-C").arg(repo).args(git_args);
+/// Fixed `-c` config overrides applied to every move-check git subprocess.
+///
+/// Audit 167 P0-4: a candidate-controlled repository can set `remote.*.promisor`
+/// / `extensions.partialClone` / `remote.*.uploadpack` so that reading a missing
+/// object triggers a lazy fetch that executes an attacker-chosen `uploadpack`
+/// script, or set hooks / fsmonitor / sshCommand / attributesFile to execute
+/// arbitrary programs. These command-line `-c` settings override repository
+/// (and, with the environment below, global/system) config values.
+const GIT_HARDENING_CONFIG: &[(&str, &str)] = &[
+    ("core.hooksPath", "/dev/null"),
+    ("core.fsmonitor", "false"),
+    ("core.sshCommand", "false"),
+    ("core.attributesFile", "/dev/null"),
+    ("protocol.allow", "never"),
+    ("protocol.file.allow", "never"),
+    ("protocol.ext.allow", "never"),
+    ("protocol.ssh.allow", "never"),
+    ("protocol.http.allow", "never"),
+    ("protocol.https.allow", "never"),
+    ("protocol.git.allow", "never"),
+];
+
+/// Private, empty, `0700` directory used as `HOME` / `XDG_CONFIG_HOME` for git
+/// subprocesses so older git versions (< 2.32, which ignore
+/// `GIT_CONFIG_GLOBAL`) also cannot read `$HOME/.gitconfig` or
+/// `$XDG_CONFIG_HOME/git/config` (Audit 167 P0-4).
+fn isolated_git_home() -> &'static Path {
+    static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for attempt in 0u32..16 {
+            let candidate = base.join(format!("spawn-check-git-home-{pid}-{attempt}"));
+            match fs::create_dir(&candidate) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700));
+                    }
+                    return candidate;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => break,
+            }
+        }
+        // Fallback to a fresh per-process path under temp_dir; HOME points at a
+        // non-existent directory so no user config can be loaded even if the
+        // private directory could not be created.
+        base.join(format!("spawn-check-git-home-missing-{pid}"))
+    })
+}
+
+/// Apply the environment isolation shared by every git subprocess and helper.
+fn harden_git_environment(command: &mut Command) {
     for (key, _) in std::env::vars_os() {
         if key.as_encoded_bytes().starts_with(b"GIT_") {
             command.env_remove(&key);
         }
     }
-    command.env("GIT_PAGER", "cat").env("PAGER", "cat");
+    let home = isolated_git_home();
+    command
+        .env("GIT_PAGER", "cat")
+        .env("PAGER", "cat")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_ALLOW_PROTOCOL", "none")
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home);
+}
+
+/// Build the hardened base git command with `-C <repo>` and the fixed `-c`
+/// overrides, without the final subcommand arguments.
+fn hardened_git_command_base(git_bin: &Path, repo: &str) -> Command {
+    let mut command = Command::new(git_bin);
+    command.arg("-C").arg(repo);
+    for (key, value) in GIT_HARDENING_CONFIG {
+        command.arg("-c").arg(format!("{key}={value}"));
+    }
+    harden_git_environment(&mut command);
+    command
+}
+
+/// Enumerate repository-local `protocol.*.allow`, `remote.*.promisor`, and
+/// `remote.*.uploadpack` keys and turn them into command-line overrides. Any
+/// `protocol.<name>.allow` value in repo config is forced to `never`; any
+/// `remote.<name>.promisor` is forced to `false`. Reading config uses the
+/// already-hardened base command with `--no-includes` so a repository
+/// `include.path` cannot smuggle extra keys past the override pass.
+fn repo_git_hardening_overrides(git_bin: &Path, repo: &str) -> Vec<String> {
+    let mut probe = hardened_git_command_base(git_bin, repo);
+    probe.args([
+        "config",
+        "--local",
+        "--no-includes",
+        "--name-only",
+        "--list",
+    ]);
+    let Ok(out) = probe.output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut overrides = Vec::new();
+    for line in text.lines() {
+        if let Some(override_arg) = repo_git_hardening_key_override(line.trim()) {
+            overrides.push(override_arg);
+        }
+    }
+    overrides
+}
+
+/// Convert one repository config key into a command-line `-c` hardening
+/// override, if the key is one of the denied protocol/remote classes.
+fn repo_git_hardening_key_override(key: &str) -> Option<String> {
+    let lower = key.to_ascii_lowercase();
+    let (prefix, suffix) = lower.rsplit_once('.')?;
+    if prefix.starts_with("protocol.") && suffix == "allow" {
+        return Some(format!("{key}=never"));
+    }
+    if prefix.starts_with("remote.") && suffix == "promisor" {
+        return Some(format!("{key}=false"));
+    }
+    if prefix.starts_with("remote.") && suffix == "uploadpack" {
+        // `remote.<name>.uploadpack` is multi-valued in some git versions and
+        // a `-c` entry is appended after the repo value rather than replacing
+        // it, so `GIT_ALLOW_PROTOCOL=none` and the protocol deny-list are the
+        // primary controls; this is defense in depth for versions where the
+        // command-line value wins.
+        return Some(format!("{key}=/bin/false"));
+    }
+    None
+}
+
+/// Build a `git` subprocess with every inherited `GIT_*` environment variable
+/// scrubbed and config/hook/transport hardening applied so a
+/// candidate/operator environment or malicious repository cannot redirect
+/// move-check's git reads or execute uploadpack/hooks/external helpers
+/// (Audit 167 P0-4).
+fn git_command(git_bin: &Path, repo: &str, git_args: &[&str]) -> Command {
+    let mut command = hardened_git_command_base(git_bin, repo);
+    for override_arg in repo_git_hardening_overrides(git_bin, repo) {
+        command.arg("-c").arg(override_arg);
+    }
+    command.args(git_args);
     command
 }
 
@@ -4943,10 +6047,11 @@ mod r13_main_tests {
         );
         let root_for: BTreeMap<String, PathBuf> =
             BTreeMap::from([(a_key.clone(), root.clone()), (b_key.clone(), root)]);
+        let include_tables = IncludeExportTables::build(&parsed, &root_for);
         let phase2: BTreeSet<String> = BTreeSet::from([a_key.clone(), b_key.clone()]);
 
         // The two scan states of A are the documented oscillation edges.
-        let a_false = collect_audit_state_edges(&a_key, false, &parsed, &root_for);
+        let a_false = collect_audit_state_edges(&a_key, false, &parsed, &root_for, &include_tables);
         assert_eq!(
             a_false.len(),
             1,
@@ -4962,7 +6067,7 @@ mod r13_main_tests {
         );
         assert!(!a_false[0].gated, "the gadget edge is not test-gated");
 
-        let a_true = collect_audit_state_edges(&a_key, true, &parsed, &root_for);
+        let a_true = collect_audit_state_edges(&a_key, true, &parsed, &root_for, &include_tables);
         assert!(
             a_true.iter().any(|e| e.target == "/a.rs"),
             "A/true nested path climbs past the root to the phantom /a.rs: {a_true:?}"
@@ -4974,7 +6079,7 @@ mod r13_main_tests {
 
         // The solver must return ONE complete map equal to the repeated S0
         // state: every key scanned only under {false}.
-        let modes = discover_phase2_incoming_forces(&phase2, &parsed, &root_for);
+        let modes = discover_phase2_incoming_forces(&phase2, &parsed, &root_for, &include_tables);
         assert_eq!(modes.len(), 2, "the unified map covers every phase-2 key");
         assert_eq!(
             modes.get(&a_key),
@@ -4996,7 +6101,9 @@ mod r13_main_tests {
         for (key, seed_modes) in &modes {
             for force in seed_modes.iter().copied() {
                 replay_forces.push((key.clone(), force));
-                for edge in collect_audit_state_edges(key, force, &parsed, &root_for) {
+                for edge in
+                    collect_audit_state_edges(key, force, &parsed, &root_for, &include_tables)
+                {
                     replay_edges.push((key.clone(), force, edge.target, edge.target_force));
                 }
             }
@@ -5047,9 +6154,10 @@ mod r13_main_tests {
         );
         let root_for: BTreeMap<String, PathBuf> =
             BTreeMap::from([(a_key.clone(), root.clone()), (b_key.clone(), root)]);
+        let include_tables = IncludeExportTables::build(&parsed, &root_for);
         let phase2: BTreeSet<String> = BTreeSet::from([a_key.clone(), b_key.clone()]);
 
-        let modes = discover_phase2_incoming_forces(&phase2, &parsed, &root_for);
+        let modes = discover_phase2_incoming_forces(&phase2, &parsed, &root_for, &include_tables);
         assert_eq!(
             modes.get(&a_key),
             Some(&BTreeSet::from([false])),
@@ -5378,13 +6486,15 @@ mod r14_main_tests {
             .enumerate()
             .map(|(idx, key)| (key.clone(), idx))
             .collect();
+        let include_tables = IncludeExportTables::build(&parsed, &root_for);
 
         // Count actual `collect_audit_state_edges` evaluations through the
         // counted variant of the solver core.
         let mut calls = 0usize;
         let masks = solve_phase2_mode_masks(N, |node, force| {
             calls += 1;
-            let raw = collect_audit_state_edges(&keys[node], force, &parsed, &root_for);
+            let raw =
+                collect_audit_state_edges(&keys[node], force, &parsed, &root_for, &include_tables);
             raw.into_iter()
                 .filter_map(|edge| {
                     index
@@ -5429,7 +6539,7 @@ mod r14_main_tests {
 
         // The production entry returns the same unified map the two Phase-2
         // consumption passes read.
-        let modes = discover_phase2_incoming_forces(&phase2, &parsed, &root_for);
+        let modes = discover_phase2_incoming_forces(&phase2, &parsed, &root_for, &include_tables);
         assert_eq!(
             modes.get(&keys[0]),
             Some(&BTreeSet::from([false])),
@@ -5518,7 +6628,21 @@ mod r15_main_tests {
             include_base: src_root.clone(),
         };
         let mut edges = Vec::new();
-        walk_audit_mod(module, &ctx, &BTreeSet::new(), &BTreeMap::new(), &mut edges);
+        let include_tables = IncludeExportTables::default();
+        let file_key = audit_abs_key(&declaring);
+        let scope = AuditModWalkScope {
+            module_scope: &[],
+            file_key: &file_key,
+            include_tables: &include_tables,
+        };
+        walk_audit_mod(
+            module,
+            &ctx,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &scope,
+            &mut edges,
+        );
 
         assert!(
             !edges.is_empty(),

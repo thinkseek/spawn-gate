@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 pub use invariants::{
     CORE_PURITY_BASELINE, CoreBoundaryToken, CorePurityBaselineEntry, audit_commit_map_usage,
     audit_core_purity, audit_core_purity_parsed, audit_core_purity_ratcheted,
-    audit_core_purity_ratcheted_parsed, is_accepted_core_boundary_diagnostic,
+    is_accepted_core_boundary_diagnostic,
 };
 pub use lints::{
     LintAuditMode, audit_cargo_manifest, audit_crate_lint_attrs, audit_crate_lint_attrs_allowing,
