@@ -4896,8 +4896,11 @@ mod audit86_backend_tests {
         const LAUNCHER: &str = r#"import os, resource, sys
 target = int(sys.argv[1])
 soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-want = min(target + 64, hard)
+want = target + 64
+if hard != resource.RLIM_INFINITY and hard < want:
+    want = hard
 if want <= target:
+    sys.stderr.write("NOFILE_HARD_TOO_LOW\n")
     sys.exit(86)
 resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
 fd = os.open("/etc/hostname", os.O_RDONLY)
@@ -4916,6 +4919,17 @@ os.execvp(sys.argv[2], sys.argv[2:])
             eprintln!("AUDIT135_P1_8_SKIP: no executable python3 launcher");
             return;
         };
+        // Opening an fd >= 65537 requires a hard RLIMIT_NOFILE above HIGH_FD;
+        // CI containers may cap the hard limit at 65536, where the scenario
+        // cannot exist at all. Skip cleanly there (the production scripts
+        // still honor whatever real limit the host exposes).
+        let hard_nofile = rustix::process::getrlimit(rustix::process::Resource::Nofile).maximum;
+        if hard_nofile.is_some_and(|maximum| maximum <= u64::from(HIGH_FD)) {
+            eprintln!(
+                "AUDIT135_P1_8_SKIP: hard RLIMIT_NOFILE {hard_nofile:?} cannot address fd {HIGH_FD}"
+            );
+            return;
+        }
         let strip_proc = |script: &str| {
             script
                 .replace("/proc/self/fd", "/nonexistent-audit135/proc/self/fd")
