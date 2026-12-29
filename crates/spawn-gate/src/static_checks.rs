@@ -263,12 +263,7 @@ fn check_paths_stage(
     changed_nul_path: &Path,
     protected_path: &Path,
 ) -> Result<Option<StaticRejection>, String> {
-    let raw = fs::read(changed_nul_path).map_err(|err| {
-        format!(
-            "cannot read changed-nul `{}`: {err}",
-            changed_nul_path.display()
-        )
-    })?;
+    let raw = read_protocol_file_bounded(changed_nul_path, "changed-nul")?;
     let changed: Vec<String> = raw
         .split(|&b| b == 0)
         .filter(|seg| !seg.is_empty())
@@ -294,19 +289,15 @@ fn check_paths_stage(
         }));
     }
 
-    if !protected_path.is_file() {
-        return Ok(Some(StaticRejection {
-            stdout_lines: Vec::new(),
-            reason: "the scenarios directory has no protected list".to_string(),
-        }));
-    }
-
-    let rules_text = fs::read_to_string(protected_path).map_err(|err| {
-        format!(
-            "cannot read protected `{}`: {err}",
-            protected_path.display()
-        )
-    })?;
+    let rules_text = match fs::symlink_metadata(protected_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Some(StaticRejection {
+                stdout_lines: Vec::new(),
+                reason: "the scenarios directory has no protected list".to_string(),
+            }));
+        }
+        _ => read_protocol_utf8_bounded(protected_path, "protected")?,
+    };
     let rules = ProtectedRules::parse(&rules_text);
     let refs: Vec<&str> = changed.iter().map(String::as_str).collect();
     let Some(violation) = check_protected_and_build(&rules, &refs)
@@ -358,8 +349,7 @@ fn check_build_keys(candidate_dir: &Path) -> Result<Option<StaticRejection>, Str
     for rel in manifests {
         let stripped = rel.strip_prefix("./").unwrap_or(&rel);
         let full = candidate_dir.join(stripped);
-        let bytes =
-            fs::read(&full).map_err(|err| format!("cannot read `{}`: {err}", full.display()))?;
+        let bytes = read_protocol_file_bounded(&full, "Cargo.toml")?;
         // Non-UTF8 manifests cannot be TOML-audited; fail closed as a
         // deterministic rejection rather than a harness error.
         let Ok(text) = std::str::from_utf8(&bytes) else {
@@ -714,8 +704,7 @@ fn collect_manifest_lint_configs(root: &Path) -> Result<ManifestLintCollection, 
     for rel in rels {
         let stripped = rel.strip_prefix("./").unwrap_or(&rel);
         let full = root.join(stripped);
-        let bytes =
-            fs::read(&full).map_err(|err| format!("cannot read `{}`: {err}", full.display()))?;
+        let bytes = read_protocol_file_bounded(&full, "Cargo.toml")?;
         let Ok(text) = std::str::from_utf8(&bytes) else {
             collection.malformed.push((
                 stripped.to_string(),
@@ -828,6 +817,230 @@ fn is_pure_workspace_inheritance(cfg: &ManifestLintConfig) -> bool {
     lints.len() == 1 && lints.get("workspace") == Some(&toml::Value::Boolean(true))
 }
 
+/// Join a package-relative prefix and target suffix into a normalized
+/// `./`-prefixed workspace-relative key.
+fn crate_root_key(prefix: &str, suffix: &str) -> String {
+    let prefix = prefix.trim_matches('/');
+    let suffix = suffix.trim_start_matches('/');
+    if prefix.is_empty() {
+        format!("./{suffix}")
+    } else {
+        format!("./{prefix}/{suffix}")
+    }
+}
+
+/// Normalize a manifest-relative target path against the package directory,
+/// returning a `./`-prefixed key. Absolute escapes and empty results yield
+/// `None`.
+fn manifest_target_key(pkg_dir: &str, target: &str) -> Option<String> {
+    if target.starts_with('/') {
+        return None;
+    }
+    let mut parts: Vec<String> = pkg_dir
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect();
+    for segment in target.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other.to_string()),
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("./{}", parts.join("/")))
+    }
+}
+
+/// Fallback crate-root classification by layout for paths not captured by a
+/// manifest table: `lib.rs`/`main.rs`/`mod.rs`, `src/bin/*.rs`, and direct
+/// `tests/*.rs` / `examples/*.rs` / `benches/*.rs` integration targets.
+fn is_crate_root_rel(rel: &str, crate_roots: &BTreeSet<String>) -> bool {
+    if crate_roots.contains(rel) {
+        return true;
+    }
+    let stripped = rel.strip_prefix("./").unwrap_or(rel);
+    let comps: Vec<&str> = stripped
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let Some(file) = comps.last().copied() else {
+        return false;
+    };
+    if matches!(file, "lib.rs" | "main.rs" | "mod.rs" | "build.rs") {
+        return true;
+    }
+    if Path::new(file).extension().is_some_and(|ext| ext == "rs") {
+        let n = comps.len();
+        if n >= 3 && comps[n - 3] == "src" && comps[n - 2] == "bin" {
+            return true;
+        }
+        if n >= 2 && matches!(comps[n - 2], "tests" | "examples" | "benches") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Collect every crate-root `.rs` file under `root`: Cargo manifest package
+/// targets (`src/lib.rs`, `src/main.rs`, auto-discovered `src/bin/*.rs`,
+/// `tests/`, `examples/`, `benches/`, plus explicit `[lib]` / `[[bin]]` /
+/// `[[test]]` / `[[example]]` / `[[bench]]` `path` entries) and the layout
+/// fallbacks in [`is_crate_root_rel`].
+fn collect_crate_roots(root: &Path) -> Result<BTreeSet<String>, String> {
+    let mut roots = BTreeSet::new();
+    for rel in collect_files_named(root, &["Cargo.toml"])? {
+        let stripped = rel.strip_prefix("./").unwrap_or(&rel);
+        let pkg_dir = stripped
+            .strip_suffix("Cargo.toml")
+            .unwrap_or(stripped)
+            .trim_end_matches('/');
+        for suffix in ["src/lib.rs", "src/main.rs", "build.rs"] {
+            roots.insert(crate_root_key(pkg_dir, suffix));
+        }
+        for dir in ["src/bin", "tests", "examples", "benches"] {
+            let dir_rel = crate_root_key(pkg_dir, dir);
+            let dir_full = root.join(dir_rel.strip_prefix("./").unwrap_or(&dir_rel));
+            let Ok(entries) = fs::read_dir(&dir_full) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_dir() {
+                    if dir_full.join(&name).join("main.rs").is_file() {
+                        roots.insert(crate_root_key(&dir_rel[2..], &format!("{name}/main.rs")));
+                    }
+                } else if ft.is_file()
+                    && Path::new(&name).extension().is_some_and(|ext| ext == "rs")
+                {
+                    roots.insert(crate_root_key(&dir_rel[2..], &name));
+                }
+            }
+        }
+        let full = root.join(stripped);
+        let bytes = read_protocol_file_bounded(&full, "Cargo.toml")?;
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let Ok(toml::Value::Table(table)) = toml::from_str::<toml::Value>(text) else {
+            continue;
+        };
+        if let Some(path) = table
+            .get("lib")
+            .and_then(|lib| lib.get("path"))
+            .and_then(toml::Value::as_str)
+            && let Some(key) = manifest_target_key(pkg_dir, path)
+        {
+            roots.insert(key);
+        }
+        for target_key in ["bin", "test", "example", "bench"] {
+            let Some(entries) = table.get(target_key).and_then(toml::Value::as_array) else {
+                continue;
+            };
+            for entry in entries {
+                if let Some(path) = entry.get("path").and_then(toml::Value::as_str)
+                    && let Some(key) = manifest_target_key(pkg_dir, path)
+                {
+                    roots.insert(key);
+                }
+            }
+        }
+    }
+    Ok(roots)
+}
+
+/// Record an explicit `#[path]` / `include!` target as path-or-include origin
+/// and, when readable, add its content to the discovery prepass so its own
+/// outgoing edges participate in the fixpoint.
+fn mark_explicit_target(
+    root: &Path,
+    target_rel: &str,
+    origins: &mut BTreeMap<String, SourceOrigin>,
+    known: &mut BTreeMap<String, String>,
+    changed: &mut bool,
+) {
+    if origins.get(target_rel).copied() != Some(SourceOrigin::PathAttrOrInclude) {
+        origins.insert(target_rel.to_string(), SourceOrigin::PathAttrOrInclude);
+        *changed = true;
+    }
+    if !known.contains_key(target_rel)
+        && let Ok(Some(content)) = read_path_module_target(root, target_rel)
+    {
+        known.insert(target_rel.to_string(), content);
+        *changed = true;
+    }
+}
+
+/// Fixed-point prepass that determines which initial `.rs` files are reached
+/// through explicit `#[path]`/`include!` edges (and therefore must not append
+/// their file stem to nested module paths). The main walk still enforces all
+/// missing-target/symlink/cfg-gating errors; this pass only classifies origin.
+fn prepass_source_origins(
+    root: &Path,
+    initial: &[(String, String)],
+    crate_roots: &BTreeSet<String>,
+) -> BTreeMap<String, SourceOrigin> {
+    let mut origins: BTreeMap<String, SourceOrigin> = initial
+        .iter()
+        .map(|(rel, _)| (rel.clone(), SourceOrigin::DefaultModResolution))
+        .collect();
+    let mut known: BTreeMap<String, String> = initial.iter().cloned().collect();
+    loop {
+        let mut changed = false;
+        let snapshot: Vec<(String, String)> = known
+            .iter()
+            .map(|(rel, content)| (rel.clone(), content.clone()))
+            .collect();
+        for (rel, content) in snapshot {
+            let origin = origins
+                .get(&rel)
+                .copied()
+                .unwrap_or(SourceOrigin::DefaultModResolution);
+            let is_root = is_crate_root_rel(&rel, crate_roots);
+            if let Ok(targets) = extract_path_module_targets(&content) {
+                for target in targets {
+                    if let Ok(target_rel) =
+                        resolve_path_attribute_target(&rel, &target, origin, is_root)
+                    {
+                        mark_explicit_target(
+                            root,
+                            &target_rel,
+                            &mut origins,
+                            &mut known,
+                            &mut changed,
+                        );
+                    }
+                }
+            }
+            if let Ok(includes) = extract_include_targets(&content) {
+                for include in includes {
+                    if let Ok(target_rel) = resolve_include_target(&rel, &include) {
+                        mark_explicit_target(
+                            root,
+                            &target_rel,
+                            &mut origins,
+                            &mut known,
+                            &mut changed,
+                        );
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    origins
+}
+
 /// Collect every gate-relevant inner lint attribute in `.rs` files AND in
 /// non-`.rs` module files reached through `#[path = "..."] mod ...;`
 /// declarations or literal `include!("...")` edges. A crate-level relaxation
@@ -836,25 +1049,36 @@ fn is_pure_workspace_inheritance(cfg: &ManifestLintConfig) -> bool {
 fn collect_crate_lints(root: &Path) -> Result<BTreeSet<String>, String> {
     let mut set = BTreeSet::new();
     let mut visited: BTreeSet<String> = BTreeSet::new();
-    let mut queue: VecDeque<(String, String)> = VecDeque::new();
+    let mut queue: VecDeque<(String, String, SourceOrigin)> = VecDeque::new();
+    let crate_roots = collect_crate_roots(root)?;
+    let mut initial: Vec<(String, String)> = Vec::new();
     for rel in collect_rs_files(root)? {
         let full = root.join(rel.strip_prefix("./").unwrap_or(&rel));
         let content = read_protocol_utf8_bounded(&full, "Rust source")?;
+        initial.push((rel, content));
+    }
+    let origins = prepass_source_origins(root, &initial, &crate_roots);
+    for (rel, content) in initial {
+        let origin = origins
+            .get(&rel)
+            .copied()
+            .unwrap_or(SourceOrigin::DefaultModResolution);
         if visited.insert(rel.clone()) {
-            queue.push_back((rel, content));
+            queue.push_back((rel, content, origin));
         }
     }
-    while let Some((rel, content)) = queue.pop_front() {
+    while let Some((rel, content, origin)) = queue.pop_front() {
         extract_crate_lints_into(&rel, &content, &mut set);
+        let is_root = is_crate_root_rel(&rel, &crate_roots);
         for target in extract_path_module_targets(&content)? {
-            let target_rel = resolve_path_attribute_target(&rel, &target)?;
+            let target_rel = resolve_path_attribute_target(&rel, &target, origin, is_root)?;
             if visited.contains(&target_rel) {
                 continue;
             }
             match read_path_module_target(root, &target_rel)? {
                 Some(target_content) => {
                     visited.insert(target_rel.clone());
-                    queue.push_back((target_rel, target_content));
+                    queue.push_back((target_rel, target_content, SourceOrigin::PathAttrOrInclude));
                 }
                 None if target.cfg_gated => {}
                 None => {
@@ -871,7 +1095,7 @@ fn collect_crate_lints(root: &Path) -> Result<BTreeSet<String>, String> {
             }
             if let Some(target_content) = read_path_module_target(root, &target_rel)? {
                 visited.insert(target_rel.clone());
-                queue.push_back((target_rel, target_content));
+                queue.push_back((target_rel, target_content, SourceOrigin::PathAttrOrInclude));
             }
         }
     }
@@ -1015,21 +1239,53 @@ fn parse_module_string_literal(
     ))
 }
 
+/// Maximum `cfg_attr(...)` nesting depth parsed before failing closed with a
+/// deterministic malformed-attribute error (protects the recursive meta
+/// parser from adversarial nesting).
+const MAX_CFG_ATTR_DEPTH: usize = 64;
+
+/// Strip an optional Rust raw-identifier prefix `r#` before keyword matching
+/// when it is followed by an identifier-start scalar. `r#path`, `r#cfg`,
+/// `r#cfg_attr`, and raw `r#concat` spellings denote the same keywords as
+/// their unprefixed forms and must not bypass attribute/include discovery.
+fn skip_raw_ident_prefix(bytes: &[u8], pos: usize) -> usize {
+    if keyword_matches_at(bytes, pos, b"r#")
+        && char_at(bytes, pos + 2).is_some_and(|(ch, _)| is_rust_xid_start(ch))
+    {
+        pos + 2
+    } else {
+        pos
+    }
+}
+
 /// Parse the meta list inside one outer attribute and push every
 /// `path = "literal"` target it carries, recursively descending through
-/// `cfg_attr(condition, ...)` payloads. A `path` item with a non-literal value
-/// anywhere in a `cfg_attr` fails closed.
-fn parse_path_meta_items(bytes: &[u8], out: &mut Vec<String>) -> Result<(), String> {
+/// `cfg_attr(condition, ...)` payloads. Each emitted `(path, conditional)`
+/// pair records whether the path came from a `cfg_attr` payload (and is
+/// therefore conditionally active). A `path` item with a non-literal value
+/// anywhere in a `cfg_attr` fails closed. `depth` bounds `cfg_attr` recursion.
+fn parse_path_meta_items(
+    bytes: &[u8],
+    out: &mut Vec<(String, bool)>,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > MAX_CFG_ATTR_DEPTH {
+        return Err(format!(
+            "malformed cfg_attr attribute (nesting depth exceeds {MAX_CFG_ATTR_DEPTH}): {}",
+            String::from_utf8_lossy(bytes)
+        ));
+    }
     for item in split_meta_items(bytes)? {
         let pos = skip_trivia(item, 0);
         if pos >= item.len() {
             continue;
         }
-        if keyword_matches_at(item, pos, b"path")
+        let ident_pos = skip_raw_ident_prefix(item, pos);
+        if keyword_matches_at(item, ident_pos, b"path")
             && is_ident_start_boundary(item, pos)
-            && is_ident_end_boundary(item, pos + 4)
+            && is_ident_end_boundary(item, ident_pos + 4)
         {
-            let after = skip_trivia(item, pos + 4);
+            let after = skip_trivia(item, ident_pos + 4);
             if item.get(after) != Some(&b'=') {
                 return Err(format!(
                     "malformed #[path] attribute (missing `=`): {}",
@@ -1044,12 +1300,12 @@ fn parse_path_meta_items(bytes: &[u8], out: &mut Vec<String>) -> Result<(), Stri
                     String::from_utf8_lossy(bytes)
                 ));
             }
-            out.push(decoded);
-        } else if keyword_matches_at(item, pos, b"cfg_attr")
+            out.push((decoded, depth > 0));
+        } else if keyword_matches_at(item, ident_pos, b"cfg_attr")
             && is_ident_start_boundary(item, pos)
-            && is_ident_end_boundary(item, pos + 8)
+            && is_ident_end_boundary(item, ident_pos + 8)
         {
-            let after = skip_trivia(item, pos + 8);
+            let after = skip_trivia(item, ident_pos + 8);
             if item.get(after) != Some(&b'(') {
                 return Err(format!(
                     "malformed cfg_attr attribute (missing `(`): {}",
@@ -1064,7 +1320,7 @@ fn parse_path_meta_items(bytes: &[u8], out: &mut Vec<String>) -> Result<(), Stri
             };
             let parts = split_meta_items(&item[after + 1..close])?;
             for nested in parts.into_iter().skip(1) {
-                parse_path_meta_items(nested, out)?;
+                parse_path_meta_items(nested, out, depth + 1)?;
             }
             if skip_trivia(item, close + 1) != item.len() {
                 return Err(format!(
@@ -1078,25 +1334,28 @@ fn parse_path_meta_items(bytes: &[u8], out: &mut Vec<String>) -> Result<(), Stri
 }
 
 /// Return every `#[path = "..."]` (including nested `cfg_attr` path payloads)
-/// value carried by the outer attribute contents `attr_inner`. Other
-/// attributes return an empty vector.
-fn parse_path_attribute(attr_inner: &str) -> Result<Vec<String>, String> {
+/// value carried by the outer attribute contents `attr_inner`, paired with
+/// whether the path was wrapped in a conditional `cfg_attr`. Other attributes
+/// return an empty vector.
+fn parse_path_attribute(attr_inner: &str) -> Result<Vec<(String, bool)>, String> {
     let mut paths = Vec::new();
-    parse_path_meta_items(attr_inner.as_bytes(), &mut paths)?;
+    parse_path_meta_items(attr_inner.as_bytes(), &mut paths, 0)?;
     Ok(paths)
 }
 
-/// Whether an outer attribute is a direct `#[cfg(...)]` gate.
+/// Whether an outer attribute is a direct `#[cfg(...)]` gate (raw `r#cfg`
+/// spellings included).
 fn attribute_is_cfg_gate(attr_inner: &str) -> bool {
     let bytes = attr_inner.as_bytes();
     let pos = skip_trivia(bytes, 0);
-    if !(keyword_matches_at(bytes, pos, b"cfg")
+    let ident_pos = skip_raw_ident_prefix(bytes, pos);
+    if !(keyword_matches_at(bytes, ident_pos, b"cfg")
         && is_ident_start_boundary(bytes, pos)
-        && is_ident_end_boundary(bytes, pos + 3))
+        && is_ident_end_boundary(bytes, ident_pos + 3))
     {
         return false;
     }
-    let after = skip_trivia(bytes, pos + 3);
+    let after = skip_trivia(bytes, ident_pos + 3);
     bytes.get(after) == Some(&b'(')
 }
 
@@ -1177,16 +1436,20 @@ fn decode_rust_string_literal(inner: &[u8]) -> Result<String, String> {
 fn extract_path_module_targets(content: &str) -> Result<Vec<PathModuleTarget>, String> {
     struct PendingMod {
         name: String,
-        attr_paths: Vec<String>,
+        attr_paths: Vec<(String, bool)>,
+        cfg_gated: bool,
+    }
+    struct BraceFrame {
+        components: Option<Vec<String>>,
         cfg_gated: bool,
     }
     let bytes = content.as_bytes();
     let n = bytes.len();
     let mut targets = Vec::new();
-    let mut pending_paths: Vec<String> = Vec::new();
+    let mut pending_paths: Vec<(String, bool)> = Vec::new();
     let mut pending_cfg_gated = false;
     let mut pending_mod: Option<PendingMod> = None;
-    let mut brace_stack: Vec<Option<Vec<String>>> = Vec::new();
+    let mut brace_stack: Vec<BraceFrame> = Vec::new();
     let mut pos = 0usize;
     while pos < n {
         if let Some(next) = skip_lexed_token(bytes, pos) {
@@ -1230,6 +1493,7 @@ fn extract_path_module_targets(content: &str) -> Result<Vec<PathModuleTarget>, S
             && is_ident_start_boundary(bytes, pos)
             && is_ident_end_boundary(bytes, pos + 3)
             && let Some((path, terminator)) = parse_mod_path(bytes, pos + 3)
+            && matches!(bytes.get(terminator), Some(b'{' | b';'))
         {
             let attr_paths = std::mem::take(&mut pending_paths);
             let cfg_gated = std::mem::replace(&mut pending_cfg_gated, false);
@@ -1243,14 +1507,26 @@ fn extract_path_module_targets(content: &str) -> Result<Vec<PathModuleTarget>, S
         }
         match byte {
             b'{' => {
-                let frame = pending_mod.take().map(|pending| {
-                    if let Some(override_path) = pending.attr_paths.last() {
-                        inline_override_components(override_path)
-                    } else {
-                        mod_path_components(&pending.name)
+                let parent_cfg_gated = brace_stack.last().is_some_and(|frame| frame.cfg_gated);
+                let pending = pending_mod.take();
+                let (components, mod_cfg_gated) = match pending {
+                    Some(pending) => {
+                        let conditional_path =
+                            pending.attr_paths.iter().any(|(_, wrapped)| *wrapped);
+                        let components = if let Some((override_path, _)) = pending.attr_paths.last()
+                        {
+                            inline_override_components(override_path)
+                        } else {
+                            mod_path_components(&pending.name)
+                        };
+                        (Some(components), pending.cfg_gated || conditional_path)
                     }
+                    None => (None, false),
+                };
+                brace_stack.push(BraceFrame {
+                    components,
+                    cfg_gated: parent_cfg_gated || mod_cfg_gated,
                 });
-                brace_stack.push(frame);
                 pending_paths.clear();
                 pending_cfg_gated = false;
                 pos += 1;
@@ -1265,20 +1541,21 @@ fn extract_path_module_targets(content: &str) -> Result<Vec<PathModuleTarget>, S
                 pos += 1;
             }
             b';' => {
+                let frame_cfg_gated = brace_stack.last().is_some_and(|frame| frame.cfg_gated);
                 if let Some(pending) = pending_mod.take()
                     && !pending.attr_paths.is_empty()
                 {
                     let inline_modules: Vec<String> = brace_stack
                         .iter()
-                        .filter_map(|frame| frame.as_ref())
+                        .filter_map(|frame| frame.components.as_ref())
                         .flatten()
                         .cloned()
                         .collect();
-                    for target_path in pending.attr_paths {
+                    for (target_path, conditional_path) in pending.attr_paths {
                         targets.push(PathModuleTarget {
                             path: target_path,
                             inline_modules: inline_modules.clone(),
-                            cfg_gated: pending.cfg_gated,
+                            cfg_gated: pending.cfg_gated || frame_cfg_gated || conditional_path,
                         });
                     }
                 }
@@ -1307,8 +1584,75 @@ fn inline_override_components(path: &str) -> Vec<String> {
         .collect()
 }
 
-/// Find every literal `include!("...")` target (including
-/// `include![...]` / `include!{...}` and raw string literals). Comments and
+/// Evaluate one `include!` / `concat!` argument at `pos`: a string/raw-string
+/// literal, or a nested `concat!(...)` whose arguments recursively evaluate to
+/// string/raw-string literals. Returns `Ok(None)` when the argument is not
+/// statically resolvable (for example `env!("OUT_DIR")`), so the caller
+/// keeps ignoring opaque macro-generated includes.
+fn evaluate_include_argument(
+    bytes: &[u8],
+    pos: usize,
+    depth: usize,
+) -> Result<Option<(String, usize)>, String> {
+    if depth > MAX_CFG_ATTR_DEPTH {
+        return Err(format!(
+            "malformed include! concat! macro (nesting depth exceeds {MAX_CFG_ATTR_DEPTH}): {}",
+            String::from_utf8_lossy(bytes)
+        ));
+    }
+    let is_ordinary = bytes.get(pos) == Some(&b'"');
+    let is_raw = bytes.get(pos) == Some(&b'r') && raw_string_span(bytes, pos).is_some();
+    if is_ordinary || is_raw {
+        let (decoded, end) = parse_module_string_literal(bytes, pos, "include!")?;
+        return Ok(Some((decoded, end)));
+    }
+    let ident_pos = skip_raw_ident_prefix(bytes, pos);
+    if keyword_matches_at(bytes, ident_pos, b"concat")
+        && is_ident_start_boundary(bytes, pos)
+        && is_ident_end_boundary(bytes, ident_pos + 6)
+    {
+        let after = skip_trivia(bytes, ident_pos + 6);
+        if bytes.get(after) == Some(&b'!') {
+            let delim_pos = skip_trivia(bytes, after + 1);
+            if let Some(&open) = bytes.get(delim_pos)
+                && matches!(open, b'(' | b'[' | b'{')
+            {
+                let close = match open {
+                    b'(' => b')',
+                    b'[' => b']',
+                    _ => b'}',
+                };
+                let Some(close_pos) = scan_balanced_delimiter(bytes, delim_pos, open, close) else {
+                    return Err(format!(
+                        "malformed include! concat! macro (unterminated delimiters): {}",
+                        String::from_utf8_lossy(bytes)
+                    ));
+                };
+                let mut combined = String::new();
+                for item in split_meta_items(&bytes[delim_pos + 1..close_pos])? {
+                    let item_pos = skip_trivia(item, 0);
+                    if item_pos >= item.len() {
+                        continue;
+                    }
+                    let Some((part, end)) = evaluate_include_argument(item, item_pos, depth + 1)?
+                    else {
+                        return Ok(None);
+                    };
+                    if skip_trivia(item, end) != item.len() {
+                        return Ok(None);
+                    }
+                    combined.push_str(&part);
+                }
+                return Ok(Some((combined, close_pos + 1)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Find every statically resolvable `include!("...")` target (including
+/// `include![...]` / `include!{...}`, raw string literals, and
+/// `include!(concat!("a/", "b.inc"))` compositions of literals). Comments and
 /// other literals are skipped by the shared lexer. Non-literal macro arguments
 /// (for example `include!(concat!(env!("OUT_DIR"), "/x.rs"))`) are ignored.
 fn extract_include_targets(content: &str) -> Result<Vec<String>, String> {
@@ -1330,12 +1674,7 @@ fn extract_include_targets(content: &str) -> Result<Vec<String>, String> {
                 let delim_pos = skip_trivia(bytes, after + 1);
                 if matches!(bytes.get(delim_pos), Some(b'(' | b'[' | b'{')) {
                     let value_pos = skip_trivia(bytes, delim_pos + 1);
-                    let is_ordinary = bytes.get(value_pos) == Some(&b'"');
-                    let is_raw = bytes.get(value_pos) == Some(&b'r')
-                        && raw_string_span(bytes, value_pos).is_some();
-                    if is_ordinary || is_raw {
-                        let (decoded, end) =
-                            parse_module_string_literal(bytes, value_pos, "include!")?;
+                    if let Some((decoded, end)) = evaluate_include_argument(bytes, value_pos, 0)? {
                         targets.push(decoded);
                         pos = end;
                         continue;
@@ -1348,10 +1687,26 @@ fn extract_include_targets(content: &str) -> Result<Vec<String>, String> {
     Ok(targets)
 }
 
+/// How a queued source file was reached: a conventional pathless `mod foo;`
+/// resolution (whose non-crate-root `.rs` file owns a `foo/` child directory),
+/// or an explicit `#[path = ...]` / `include!` edge (which resolves children
+/// relative to the declaring file's parent directory and never adds a stem).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceOrigin {
+    DefaultModResolution,
+    PathAttrOrInclude,
+}
+
 /// Directory components contributed by an inline `mod` scope for `#[path]`
-/// resolution. A non-mod-rs source file (`foo.rs`) contributes its file stem
-/// before the inline module components, matching rustc's module path rules.
-fn inline_path_base_components(declaring_rel: &str, inline_modules: &[String]) -> Vec<String> {
+/// resolution. Only a non-crate-root `.rs` file reached through a pathless
+/// `mod foo;` declaration contributes its file stem before the inline module
+/// components; explicit `#[path]`/`include!` files and crate roots contribute
+/// only the parent directory.
+fn inline_path_base_components(
+    declaring_rel: &str,
+    inline_modules: &[String],
+    append_file_stem: bool,
+) -> Vec<String> {
     let stripped = declaring_rel.strip_prefix("./").unwrap_or(declaring_rel);
     let (parent, file_name) = stripped
         .rsplit_once('/')
@@ -1362,8 +1717,7 @@ fn inline_path_base_components(declaring_rel: &str, inline_modules: &[String]) -
         .map(str::to_string)
         .collect();
     if !inline_modules.is_empty() {
-        let is_mod_rs = matches!(file_name, "lib.rs" | "main.rs" | "mod.rs");
-        if !is_mod_rs
+        if append_file_stem
             && let Some(stem) = file_name.strip_suffix(".rs")
             && !stem.is_empty()
         {
@@ -1431,19 +1785,23 @@ fn resolve_module_target(
 }
 
 /// Resolve a `#[path]` target relative to the declaring file's directory plus
-/// any enclosing inline-`mod` directory components.
+/// any enclosing inline-`mod` directory components, applying the file's
+/// reachability origin and crate-root status to the stem rule.
 fn resolve_path_attribute_target(
     declaring_rel: &str,
     target: &PathModuleTarget,
+    origin: SourceOrigin,
+    is_crate_root: bool,
 ) -> Result<String, String> {
-    let base = inline_path_base_components(declaring_rel, &target.inline_modules);
+    let append_file_stem = origin == SourceOrigin::DefaultModResolution && !is_crate_root;
+    let base = inline_path_base_components(declaring_rel, &target.inline_modules, append_file_stem);
     resolve_module_target(declaring_rel, &target.path, base, "#[path]")
 }
 
 /// Resolve a literal `include!` target relative to the declaring file's
-/// parent directory.
+/// parent directory. Included content never adds a file-stem directory.
 fn resolve_include_target(declaring_rel: &str, target: &str) -> Result<String, String> {
-    let base = inline_path_base_components(declaring_rel, &[]);
+    let base = inline_path_base_components(declaring_rel, &[], false);
     resolve_module_target(declaring_rel, target, base, "include!")
 }
 
@@ -1629,6 +1987,7 @@ fn extract_scoped_inner_attrs(content: &str) -> Vec<(String, String)> {
             && is_ident_start_boundary(bytes, pos)
             && is_ident_end_boundary(bytes, pos + 3)
             && let Some((path, terminator)) = parse_mod_path(bytes, pos + 3)
+            && matches!(bytes.get(terminator), Some(b'{' | b';'))
         {
             pending_mod = Some(path);
             pos = terminator;
@@ -4746,6 +5105,305 @@ mod diff_audit_tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let err = read_protocol_file_bounded(&link, "touched-rust")
             .expect_err("symlink protocol input must fail closed");
+        assert!(err.contains("symlink"), "err: {err}");
+    }
+    #[test]
+    fn audit81_raw_identifier_path_and_cfg_attributes_are_discovered() {
+        let forms = [
+            "#[r#path = \"hidden.inc\"]\nmod hidden;\n",
+            "#[r#cfg_attr(all(), r#path = \"hidden.inc\")]\nmod hidden;\n",
+            "#[cfg_attr(all(), r#path = \"hidden.inc\")]\nmod hidden;\n",
+        ];
+        for (idx, src) in forms.iter().enumerate() {
+            let root = scratch(&format!("raw-ident-path-{idx}"));
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::write(root.join("src/lib.rs"), src).unwrap();
+            fs::write(
+                root.join("src/hidden.inc"),
+                "#![allow(dead_code)]\npub fn hidden() {}\n",
+            )
+            .unwrap();
+            let lints = collect_crate_lints(&root).expect("raw path attribute resolves");
+            assert!(
+                lints.iter().any(|key| key.contains("src/hidden.inc")),
+                "form {idx} must audit src/hidden.inc: {lints:?}"
+            );
+        }
+
+        let gated = scratch("raw-ident-cfg-gate");
+        fs::create_dir_all(gated.join("src")).unwrap();
+        fs::write(
+            gated.join("src/lib.rs"),
+            "#[r#cfg(feature = \"never\")]\n#[path = \"missing.inc\"]\nmod hidden;\n",
+        )
+        .unwrap();
+        collect_crate_lints(&gated).expect("raw r#cfg gate must mark the missing target gated");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn audit81_path_resolution_stem_rules_for_path_include_and_crate_roots() {
+        // #[path]-loaded non-rs file: inline modules resolve from its parent
+        // directory, not a `<stem>/` directory.
+        let path_loaded = scratch("path-loaded-no-stem");
+        fs::create_dir_all(path_loaded.join("src/inner")).unwrap();
+        fs::write(
+            path_loaded.join("src/lib.rs"),
+            "#[path = \"custom.inc\"]\nmod custom;\n",
+        )
+        .unwrap();
+        fs::write(
+            path_loaded.join("src/custom.inc"),
+            "mod inner {\n    #[path = \"c.inc\"]\n    mod n;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            path_loaded.join("src/inner/c.inc"),
+            "#![allow(dead_code)]\npub fn hidden() {}\n",
+        )
+        .unwrap();
+        let lints = collect_crate_lints(&path_loaded).expect("path-loaded nested inline resolves");
+        assert!(
+            lints.iter().any(|key| key.contains("src/inner/c.inc")),
+            "path-loaded target must audit src/inner/c.inc: {lints:?}"
+        );
+
+        // include!-loaded non-rs file: same parent-directory rule.
+        let include_loaded = scratch("include-loaded-no-stem");
+        fs::create_dir_all(include_loaded.join("src/inner")).unwrap();
+        fs::write(
+            include_loaded.join("src/lib.rs"),
+            "include!(\"included.inc\");\n",
+        )
+        .unwrap();
+        fs::write(
+            include_loaded.join("src/included.inc"),
+            "mod inner {\n    #[path = \"i.inc\"]\n    mod n;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            include_loaded.join("src/inner/i.inc"),
+            "#![allow(dead_code)]\npub fn hidden() {}\n",
+        )
+        .unwrap();
+        let lints =
+            collect_crate_lints(&include_loaded).expect("include-loaded nested inline resolves");
+        assert!(
+            lints.iter().any(|key| key.contains("src/inner/i.inc")),
+            "include-loaded target must audit src/inner/i.inc: {lints:?}"
+        );
+
+        // include!-loaded .rs file also carries path-or-include origin even
+        // though the initial .rs walk visits it directly.
+        let include_rs = scratch("include-loaded-rs-no-stem");
+        fs::create_dir_all(include_rs.join("src/inner")).unwrap();
+        fs::write(
+            include_rs.join("src/lib.rs"),
+            "include!(\"included.rs\");\n",
+        )
+        .unwrap();
+        fs::write(
+            include_rs.join("src/included.rs"),
+            "mod inner {\n    #[path = \"j.inc\"]\n    mod n;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            include_rs.join("src/inner/j.inc"),
+            "#![allow(dead_code)]\npub fn hidden() {}\n",
+        )
+        .unwrap();
+        let lints = collect_crate_lints(&include_rs).expect("include-loaded .rs resolves");
+        assert!(
+            lints.iter().any(|key| key.contains("src/inner/j.inc")),
+            "include-loaded .rs target must audit src/inner/j.inc: {lints:?}"
+        );
+
+        // src/bin/tool.rs is a Cargo binary crate root: inline modules
+        // resolve under src/bin/, never src/bin/tool/.
+        let bin_root = scratch("bin-crate-root");
+        write_cargo_toml(
+            &bin_root,
+            "[package]\nname = \"tool\"\nversion = \"0.1.0\"\n",
+        );
+        fs::create_dir_all(bin_root.join("src/bin/inner")).unwrap();
+        fs::write(
+            bin_root.join("src/bin/tool.rs"),
+            "mod inner {\n    #[path = \"c.inc\"]\n    mod n;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            bin_root.join("src/bin/inner/c.inc"),
+            "#![allow(dead_code)]\npub fn hidden() {}\n",
+        )
+        .unwrap();
+        let lints = collect_crate_lints(&bin_root).expect("bin crate root resolves");
+        assert!(
+            lints.iter().any(|key| key.contains("src/bin/inner/c.inc")),
+            "bin root target must audit src/bin/inner/c.inc: {lints:?}"
+        );
+
+        // Explicit Cargo [[bin]] path also marks tools/app.rs as a crate root.
+        let custom_target = scratch("custom-cargo-target-root");
+        write_cargo_toml(
+            &custom_target,
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[[bin]]\nname = \"app\"\npath = \"tools/app.rs\"\n",
+        );
+        fs::create_dir_all(custom_target.join("tools/inner")).unwrap();
+        fs::write(
+            custom_target.join("tools/app.rs"),
+            "mod inner {\n    #[path = \"c.inc\"]\n    mod n;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            custom_target.join("tools/inner/c.inc"),
+            "#![allow(dead_code)]\npub fn hidden() {}\n",
+        )
+        .unwrap();
+        let lints = collect_crate_lints(&custom_target).expect("custom Cargo target root resolves");
+        assert!(
+            lints.iter().any(|key| key.contains("tools/inner/c.inc")),
+            "custom target root must audit tools/inner/c.inc: {lints:?}"
+        );
+    }
+
+    #[test]
+    fn audit81_include_concat_literal_composition_is_resolved() {
+        let root = scratch("include-concat");
+        fs::create_dir_all(root.join("src/sub")).unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "include!(concat!(\"sub/\", \"evil.inc\"));\ninclude!(concat!(\"sub/\", r#\"nested.inc\"#));\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/sub/evil.inc"),
+            "#![allow(dead_code)]\npub fn evil() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/sub/nested.inc"),
+            "#![allow(dead_code)]\npub fn nested() {}\n",
+        )
+        .unwrap();
+        let lints = collect_crate_lints(&root).expect("concat include targets resolve");
+        assert!(
+            lints.iter().any(|key| key.contains("src/sub/evil.inc")),
+            "concat path target must be audited: {lints:?}"
+        );
+        assert!(
+            lints.iter().any(|key| key.contains("src/sub/nested.inc")),
+            "raw-string concat target must be audited: {lints:?}"
+        );
+    }
+
+    #[test]
+    fn audit81_macro_rules_mod_token_does_not_corrupt_inline_scope_stack() {
+        let root = scratch("macro-rules-mod-token");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "macro_rules! make {\n    (mod fake) => {\n        #[path = \"evil.inc\"]\n        mod hidden;\n    };\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/evil.inc"),
+            "#![allow(dead_code)]\npub fn hidden() {}\n",
+        )
+        .unwrap();
+        let lints = collect_crate_lints(&root).expect("macro_rules mod token must not skew paths");
+        assert!(
+            lints.iter().any(|key| key.contains("src/evil.inc")),
+            "target must resolve at src/evil.inc: {lints:?}"
+        );
+
+        let scoped = extract_scoped_inner_attrs(
+            "macro_rules! make {\n    (mod fake) => {\n        #![allow(dead_code)]\n    };\n}\n",
+        );
+        assert!(
+            scoped
+                .iter()
+                .all(|(scope, _)| !scope.starts_with("mod fake")),
+            "macro arm brace must not push a mod frame: {scoped:?}"
+        );
+    }
+
+    #[test]
+    fn audit81_nested_cfg_attr_depth_is_bounded() {
+        let mut nested = String::from("path = \"x.inc\"");
+        for _ in 0..(MAX_CFG_ATTR_DEPTH + 3) {
+            nested = format!("cfg_attr(all(), {nested})");
+        }
+        let err = parse_path_attribute(&nested)
+            .expect_err("excessively nested cfg_attr must fail deterministically");
+        assert!(err.contains("nesting depth"), "err: {err}");
+
+        let mut shallow = String::from("path = \"x.inc\"");
+        for _ in 0..4 {
+            shallow = format!("cfg_attr(all(), {shallow})");
+        }
+        let parsed = parse_path_attribute(&shallow).expect("shallow nesting parses");
+        assert_eq!(parsed, vec![("x.inc".to_string(), true)]);
+    }
+
+    #[test]
+    fn audit81_cfg_attr_and_cfg_gated_inline_missing_targets_are_allowed() {
+        let cfg_attr_false = scratch("cfg-attr-false-missing");
+        fs::create_dir_all(cfg_attr_false.join("src")).unwrap();
+        fs::write(
+            cfg_attr_false.join("src/lib.rs"),
+            "#[cfg_attr(any(), path = \"missing.inc\")]\nmod hidden;\n",
+        )
+        .unwrap();
+        collect_crate_lints(&cfg_attr_false)
+            .expect("cfg_attr-wrapped missing path target is conditionally gated");
+
+        let nested_gated = scratch("cfg-gated-inline-missing");
+        fs::create_dir_all(nested_gated.join("src")).unwrap();
+        fs::write(
+            nested_gated.join("src/lib.rs"),
+            "#[cfg(feature = \"never\")]\nmod a {\n    #[path = \"missing.inc\"]\n    mod b;\n}\n",
+        )
+        .unwrap();
+        collect_crate_lints(&nested_gated)
+            .expect("child of cfg-gated inline module inherits gating");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit81_changed_nul_and_protected_readers_reject_symlink_and_fifo() {
+        let root = scratch("paths-special-readers");
+        let target = root.join("changed.real");
+        fs::write(&target, b"src/lib.rs\0").unwrap();
+        let link = root.join("changed.link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let protected = root.join("protected");
+        fs::write(&protected, b"").unwrap();
+        let err = check_paths_stage(&link, &protected)
+            .expect_err("symlinked changed-nul must fail closed");
+        assert!(err.contains("symlink"), "err: {err}");
+
+        let fifo = root.join("protected.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        let started = std::time::Instant::now();
+        let err = check_paths_stage(&target, &fifo)
+            .expect_err("FIFO protected input must fail closed without blocking");
+        assert!(
+            err.contains("not a regular file") || err.contains("open failed"),
+            "err: {err}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "FIFO protected rejection must not block"
+        );
+
+        let protected_link = root.join("protected.link");
+        std::os::unix::fs::symlink(&protected, &protected_link).unwrap();
+        let err = check_paths_stage(&target, &protected_link)
+            .expect_err("symlinked protected input must fail closed");
         assert!(err.contains("symlink"), "err: {err}");
     }
 }

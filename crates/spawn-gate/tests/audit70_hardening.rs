@@ -243,6 +243,53 @@ fn untracked_move_laundering_variants_are_rejected() {
     assert_move_variant_rejected("move-utf16", &|base| {
         vec![("docs/big.rs".to_string(), utf16le_with_bom(base))]
     });
+    assert_move_variant_rejected("move-block-comment", &|base| {
+        let wrapped = format!("/*\n{base}*/\n");
+        vec![("docs/big.rs".to_string(), wrapped.into_bytes())]
+    });
+    assert_move_variant_rejected("move-line-comment", &|base| {
+        let wrapped: String = base.lines().map(|line| format!("// {line}\n")).collect();
+        vec![("docs/big.rs".to_string(), wrapped.into_bytes())]
+    });
+}
+
+#[test]
+fn manifest_symlinked_parent_alias_keeps_base_anchor() {
+    let fx = Repo::new("manifest-symlink-parent");
+    let base_manifest = r#"schema = "spawn.gate.v1"
+pipeline = "profile"
+default_profile = "quick"
+[[stage]]
+id = "quick"
+profiles = ["quick"]
+cmd = ["/bin/true"]
+[[stage]]
+id = "full"
+profiles = ["full"]
+cmd = ["/bin/true"]
+"#;
+    let weaker_manifest =
+        base_manifest.replace("default_profile = \"quick\"", "default_profile = \"full\"");
+    fs::create_dir_all(fx.path("real")).unwrap();
+    fx.write("real/gate.toml", base_manifest);
+    fx.commit("base");
+    fx.write("real/gate.toml", &weaker_manifest);
+    fx.commit("feat: change default profile");
+    std::os::unix::fs::symlink("real", fx.path("alias")).unwrap();
+
+    let out = fx.run_verify("HEAD~1", &["--manifest", "alias/gate.toml"]);
+    assert_eq!(
+        exit_code(&out),
+        1,
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("base-anchored stage contract violation"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("default_profile"), "stderr: {stderr}");
 }
 
 #[test]

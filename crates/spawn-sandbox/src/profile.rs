@@ -950,6 +950,7 @@ const SECRET_STORE_COMPONENTS: &[&str] = &[
     ".1password",
     ".claude",
     ".codex",
+    ".pip",
     "keyrings",
     "gnupg",
 ];
@@ -976,6 +977,8 @@ const SECRET_ENTRY_NAMES: &[&str] = &[
     ".vault-token",
     ".s3cfg",
     ".my.cnf",
+    ".mylogin.cnf",
+    ".rclone.conf",
     ".boto",
     "credentials",
     "credentials.toml",
@@ -1007,7 +1010,7 @@ fn invalid_path(path: &Path, reason: impl std::fmt::Display) -> SandboxError {
     }
 }
 
-/// Scan state for the explicit `.cargo` exception inside [`secret_entry_hit_with_cargo`].
+/// Scan state for the explicit `.cargo` exception inside [`secret_entry_hit_with_roots`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CargoScan {
     /// The `.cargo` component was the most recent normal component; the next
@@ -1050,6 +1053,14 @@ struct CredentialEnvRoots {
     cloudsdk_config: Vec<PathBuf>,
     /// Lexical and canonicalized spellings of `AZURE_CONFIG_DIR`.
     azure_config_dir: Vec<PathBuf>,
+    /// Environment-selected credential file/directory overrides (for example
+    /// `RCLONE_CONFIG`, `AWS_SHARED_CREDENTIALS_FILE`, or the colon-separated
+    /// `KUBECONFIG` list), paired with the variable name used in diagnostics.
+    env_credential_paths: Vec<(&'static str, Vec<PathBuf>)>,
+    /// Lexical and canonicalized spellings of every known credential child
+    /// directory under `XDG_CONFIG_HOME` / `~/.config` (`gh`, `gcloud`, `hub`,
+    /// `rclone`, `pip`, `doctl`, `heroku`), paired with the denied label.
+    config_credential_roots: Vec<(PathBuf, &'static str)>,
     /// Lexical and canonicalized spellings of the default `~/.config` root
     /// (matched only for known credential subdirectories such as `gh`).
     default_config_home: Vec<PathBuf>,
@@ -1058,6 +1069,29 @@ struct CredentialEnvRoots {
     /// the denied component label.
     default_home_roots: Vec<(PathBuf, &'static str)>,
 }
+
+/// Known credential child directories under an XDG/default config root:
+/// `(child name, XDG_CONFIG_HOME label, .config label)`.
+const CONFIG_CREDENTIAL_CHILDREN: &[(&str, &str, &str)] = &[
+    ("gh", "XDG_CONFIG_HOME/gh", ".config/gh"),
+    ("gcloud", "XDG_CONFIG_HOME/gcloud", ".config/gcloud"),
+    ("hub", "XDG_CONFIG_HOME/hub", ".config/hub"),
+    ("rclone", "XDG_CONFIG_HOME/rclone", ".config/rclone"),
+    ("pip", "XDG_CONFIG_HOME/pip", ".config/pip"),
+    ("doctl", "XDG_CONFIG_HOME/doctl", ".config/doctl"),
+    ("heroku", "XDG_CONFIG_HOME/heroku", ".config/heroku"),
+];
+
+/// Single-path credential environment overrides (files or directories).
+const CREDENTIAL_ENV_PATH_VARS: &[&str] = &[
+    "RCLONE_CONFIG",
+    "PIP_CONFIG_FILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_CONFIG_FILE",
+    "DOCKER_CONFIG",
+    "BOTO_CONFIG",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+];
 
 fn lexical_normalize_absolute(path: &Path) -> Option<PathBuf> {
     if path.as_os_str().is_empty() {
@@ -1121,10 +1155,41 @@ fn env_root_spellings_from(raw: Option<&std::ffi::OsStr>, cwd: &Path) -> Vec<Pat
     spellings
 }
 
-fn normalized_env_paths(name: &str) -> Vec<PathBuf> {
-    let raw = std::env::var_os(name);
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    env_root_spellings_from(raw.as_deref(), &cwd)
+/// Split a colon/path-list environment value (`KUBECONFIG`) into normalized
+/// path spellings.
+fn env_list_spellings_from(raw: Option<&std::ffi::OsStr>, cwd: &Path) -> Vec<PathBuf> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    let mut spellings = Vec::new();
+    for part in std::env::split_paths(raw) {
+        for spelling in env_root_spellings_from(Some(part.as_os_str()), cwd) {
+            if !spellings.iter().any(|existing| existing == &spelling) {
+                spellings.push(spelling);
+            }
+        }
+    }
+    spellings
+}
+
+fn add_config_credential_children(
+    config_roots: &[PathBuf],
+    env_root: bool,
+    out: &mut Vec<(PathBuf, &'static str)>,
+) {
+    for root in config_roots {
+        for (child, env_label, default_label) in CONFIG_CREDENTIAL_CHILDREN {
+            let path = root.join(child);
+            let mut spellings = Vec::new();
+            push_spelling(&mut spellings, &path);
+            let label = if env_root { *env_label } else { *default_label };
+            for spelling in spellings {
+                if !out.iter().any(|(existing, _)| existing == &spelling) {
+                    out.push((spelling, label));
+                }
+            }
+        }
+    }
 }
 
 fn default_home_credential_parts(home: &Path) -> (Vec<PathBuf>, Vec<(PathBuf, &'static str)>) {
@@ -1144,27 +1209,85 @@ fn default_home_credential_parts(home: &Path) -> (Vec<PathBuf>, Vec<(PathBuf, &'
             }
         }
     }
+    // Canonical spellings of every known credential child directory under
+    // `~/.config`: a symlinked child (`~/.config/gh -> /srv/ghcfg`) exposes
+    // its real target and must stay denied.
+    for (child, _, default_label) in CONFIG_CREDENTIAL_CHILDREN {
+        let path = home.join(".config").join(child);
+        let mut spellings = Vec::new();
+        push_spelling(&mut spellings, &path);
+        for spelling in spellings {
+            if !roots.iter().any(|(existing, _)| existing == &spelling) {
+                roots.push((spelling, default_label));
+            }
+        }
+    }
     (config_home, roots)
 }
 
 impl CredentialEnvRoots {
-    fn from_env() -> Self {
+    fn from_env_for_home(home: &Path) -> Self {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+        Self::from_env_lookup(Some(home), false, &|name| std::env::var_os(name), &cwd)
+    }
+
+    fn from_env_without_home() -> Self {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+        Self::from_env_lookup(None, false, &|name| std::env::var_os(name), &cwd)
+    }
+
+    fn from_env_lookup(
+        home: Option<&Path>,
+        include_process_home: bool,
+        env_get: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+        cwd: &Path,
+    ) -> Self {
+        let env_paths = |name: &str| -> Vec<PathBuf> {
+            let raw = env_get(name);
+            env_root_spellings_from(raw.as_deref(), cwd)
+        };
         let mut roots = Self {
-            xdg_config_home: normalized_env_paths("XDG_CONFIG_HOME"),
-            gh_config_dir: normalized_env_paths("GH_CONFIG_DIR"),
-            cloudsdk_config: normalized_env_paths("CLOUDSDK_CONFIG"),
-            azure_config_dir: normalized_env_paths("AZURE_CONFIG_DIR"),
+            xdg_config_home: env_paths("XDG_CONFIG_HOME"),
+            gh_config_dir: env_paths("GH_CONFIG_DIR"),
+            cloudsdk_config: env_paths("CLOUDSDK_CONFIG"),
+            azure_config_dir: env_paths("AZURE_CONFIG_DIR"),
+            env_credential_paths: Vec::new(),
+            config_credential_roots: Vec::new(),
             default_config_home: Vec::new(),
             default_home_roots: Vec::new(),
         };
-        if let Some(home_raw) = std::env::var_os("HOME")
-            && !home_raw.is_empty()
-            && let Ok(cwd) = std::env::current_dir()
-            && let Some(home) = env_root_spellings_from(Some(&home_raw), &cwd)
-                .into_iter()
-                .next()
-        {
+        for name in CREDENTIAL_ENV_PATH_VARS {
+            let paths = env_paths(name);
+            if !paths.is_empty() {
+                roots.env_credential_paths.push((name, paths));
+            }
+        }
+        let kubecfg_raw = env_get("KUBECONFIG");
+        let kubecfg = env_list_spellings_from(kubecfg_raw.as_deref(), cwd);
+        if !kubecfg.is_empty() {
+            roots.env_credential_paths.push(("KUBECONFIG", kubecfg));
+        }
+        add_config_credential_children(
+            &roots.xdg_config_home,
+            true,
+            &mut roots.config_credential_roots,
+        );
+        let effective_home = if let Some(home) = home {
+            lexical_normalize_absolute(home).or_else(|| Some(home.to_path_buf()))
+        } else if include_process_home {
+            env_get("HOME")
+                .filter(|raw| !raw.is_empty())
+                .and_then(|raw| {
+                    env_root_spellings_from(Some(raw.as_os_str()), cwd)
+                        .into_iter()
+                        .next()
+                })
+        } else {
+            None
+        };
+        if let Some(home) = effective_home {
             let (config_home, home_roots) = default_home_credential_parts(&home);
+            add_config_credential_children(&config_home, false, &mut roots.config_credential_roots);
             roots.default_config_home = config_home;
             roots.default_home_roots = home_roots;
         }
@@ -1186,8 +1309,18 @@ impl CredentialEnvRoots {
         if at_or_under(&self.azure_config_dir, path) {
             return Some("AZURE_CONFIG_DIR");
         }
+        for (label, roots) in &self.env_credential_paths {
+            if at_or_under(roots, path) {
+                return Some(label);
+            }
+        }
         if let Some(label) = xdg_config_child_hit(&self.xdg_config_home, path, true) {
             return Some(label);
+        }
+        for (root, label) in &self.config_credential_roots {
+            if path == root || path.starts_with(root) {
+                return Some(label);
+            }
         }
         if let Some(label) = xdg_config_child_hit(&self.default_config_home, path, false) {
             return Some(label);
@@ -1212,33 +1345,31 @@ fn xdg_config_child_hit(roots: &[PathBuf], path: &Path, env_root: bool) -> Optio
         let Some(std::path::Component::Normal(first)) = relative.components().next() else {
             continue;
         };
-        let label = match (first.to_string_lossy().as_ref(), env_root) {
-            ("gh", true) => Some("XDG_CONFIG_HOME/gh"),
-            ("gcloud", true) => Some("XDG_CONFIG_HOME/gcloud"),
-            ("hub", true) => Some("XDG_CONFIG_HOME/hub"),
-            ("rclone", true) => Some("XDG_CONFIG_HOME/rclone"),
-            ("pip", true) => Some("XDG_CONFIG_HOME/pip"),
-            ("doctl", true) => Some("XDG_CONFIG_HOME/doctl"),
-            ("heroku", true) => Some("XDG_CONFIG_HOME/heroku"),
-            ("gh", false) => Some(".config/gh"),
-            ("gcloud", false) => Some(".config/gcloud"),
-            ("hub", false) => Some(".config/hub"),
-            ("rclone", false) => Some(".config/rclone"),
-            ("pip", false) => Some(".config/pip"),
-            ("doctl", false) => Some(".config/doctl"),
-            ("heroku", false) => Some(".config/heroku"),
-            _ => None,
-        };
-        if let Some(label) = label {
-            return Some(label);
+        let first = first.to_string_lossy();
+        if let Some((_, env_label, default_label)) = CONFIG_CREDENTIAL_CHILDREN
+            .iter()
+            .find(|(child, _, _)| *child == first.as_ref())
+        {
+            return Some(if env_root { env_label } else { default_label });
         }
     }
     None
 }
 
-fn secret_entry_hit_with_cargo(path: &Path, allow_cargo_registry: bool) -> Option<&'static str> {
-    let env_roots = CredentialEnvRoots::from_env();
-    secret_entry_hit_with_roots(path, allow_cargo_registry, &env_roots)
+fn secret_entry_component_label(name: &str) -> Option<&'static str> {
+    if let Some(label) = SECRET_STORE_COMPONENTS
+        .iter()
+        .chain(SECRET_ENTRY_NAMES.iter())
+        .find(|denied| name == **denied)
+    {
+        return Some(*label);
+    }
+    // `id_*_sk_rk*`: any security-key resident key file (with optional
+    // suffix, e.g. `.pub` or a custom label) is secret material.
+    if name.starts_with("id_") && name.contains("_sk_rk") {
+        return Some("id_*_sk_rk*");
+    }
+    None
 }
 
 fn secret_entry_hit_with_roots(
@@ -1289,12 +1420,8 @@ fn secret_entry_hit_with_roots(
             cargo = Some(CargoScan::AtRoot);
             continue;
         }
-        if let Some(denied) = SECRET_STORE_COMPONENTS
-            .iter()
-            .chain(SECRET_ENTRY_NAMES.iter())
-            .find(|denied| name.as_ref() == **denied)
-        {
-            return Some(*denied);
+        if let Some(denied) = secret_entry_component_label(name.as_ref()) {
+            return Some(denied);
         }
     }
     // The path ends at the `.cargo` component itself.
@@ -1313,8 +1440,48 @@ fn secret_entry_hit_with_roots(
 pub(crate) fn gate_credential_name_hit(
     path: &Path,
     allow_cargo_exception: bool,
+    host_home: Option<&Path>,
 ) -> Option<&'static str> {
-    secret_entry_hit_with_cargo(path, allow_cargo_exception)
+    let env_roots = credential_env_roots_for_home(host_home);
+    secret_entry_hit_with_roots(path, allow_cargo_exception, &env_roots)
+}
+
+/// Build the credential environment roots for an explicit validated host home
+/// (never reading the process `$HOME` when a caller supplied one; `None`
+/// consults only environment-selected credential overrides).
+fn credential_env_roots_for_home(host_home: Option<&Path>) -> CredentialEnvRoots {
+    match host_home {
+        Some(home) => CredentialEnvRoots::from_env_for_home(home),
+        None => CredentialEnvRoots::from_env_without_home(),
+    }
+}
+
+/// Return the validated host-home shield destination from ordered Tmpfs
+/// shield roots (runtime roots filtered out), used to recover the explicit
+/// home for launch-time credential rescans of serialized plan records.
+pub(crate) fn host_home_from_shield_roots(shield_roots: &[PathBuf]) -> Option<PathBuf> {
+    shield_roots
+        .iter()
+        .find(|root| !is_runtime_shield_path(root) && root.as_path() != Path::new("/"))
+        .cloned()
+}
+
+fn is_runtime_shield_path(path: &Path) -> bool {
+    RUNTIME_SOCKET_ROOTS.iter().any(|root| {
+        let lexical = Path::new(root);
+        path == lexical || std::fs::canonicalize(lexical).is_ok_and(|canonical| path == canonical)
+    })
+}
+
+/// Recover the validated host-home shield destination from a gate profile's
+/// ordered Tmpfs mounts (the first non-runtime, non-root Tmpfs destination).
+pub(crate) fn gate_profile_host_home(profile: &SandboxProfile) -> Option<PathBuf> {
+    profile.mounts.iter().find_map(|mount| match mount {
+        MountSpec::Tmpfs { dst, .. } => normalize_abs_path(dst)
+            .ok()
+            .filter(|path| !is_runtime_shield_path(path) && path.as_path() != Path::new("/")),
+        _ => None,
+    })
 }
 
 /// `candidate` is the shield root itself or an ancestor of `host_home`
@@ -1795,8 +1962,15 @@ fn validate_host_mapped_path(
     role: &str,
     allow_cargo_exception: bool,
 ) -> Result<PathBuf, SandboxError> {
-    let env_roots = CredentialEnvRoots::from_env();
-    validate_host_mapped_path_with_roots(path, host_home, role, allow_cargo_exception, &env_roots)
+    let normalized_home = normalize_abs_path(host_home)?;
+    let env_roots = CredentialEnvRoots::from_env_for_home(&normalized_home);
+    validate_host_mapped_path_with_roots(
+        path,
+        &normalized_home,
+        role,
+        allow_cargo_exception,
+        &env_roots,
+    )
 }
 
 fn validate_host_mapped_path_with_roots(
@@ -2038,9 +2212,10 @@ pub(crate) fn audit_gate_bind_source(
     src: &Path,
     dst: &Path,
     shields: &[PathBuf],
+    host_home: Option<&Path>,
     check_cargo_exception: bool,
 ) -> Result<(), SandboxError> {
-    audit_gate_bind_source_with_mode(src, dst, shields, check_cargo_exception, false)
+    audit_gate_bind_source_with_mode(src, dst, shields, host_home, check_cargo_exception, false)
 }
 
 /// Audit a gate bind source, optionally tolerating a dangling symlink for
@@ -2061,6 +2236,7 @@ pub(crate) fn audit_gate_bind_source_with_mode(
     src: &Path,
     dst: &Path,
     shields: &[PathBuf],
+    host_home: Option<&Path>,
     check_cargo_exception: bool,
     is_try: bool,
 ) -> Result<(), SandboxError> {
@@ -2072,7 +2248,7 @@ pub(crate) fn audit_gate_bind_source_with_mode(
     // symlink containment; for a symlink-to-directory this follows the link
     // to the same `target_resolved` used for the tree scan below.
     let approved_root = src_canon.clone();
-    let env_roots = CredentialEnvRoots::from_env();
+    let env_roots = credential_env_roots_for_home(host_home);
 
     for form in [&src_norm, &src_canon] {
         if let Some(denied) = secret_entry_hit_with_roots(form, check_cargo_exception, &env_roots) {
@@ -2231,9 +2407,10 @@ pub(crate) fn rescan_directory_credentials(
     shield_roots: &[PathBuf],
     approved_root: Option<&Path>,
     allow_cargo_exception: bool,
+    host_home: Option<&Path>,
 ) -> Result<(), SandboxError> {
     let roots = gate_audit_protected_roots(shield_roots);
-    let env_roots = CredentialEnvRoots::from_env();
+    let env_roots = credential_env_roots_for_home(host_home);
     if let Some(hit) = scan_tree_for_secret_entries(
         src,
         &roots,
@@ -2617,11 +2794,18 @@ mod r7_profile_tests {
             .expect("create dangling relative symlink");
         let dst = Path::new("/r7-profile-p2-5-try-dst");
 
-        audit_gate_bind_source_with_mode(&link, dst, &[], false, true)
-            .expect("RoBindTry dangling symlink with safe target must be tolerated");
+        audit_gate_bind_source_with_mode(
+            &link,
+            dst,
+            &[],
+            Some(Path::new("/home/owner")),
+            false,
+            true,
+        )
+        .expect("RoBindTry dangling symlink with safe target must be tolerated");
 
         // The strict wrapper (is_try=false) fails closed on the same link.
-        let err = audit_gate_bind_source(&link, dst, &[], false)
+        let err = audit_gate_bind_source(&link, dst, &[], Some(Path::new("/home/owner")), false)
             .expect_err("strict RoBind dangling symlink must be rejected");
         let message = err.to_string();
         assert!(
@@ -2652,8 +2836,15 @@ mod r7_profile_tests {
             .expect("create symlink toward /run");
         let dst = Path::new("/r7-profile-p2-5-run-dst");
 
-        let err = audit_gate_bind_source_with_mode(&link, dst, &[], false, true)
-            .expect_err("RoBindTry dangling link into /run must still be rejected");
+        let err = audit_gate_bind_source_with_mode(
+            &link,
+            dst,
+            &[],
+            Some(Path::new("/home/owner")),
+            false,
+            true,
+        )
+        .expect_err("RoBindTry dangling link into /run must still be rejected");
         let message = err.to_string();
         assert!(
             message.contains("protected root") || message.contains("/run"),
@@ -2677,8 +2868,15 @@ mod r7_profile_tests {
         std::os::unix::fs::symlink(&target, &link).expect("create absolute dangling symlink");
         let dst = Path::new("/r7-profile-p2-5-strict-dst");
 
-        let err = audit_gate_bind_source_with_mode(&link, dst, &[], false, false)
-            .expect_err("strict-mode dangling symlink must fail");
+        let err = audit_gate_bind_source_with_mode(
+            &link,
+            dst,
+            &[],
+            Some(Path::new("/home/owner")),
+            false,
+            false,
+        )
+        .expect_err("strict-mode dangling symlink must fail");
         assert!(
             err.to_string()
                 .contains("cannot follow gate bind symlink target"),
@@ -2686,7 +2884,9 @@ mod r7_profile_tests {
             err
         );
         // The wrapper delegates with is_try=false as well.
-        assert!(audit_gate_bind_source(&link, dst, &[], false).is_err());
+        assert!(
+            audit_gate_bind_source(&link, dst, &[], Some(Path::new("/home/owner")), false).is_err()
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -2851,5 +3051,180 @@ mod audit57_credential_tests {
             "symlinked ~/.aws target must be denied"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod audit81_credential_tests {
+    use std::ffi::{OsStr, OsString};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{
+        CredentialEnvRoots, audit_gate_bind_source_with_mode, env_list_spellings_from,
+        rescan_directory_credentials, secret_entry_hit_with_roots, validate_workspace_path,
+    };
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn scratch(label: &str) -> PathBuf {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "spawn-sandbox-a81-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn audit81_host_home_drives_default_config_child_roots() {
+        let root = scratch("host-home");
+        let home = root.join("home");
+        let target = root.join("ghcfg-real");
+        std::fs::create_dir_all(home.join(".config")).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("hosts.yml"), "github.com: token\n").unwrap();
+        std::os::unix::fs::symlink(&target, home.join(".config/gh")).unwrap();
+
+        let roots =
+            CredentialEnvRoots::from_env_lookup(Some(&home), false, &|_| None, Path::new("/"));
+        assert_eq!(
+            secret_entry_hit_with_roots(&target.join("hosts.yml"), false, &roots),
+            Some(".config/gh"),
+            "canonical target of symlinked ~/.config/gh must be denied"
+        );
+        let roots_public = CredentialEnvRoots::from_env_for_home(&home);
+        assert!(
+            secret_entry_hit_with_roots(&target.join("hosts.yml"), false, &roots_public).is_some(),
+            "from_env_for_home must record the child canonical root"
+        );
+
+        let err = validate_workspace_path(&target, &home)
+            .expect_err("validate_workspace_path must use host_home, not process $HOME");
+        assert!(
+            err.to_string().contains(".config/gh"),
+            "unexpected validation error: {err}"
+        );
+
+        let err = audit_gate_bind_source_with_mode(
+            &target,
+            Path::new("/audit81-dst"),
+            &[],
+            Some(&home),
+            false,
+            false,
+        )
+        .expect_err("audit_gate_bind_source_with_mode must use the supplied host_home");
+        assert!(
+            err.to_string().contains(".config/gh"),
+            "unexpected bind audit error: {err}"
+        );
+
+        let err = rescan_directory_credentials(&target, &[], None, false, Some(&home))
+            .expect_err("rescan_directory_credentials must use the supplied host_home");
+        assert!(
+            err.to_string().contains(".config/gh") || err.to_string().contains("credential"),
+            "unexpected rescan error: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn audit81_xdg_config_children_record_canonical_symlink_targets() {
+        let root = scratch("xdg-child");
+        let xdg = root.join("xdg");
+        let target = root.join("xdg-gh-real");
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("hosts.yml"), "github.com: token\n").unwrap();
+        std::os::unix::fs::symlink(&target, xdg.join("gh")).unwrap();
+
+        let xdg_for_lookup = xdg.clone();
+        let lookup = move |name: &str| -> Option<OsString> {
+            if name == "XDG_CONFIG_HOME" {
+                Some(OsString::from(xdg_for_lookup.as_os_str()))
+            } else {
+                None
+            }
+        };
+        let roots = CredentialEnvRoots::from_env_lookup(None, false, &lookup, Path::new("/"));
+        assert_eq!(
+            secret_entry_hit_with_roots(&target.join("hosts.yml"), false, &roots),
+            Some("XDG_CONFIG_HOME/gh"),
+            "canonical target of symlinked $XDG_CONFIG_HOME/gh must be denied"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn audit81_additional_stores_and_env_overrides_are_denied() {
+        let roots = CredentialEnvRoots::default();
+        let cases: &[(&str, &str)] = &[
+            ("/home/owner/.pip/pip.conf", ".pip"),
+            ("/home/owner/.rclone.conf", ".rclone.conf"),
+            ("/home/owner/.mylogin.cnf", ".mylogin.cnf"),
+            ("/work/id_custom_sk_rk.pub", "id_*_sk_rk*"),
+            ("/work/id_ed25519_sk_rk_extra", "id_*_sk_rk*"),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(
+                secret_entry_hit_with_roots(Path::new(path), true, &roots),
+                Some(*expected),
+                "path {path} must be denied as {expected}"
+            );
+        }
+
+        let lookup = |name: &str| -> Option<OsString> {
+            match name {
+                "RCLONE_CONFIG" => Some(OsString::from("/srv/rclone-data/config.ini")),
+                "PIP_CONFIG_FILE" => Some(OsString::from("/srv/pip-data/cfg.ini")),
+                "AWS_SHARED_CREDENTIALS_FILE" => Some(OsString::from("/srv/aws-shared/creds")),
+                "AWS_CONFIG_FILE" => Some(OsString::from("/srv/aws-cfg/config")),
+                "KUBECONFIG" => Some(OsString::from("/srv/kube-a.yml:/srv/kube-b.yml")),
+                "DOCKER_CONFIG" => Some(OsString::from("/srv/docker-data")),
+                "BOTO_CONFIG" => Some(OsString::from("/srv/boto-data/cfg")),
+                "GOOGLE_APPLICATION_CREDENTIALS" => Some(OsString::from("/srv/gcp-data/key.json")),
+                _ => None,
+            }
+        };
+        let env_roots = CredentialEnvRoots::from_env_lookup(
+            Some(Path::new("/home/owner")),
+            false,
+            &lookup,
+            Path::new("/"),
+        );
+        let env_cases: &[(&str, &str)] = &[
+            ("/srv/rclone-data/config.ini", "RCLONE_CONFIG"),
+            ("/srv/pip-data/cfg.ini", "PIP_CONFIG_FILE"),
+            ("/srv/aws-shared/creds", "AWS_SHARED_CREDENTIALS_FILE"),
+            ("/srv/aws-cfg/config", "AWS_CONFIG_FILE"),
+            ("/srv/kube-a.yml", "KUBECONFIG"),
+            ("/srv/kube-b.yml", "KUBECONFIG"),
+            ("/srv/docker-data/config.json", "DOCKER_CONFIG"),
+            ("/srv/boto-data/cfg", "BOTO_CONFIG"),
+            ("/srv/gcp-data/key.json", "GOOGLE_APPLICATION_CREDENTIALS"),
+        ];
+        for (path, expected) in env_cases {
+            assert_eq!(
+                secret_entry_hit_with_roots(Path::new(path), false, &env_roots),
+                Some(*expected),
+                "env override path {path} must be denied as {expected}"
+            );
+        }
+        assert_eq!(
+            secret_entry_hit_with_roots(Path::new("/srv/unrelated/file"), false, &env_roots),
+            None,
+            "unrelated env paths must stay allowed"
+        );
+
+        let spellings = env_list_spellings_from(
+            Some(OsStr::new("relative-kube:/abs-kube")),
+            Path::new("/work"),
+        );
+        assert!(spellings.contains(&PathBuf::from("/work/relative-kube")));
+        assert!(spellings.contains(&PathBuf::from("/abs-kube")));
     }
 }

@@ -1359,144 +1359,31 @@ fn decode_similarity_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(without_bom).into_owned()
 }
 
-fn skip_similarity_string(bytes: &[u8], quote: usize) -> usize {
-    let mut pos = quote + 1;
-    while pos < bytes.len() {
-        match bytes[pos] {
-            b'\\' => pos = pos.saturating_add(2),
-            b'"' => return pos + 1,
-            _ => pos += 1,
-        }
-    }
-    pos
-}
-
-fn similarity_raw_string_end(bytes: &[u8], r_pos: usize) -> Option<usize> {
-    let mut pos = r_pos + 1;
-    let mut hashes = 0usize;
-    while pos < bytes.len() && bytes[pos] == b'#' {
-        hashes += 1;
-        pos += 1;
-    }
-    if pos >= bytes.len() || bytes[pos] != b'"' {
-        return None;
-    }
-    pos += 1;
-    while pos < bytes.len() {
-        if bytes[pos] == b'"' {
-            let mut probe = pos + 1;
-            let mut counted = 0usize;
-            while probe < bytes.len() && bytes[probe] == b'#' && counted < hashes {
-                counted += 1;
-                probe += 1;
-            }
-            if counted == hashes {
-                return Some(probe);
-            }
-            pos = probe;
-        } else {
-            pos += 1;
-        }
-    }
-    Some(bytes.len())
-}
-
-/// Scan one normalized line for code bytes while updating the persistent
-/// block-comment depth. Returns false when the line is blank or contains only
-/// Rust comments (`//` / nested `/* */`), so comment-only padding lines are
-/// dropped before hashing.
-fn line_has_code(line: &str, block_depth: &mut usize) -> bool {
-    let bytes = line.as_bytes();
-    let n = bytes.len();
-    let mut pos = 0usize;
-    let mut saw_code = false;
-    while pos < n {
-        if *block_depth > 0 {
-            if pos + 1 < n && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
-                *block_depth += 1;
-                pos += 2;
-            } else if pos + 1 < n && bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
-                *block_depth -= 1;
-                pos += 2;
-            } else {
-                pos += 1;
-            }
-            continue;
-        }
-        if matches!(bytes[pos], b' ' | b'\t' | b'\r' | 0x0B | 0x0C) {
-            pos += 1;
-            continue;
-        }
-        if pos + 1 < n && bytes[pos] == b'/' && bytes[pos + 1] == b'/' {
-            break;
-        }
-        if pos + 1 < n && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
-            *block_depth = 1;
-            pos += 2;
-            continue;
-        }
-        saw_code = true;
-        if bytes[pos] == b'"' {
-            pos = skip_similarity_string(bytes, pos);
-            continue;
-        }
-        if bytes[pos] == b'b' && pos + 1 < n && bytes[pos + 1] == b'"' {
-            pos = skip_similarity_string(bytes, pos + 1);
-            continue;
-        }
-        if bytes[pos] == b'r'
-            && let Some(end) = similarity_raw_string_end(bytes, pos)
-        {
-            pos = end;
-            continue;
-        }
-        if bytes[pos] == b'b'
-            && pos + 1 < n
-            && bytes[pos + 1] == b'r'
-            && let Some(end) = similarity_raw_string_end(bytes, pos + 1)
-        {
-            pos = end;
-            continue;
-        }
-        if bytes[pos] == b'\'' {
-            if pos + 2 < n && bytes[pos + 1] != b'\\' && bytes[pos + 2] == b'\'' {
-                pos += 3;
-                continue;
-            }
-            if pos + 1 < n && bytes[pos + 1] == b'\\' {
-                let mut probe = pos + 2;
-                while probe < n && probe < pos + 12 && bytes[probe] != b'\'' {
-                    probe += 1;
-                }
-                if probe < n && probe < pos + 12 && bytes[probe] == b'\'' {
-                    pos = probe + 1;
-                    continue;
-                }
-            }
-        }
-        pos += 1;
-    }
-    saw_code
-}
-
 /// Normalize `bytes` into a streamed line-hash multiset: decode UTF-8 /
-/// UTF-16 BOM text, strip `\r`, trim whitespace, and drop empty or
-/// comment-only lines. Returns the number of normalized lines retained.
+/// UTF-16 BOM text, strip `\r`, trim whitespace, and hash EVERY non-empty
+/// trimmed line (including comment-only and blank-comment lines, so wrapping
+/// deleted source in `/* ... */` or `// ` cannot hide it from move
+/// similarity). Returns the number of normalized lines retained.
 fn accumulate_normalized_lines(bytes: &[u8], out: &mut NormalizedLineCounts) -> usize {
     let text = decode_similarity_text(bytes);
-    let mut block_depth = 0usize;
     let mut total = 0usize;
     for raw_line in text.split('\n') {
         let line = raw_line.replace('\r', "");
-        if !line_has_code(&line, &mut block_depth) {
-            continue;
-        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         let hash = fnv1a_64(trimmed.as_bytes());
         *out.entry(hash).or_default() += 1;
+        // A line-commented copy (`// <base line>`) still contributes the
+        // hash of its payload so prepending `// ` cannot launder a moved
+        // production line past similarity matching.
+        if let Some(payload) = trimmed.strip_prefix("//") {
+            let payload = payload.trim();
+            if !payload.is_empty() {
+                *out.entry(fnv1a_64(payload.as_bytes())).or_default() += 1;
+            }
+        }
         total += 1;
     }
     total
@@ -1586,19 +1473,22 @@ fn drain_batch_record(reader: &mut impl Read, count: u64) -> Result<(), String> 
 }
 
 /// Stream every deleted production blob through one `git cat-file --batch`
-/// process and build its normalized line-hash multiset. Runtime is O(number
-/// of deleted blobs + total bytes), never O(deleted blobs * untracked files).
+/// process, evaluate `base_lines_covered` against `union_counts` immediately
+/// per blob, drop that blob's line map, and return only the matched OIDs.
+/// Runtime is O(number of deleted blobs + total bytes) and peak memory stays
+/// bounded by one blob's normalized line multiset.
 #[allow(clippy::too_many_lines)]
 fn read_deleted_blob_line_counts(
     workspace: &Path,
     oids: &[String],
-) -> Result<BTreeMap<String, (NormalizedLineCounts, usize)>, String> {
+    union_counts: &NormalizedLineCounts,
+) -> Result<BTreeSet<String>, String> {
     if oids.is_empty() {
-        return Ok(BTreeMap::new());
+        return Ok(BTreeSet::new());
     }
     let sizes = git_cat_file_batch_check_sizes(workspace, oids)?;
     if sizes.is_empty() {
-        return Ok(BTreeMap::new());
+        return Ok(BTreeSet::new());
     }
     let mut child = git_command(workspace, &["cat-file", "--batch"])
         .stdin(Stdio::piped())
@@ -1635,7 +1525,7 @@ fn read_deleted_blob_line_counts(
         buf
     });
     let mut reader = std::io::BufReader::new(stdout);
-    let mut results: BTreeMap<String, (NormalizedLineCounts, usize)> = BTreeMap::new();
+    let mut matched: BTreeSet<String> = BTreeSet::new();
     let mut read_error: Option<String> = None;
     for oid in &requested {
         let mut header = String::new();
@@ -1677,7 +1567,9 @@ fn read_deleted_blob_line_counts(
         }
         let mut counts = BTreeMap::new();
         let total = accumulate_normalized_lines(&blob, &mut counts);
-        results.insert(oid.clone(), (counts, total));
+        if base_lines_covered(&counts, total, union_counts) {
+            matched.insert(oid.clone());
+        }
     }
     drop(reader);
     if read_error.is_some() {
@@ -1701,7 +1593,7 @@ fn read_deleted_blob_line_counts(
         ));
     }
     writer_result?;
-    Ok(results)
+    Ok(matched)
 }
 
 /// True when at least half of a base file's normalized lines are covered by
@@ -1864,12 +1756,8 @@ fn collect_moved_out_prod_paths(
         }
     }
     if !untracked_union_lines.is_empty() && !deleted_blob_oids.is_empty() {
-        let deleted_line_counts = read_deleted_blob_line_counts(workspace, &deleted_blob_oids)?;
-        for (oid, (base_counts, base_total)) in deleted_line_counts {
-            if base_lines_covered(&base_counts, base_total, &untracked_union_lines) {
-                similar_non_prod_blobs.insert(oid);
-            }
-        }
+        similar_non_prod_blobs =
+            read_deleted_blob_line_counts(workspace, &deleted_blob_oids, &untracked_union_lines)?;
     }
     for (sha, paths) in deleted_by_blob {
         if added_non_prod_blobs.contains(&sha) || similar_non_prod_blobs.contains(&sha) {

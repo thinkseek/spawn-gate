@@ -889,9 +889,9 @@ fn manifest_workspace_rel_path(workspace: &Path, manifest: &Path) -> Option<Stri
         .or_else(|| lexical.strip_prefix(workspace).ok())?;
     let canonical = canonicalize_manifest_lenient(&absolute)?;
     let canonical_rel = canonical.strip_prefix(&workspace_canonical).ok()?;
-    let lexical_components = relative_normal_components(lexical_rel)?;
-    let _canonical_components = relative_normal_components(canonical_rel)?;
-    Some(lexical_components.join("/"))
+    let _lexical_components = relative_normal_components(lexical_rel)?;
+    let canonical_components = relative_normal_components(canonical_rel)?;
+    Some(canonical_components.join("/"))
 }
 
 /// Directly evaluate the effective floor's protected rules plus the

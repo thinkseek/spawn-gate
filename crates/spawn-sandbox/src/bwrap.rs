@@ -1877,6 +1877,7 @@ pub(crate) fn verify_audited_dir(
     dir: &AuditedDir,
     allow_cargo_exception: bool,
 ) -> Result<(), SandboxError> {
+    let host_home = crate::profile::host_home_from_shield_roots(&dir.shield_roots);
     match &dir.kind {
         AuditedSourceKind::Missing => match std::fs::symlink_metadata(&dir.src) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1922,8 +1923,11 @@ pub(crate) fn verify_audited_dir(
                 }
             }
             if dir.is_gate
-                && let Some(secret_name) =
-                    crate::profile::gate_credential_name_hit(&dir.src, allow_cargo_exception)
+                && let Some(secret_name) = crate::profile::gate_credential_name_hit(
+                    &dir.src,
+                    allow_cargo_exception,
+                    host_home.as_deref(),
+                )
             {
                 return Err(SandboxError::BackendValidation(format!(
                     "gate bind source `{}` (destination `{}`) now contains a credential \
@@ -1967,6 +1971,7 @@ pub(crate) fn verify_audited_dir(
                     &dir.shield_roots,
                     dir.approved_root.as_deref(),
                     allow_cargo_exception,
+                    host_home.as_deref(),
                 )?;
             }
             if dir.check_sockets {
@@ -2040,6 +2045,7 @@ pub(crate) fn verify_audited_dir(
                     &dir.shield_roots,
                     dir.approved_root.as_deref().or(Some(&resolved)),
                     allow_cargo_exception,
+                    host_home.as_deref(),
                 )?;
             }
             if dir.check_sockets {
@@ -2109,8 +2115,11 @@ pub(crate) fn verify_audited_dir(
                 }
             }
             if dir.is_gate
-                && let Some(secret_name) =
-                    crate::profile::gate_credential_name_hit(&dir.src, allow_cargo_exception)
+                && let Some(secret_name) = crate::profile::gate_credential_name_hit(
+                    &dir.src,
+                    allow_cargo_exception,
+                    host_home.as_deref(),
+                )
             {
                 return Err(SandboxError::BackendValidation(format!(
                     "gate bind symlink source `{}` (destination `{}`) now matches a credential \
@@ -2240,8 +2249,11 @@ pub(crate) fn verify_audited_dir(
                 }
             }
             if dir.is_gate
-                && let Some(secret_name) =
-                    crate::profile::gate_credential_name_hit(&dir.src, allow_cargo_exception)
+                && let Some(secret_name) = crate::profile::gate_credential_name_hit(
+                    &dir.src,
+                    allow_cargo_exception,
+                    host_home.as_deref(),
+                )
             {
                 return Err(SandboxError::BackendValidation(format!(
                     "gate bind source `{}` (destination `{}`) now matches a credential entry \
@@ -2291,6 +2303,7 @@ pub(crate) fn verify_audited_dir(
                     &dir.shield_roots,
                     dir.approved_root.as_deref(),
                     allow_cargo_exception,
+                    host_home.as_deref(),
                 )?;
             }
             if dir.check_sockets {
@@ -2357,6 +2370,7 @@ fn audit_gate_mount_sources(profile: &SandboxProfile) -> Result<(), SandboxError
     ) {
         return Ok(());
     }
+    let host_home = crate::profile::gate_profile_host_home(profile);
     for (idx, mount) in profile.mounts.iter().enumerate() {
         let (MountSpec::RoBind { src, dst }
         | MountSpec::RoBindTry { src, dst }
@@ -2387,7 +2401,14 @@ fn audit_gate_mount_sources(profile: &SandboxProfile) -> Result<(), SandboxError
         // bind is try-semantics and launch verification re-checks the pin); a
         // strict `RoBind` dangling symlink still fails closed.
         let is_try = matches!(mount, MountSpec::RoBindTry { .. });
-        audit_gate_bind_source_with_mode(src, dst, &shields, allow_cargo_exception, is_try)?;
+        audit_gate_bind_source_with_mode(
+            src,
+            dst,
+            &shields,
+            host_home.as_deref(),
+            allow_cargo_exception,
+            is_try,
+        )?;
     }
     Ok(())
 }
