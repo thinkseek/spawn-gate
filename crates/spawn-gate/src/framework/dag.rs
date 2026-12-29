@@ -726,9 +726,11 @@ fn collect_workspace_files(root: &Path) -> Result<Vec<String>, String> {
 type CachedWorkspaceFileList = Result<Arc<[String]>, String>;
 
 /// Mutable workspace file list + file digest cache state invalidated whenever
-/// a stage with workspace access executes.
+/// a stage with workspace access executes. `generation` guards against
+/// stale-entry insertion when `invalidate()` races with an unlocked scan/hash.
 #[derive(Default)]
 struct WorkspaceFileCacheState {
+    generation: u64,
     file_lists: HashMap<(bool, bool), CachedWorkspaceFileList>,
     file_hashes: HashMap<String, String>,
 }
@@ -753,6 +755,7 @@ impl<'a> WorkspaceFileCache<'a> {
 
     fn invalidate(&self) {
         if let Ok(mut guard) = self.state.lock() {
+            guard.generation = guard.generation.wrapping_add(1);
             guard.file_lists.clear();
             guard.file_hashes.clear();
         }
@@ -772,28 +775,42 @@ impl<'a> WorkspaceFileCache<'a> {
     fn files_for(&self, patterns: &[String]) -> Result<Arc<[String]>, String> {
         let root_canon = self.root_canon()?;
         let key = patterns_need_git_or_root_target(patterns);
-        if let Ok(guard) = self.state.lock()
-            && let Some(cached) = guard.file_lists.get(&key)
-        {
-            return cached.clone();
-        }
+        let captured_generation = match self.state.lock() {
+            Ok(guard) => {
+                if let Some(cached) = guard.file_lists.get(&key) {
+                    return cached.clone();
+                }
+                Some(guard.generation)
+            }
+            Err(_) => None,
+        };
         let computed = collect_workspace_files_with_options(root_canon, key.0, key.1)
             .map(Arc::<[String]>::from);
-        if let Ok(mut guard) = self.state.lock() {
+        if let Some(expected_gen) = captured_generation
+            && let Ok(mut guard) = self.state.lock()
+            && guard.generation == expected_gen
+        {
             guard.file_lists.insert(key, computed.clone());
         }
         computed
     }
 
     fn hash_file(&self, rel: &str) -> Result<String, String> {
-        if let Ok(guard) = self.state.lock()
-            && let Some(cached) = guard.file_hashes.get(rel)
-        {
-            return Ok(cached.clone());
-        }
+        let captured_generation = match self.state.lock() {
+            Ok(guard) => {
+                if let Some(cached) = guard.file_hashes.get(rel) {
+                    return Ok(cached.clone());
+                }
+                Some(guard.generation)
+            }
+            Err(_) => None,
+        };
         let root_canon = self.root_canon()?;
         let digest = sha256_confined_rel(root_canon, rel)?;
-        if let Ok(mut guard) = self.state.lock() {
+        if let Some(expected_gen) = captured_generation
+            && let Ok(mut guard) = self.state.lock()
+            && guard.generation == expected_gen
+        {
             guard.file_hashes.insert(rel.to_string(), digest.clone());
         }
         Ok(digest)
@@ -3402,6 +3419,73 @@ mod audit47_dag_tests {
             .expect("expand nested .git");
         assert_eq!(expanded[0].matches.len(), 1);
         assert_eq!(expanded[0].matches[0].path, "crates/a/.git/HEAD");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit167_p2_1_workspace_file_cache_generation_guards_against_stale_insert() {
+        let dir = audit47_tmp("audit167-p2-1-cache-gen");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/a.rs"), b"v1\n").unwrap();
+
+        let cache = WorkspaceFileCache::new(&dir);
+        let h1 = cache.hash_file("src/a.rs").expect("hash v1");
+        let files1 = cache.files_for(&["src/**".to_string()]).expect("files v1");
+        assert_eq!(files1.as_ref(), &["src/a.rs".to_string()]);
+
+        // Capture generation before invalidation and verify invalidate bumps it
+        // and clears cached entries so subsequent reads see updated state.
+        let gen_before = cache.state.lock().unwrap().generation;
+        fs::write(dir.join("src/a.rs"), b"v2-updated\n").unwrap();
+        fs::write(dir.join("src/b.rs"), b"new\n").unwrap();
+        cache.invalidate();
+        let gen_after = cache.state.lock().unwrap().generation;
+        assert_eq!(gen_after, gen_before.wrapping_add(1));
+
+        // Simulate a stale writer that captured `gen_before` before `invalidate()`
+        // and attempts to insert after `invalidate()`: guard must reject it.
+        {
+            let mut guard = cache.state.lock().unwrap();
+            if guard.generation == gen_before {
+                guard.file_hashes.insert("src/a.rs".to_string(), h1.clone());
+            }
+            assert!(
+                !guard.file_hashes.contains_key("src/a.rs"),
+                "stale generation must not insert old hash"
+            );
+        }
+
+        let h2 = cache.hash_file("src/a.rs").expect("hash v2");
+        assert_ne!(h1, h2, "post-invalidation hash must reflect updated file");
+        let files2 = cache.files_for(&["src/**".to_string()]).expect("files v2");
+        assert_eq!(
+            files2.as_ref(),
+            &["src/a.rs".to_string(), "src/b.rs".to_string()]
+        );
+
+        // Concurrent reader + invalidator stress test: after final write +
+        // invalidate, cache must always serve the latest digest.
+        std::thread::scope(|s| {
+            let cache_ref = &cache;
+            let reader = s.spawn(move || {
+                for _ in 0..32 {
+                    let _ = cache_ref.files_for(&["src/**".to_string()]);
+                    let _ = cache_ref.hash_file("src/a.rs");
+                }
+            });
+            for idx in 0..16 {
+                fs::write(dir.join("src/a.rs"), format!("iter-{idx}\n")).unwrap();
+                cache_ref.invalidate();
+            }
+            reader.join().unwrap();
+        });
+        fs::write(dir.join("src/a.rs"), b"final-version\n").unwrap();
+        cache.invalidate();
+        let h_final = cache.hash_file("src/a.rs").expect("final hash");
+        let h_expected = sha256_confined_rel(&fs::canonicalize(&dir).unwrap(), "src/a.rs")
+            .expect("expected final hash");
+        assert_eq!(h_final, h_expected);
 
         let _ = fs::remove_dir_all(&dir);
     }

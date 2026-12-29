@@ -52,7 +52,7 @@ pub use ir::{
 pub use manifest::{
     DEFAULT_STAGE_TIMEOUT_S, MANIFEST_SCHEMA_V1, ManifestCompileOptions, ManifestError,
     ManifestPolicySnapshot, ManifestStageContract, ManifestTrustMode, compile_manifest,
-    compile_manifest_file, parse_manifest_paired_stage_ids, parse_manifest_policy_snapshot,
+    compile_manifest_file, parse_manifest_policy_snapshot,
     validate_base_anchored_manifest_snapshot, validate_base_anchored_stage_contracts,
 };
 pub use plugin::{
@@ -796,8 +796,15 @@ fn collect_git_changed_paths(
         ));
     }
 
+    let merge_base = ab::resolve_merge_base(workspace, git_base)?;
+    ab::reject_hazardous_candidate_gitattributes(workspace, &merge_base)?;
+
     let fresh_index = ab::ZeroStatIndexGuard::create(workspace)?;
-    let index_env = [("GIT_INDEX_FILE", fresh_index.index_path().as_os_str())];
+    let mut diff_envs: Vec<(&str, &std::ffi::OsStr)> =
+        vec![("GIT_INDEX_FILE", fresh_index.index_path().as_os_str())];
+    if ab::git_supports_attr_source_in(workspace)? {
+        diff_envs.push(("GIT_ATTR_SOURCE", std::ffi::OsStr::new(merge_base.as_str())));
+    }
 
     let range = format!("{git_base}...HEAD");
     let commands: [&[&str]; 3] = [
@@ -815,7 +822,7 @@ fn collect_git_changed_paths(
 
     let mut paths: BTreeSet<String> = BTreeSet::new();
     for argv in commands {
-        let output = ab::git_raw_output_with_env(workspace, argv, &index_env)?;
+        let output = ab::git_raw_output_with_env(workspace, argv, &diff_envs)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(format!(
@@ -832,7 +839,6 @@ fn collect_git_changed_paths(
     // Untracked paths include candidate-`.gitignore`-hidden files and expand
     // embedded nested repository directories into their contained files so a
     // candidate cannot hide production or protected paths in either.
-    let merge_base = ab::resolve_merge_base(workspace, git_base)?;
     let visible_untracked = ab::list_visible_untracked(workspace, &merge_base)?;
     for path in &visible_untracked {
         paths.insert(path.clone());
@@ -2340,7 +2346,8 @@ mod manifest_anchor_tests {
             let repo = root.join("repo");
             fs::create_dir_all(&repo).expect("create fixture repo");
             let fx = Self { root, repo };
-            fx.git(&["init", "-q", "-b", "main"]);
+            fx.git(&["init", "-q"]);
+            fx.git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
             fx.git(&["config", "user.email", "gate-test@example.com"]);
             fx.git(&["config", "user.name", "Gate Test"]);
             fx
@@ -2725,6 +2732,59 @@ cmd = ["/bin/true"]
         assert!(
             paths.iter().any(|p| p == "src/foo.rs"),
             "core.ignoreCase=true must not hide src/foo.rs: {paths:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit167_p1_4_info_attributes_and_worktree_ident_cannot_hide_protected_edits() {
+        let fx = Repo::new("audit167-p1-4-ident");
+        fx.write("src/protected.rs", "// $Id$\npub fn safe() -> i32 { 1 }\n");
+        fx.commit("base");
+
+        // Comments-only `.git/info/attributes` must still be accepted cleanly.
+        fs::create_dir_all(fx.repo.join(".git/info")).unwrap();
+        fs::write(
+            fx.repo.join(".git/info/attributes"),
+            "# default comments only\n\n   # another comment\n",
+        )
+        .unwrap();
+        let (clean_paths, _, _) = super::collect_git_changed_paths(&fx.repo, "HEAD")
+            .expect("comments-only info/attributes must be accepted");
+        assert!(clean_paths.is_empty());
+
+        // Modify protected file with `$Id: <40-hex>$` that `*.rs ident` would
+        // normally clean back to `$Id$` and hide from `git diff`.
+        fx.write(
+            "src/protected.rs",
+            "// $Id: 0123456789abcdef0123456789abcdef01234567$\npub fn safe() -> i32 { 1 }\n",
+        );
+
+        // 1. Active `*.rs ident` in `.git/info/attributes` must fail closed.
+        fs::write(fx.repo.join(".git/info/attributes"), "*.rs ident\n").unwrap();
+        let err_info = super::collect_git_changed_paths(&fx.repo, "HEAD")
+            .expect_err("*.rs ident in .git/info/attributes must fail closed");
+        assert!(err_info.contains("info/attributes"), "err: {err_info}");
+        let err_stats =
+            super::ab::compute_diff_stats(&fx.repo, "HEAD", &super::ab::AbPolicyConfig::default())
+                .expect_err("compute_diff_stats must also reject active .git/info/attributes");
+        assert!(err_stats.contains("info/attributes"), "err: {err_stats}");
+
+        // Clear `.git/info/attributes` and test candidate-added `.gitattributes`
+        // with `*.rs ident` (covers Git < 2.42 where GIT_ATTR_SOURCE is ignored).
+        fs::remove_file(fx.repo.join(".git/info/attributes")).unwrap();
+        fx.write(".gitattributes", "*.rs ident\n");
+        let err_wt = super::collect_git_changed_paths(&fx.repo, "HEAD")
+            .expect_err("candidate-added .gitattributes with ident must fail closed");
+        assert!(err_wt.contains("transform attributes"), "err: {err_wt}");
+
+        // Removing the malicious `.gitattributes` reveals `src/protected.rs`.
+        fs::remove_file(fx.repo.join(".gitattributes")).unwrap();
+        let (paths, _, _) = super::collect_git_changed_paths(&fx.repo, "HEAD")
+            .expect("clean collect_git_changed_paths");
+        assert!(
+            paths.iter().any(|p| p == "src/protected.rs"),
+            "modified src/protected.rs must be reported: {paths:?}"
         );
     }
 }

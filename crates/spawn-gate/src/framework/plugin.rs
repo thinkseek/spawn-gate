@@ -1890,6 +1890,12 @@ impl SubprocessStageExecutor {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
+        // Audit 167 P2-6: re-verify sealed snapshot immediately before spawn
+        // to tighten the TOCTOU window after fd-guard trampoline preparation.
+        if let Some(reference) = &request.pre_spawn_verify {
+            verify_sealed_ref(reference)
+                .map_err(|err| StageExecError::Integrity(err.to_string()))?;
+        }
         let child = command
             .spawn()
             .map_err(|err| StageExecError::Spawn(err.to_string()))?;
@@ -2034,6 +2040,12 @@ impl SubprocessStageExecutor {
         {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
+        }
+        // Audit 167 P2-6: re-verify sealed snapshot after `prepare_launch`
+        // immediately before `spawn` to tighten the mount-verification window.
+        if let Some(reference) = &request.pre_spawn_verify {
+            verify_sealed_ref(reference)
+                .map_err(|err| StageExecError::Integrity(err.to_string()))?;
         }
         let child = command
             .spawn()
