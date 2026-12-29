@@ -451,12 +451,81 @@ fn is_watched_input_name(name: &str) -> bool {
         || Path::new(name).extension().is_some_and(|ext| ext == "rs")
 }
 
+fn load_root_gitignore_patterns(root: &Path) -> Vec<String> {
+    let path = root.join(".gitignore");
+    let Ok(bytes) = read_protocol_file_bounded(&path, ".gitignore") else {
+        return Vec::new();
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    let mut patterns = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
+            continue;
+        }
+        let pattern = normalize_workspace_pattern(line);
+        if !pattern.is_empty() {
+            patterns.push(pattern);
+        }
+    }
+    patterns
+}
+
+fn directory_is_gitignored(rel: &str, patterns: &[String]) -> bool {
+    let comps: Vec<&str> = rel.split('/').filter(|part| !part.is_empty()).collect();
+    patterns.iter().any(|pattern| {
+        if pattern.contains('/') {
+            glob_matches_path(pattern, rel)
+        } else {
+            comps
+                .iter()
+                .any(|component| segment_glob_matches(pattern, component))
+        }
+    })
+}
+
+fn path_has_fixture_component(rel: &str) -> bool {
+    rel.split('/').any(|part| {
+        matches!(
+            part,
+            "fixtures" | "testdata" | "test_data" | "test_fixtures" | "__fixtures__"
+        )
+    })
+}
+
+fn dir_contains_watched_input(path: &Path, depth: usize) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(path) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_watched_input_name(&name) {
+            return true;
+        }
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if meta.file_type().is_dir() && dir_contains_watched_input(&entry.path(), depth - 1) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Return sorted `./relative` paths of watched gate inputs that are symlinks,
-/// plus any directory symlink anywhere in the tree. A directory symlink such
-/// as `src -> real_src` is rejected fail-closed even though its leaf name is
-/// not a watched input name, because the real directory would otherwise be
-/// audited under the wrong module path (`real_src/lib.rs`) while the symlinked
-/// `src` is silently skipped by the no-follow walk.
+/// plus directory symlinks that shadow watched source/package paths. `.git`,
+/// build (`target`), and root-`.gitignore`d directories are skipped by the
+/// walk, and symlinks inside committed fixture-like directories do not reject
+/// unrelated trees unless they use a watched input leaf name. A directory
+/// symlink such as `src -> real_src` (or a symlinked package directory whose
+/// target contains a watched input) is rejected fail-closed because the real
+/// directory would otherwise be audited under the wrong module path while the
+/// symlinked path is silently skipped by the no-follow walk.
 fn watched_symlink_hits(root: &Path) -> Result<Vec<String>, String> {
     let mut hits = Vec::new();
     if !root.exists() {
@@ -468,7 +537,16 @@ fn watched_symlink_hits(root: &Path) -> Result<Vec<String>, String> {
         }
         let stripped = rel.strip_prefix("./").unwrap_or(rel);
         let is_directory_link = fs::metadata(root.join(stripped)).is_ok_and(|meta| meta.is_dir());
-        if is_watched_input_name(name) || is_directory_link {
+        let watches_watched_input_name = is_watched_input_name(name);
+        if watches_watched_input_name {
+            hits.push(rel.to_string());
+            return;
+        }
+        if !is_directory_link || path_has_fixture_component(stripped) {
+            return;
+        }
+        let structural_dir = matches!(name, "src" | "tests" | "examples" | "benches" | "bin");
+        if structural_dir || dir_contains_watched_input(&root.join(stripped), 32) {
             hits.push(rel.to_string());
         }
     })?;
@@ -883,12 +961,13 @@ fn manifest_target_key(pkg_dir: &str, target: &str) -> Option<String> {
     }
 }
 
-/// Crate-root classification inputs: exact manifest-declared target keys plus
-/// the set of package directories (dirs containing a `Cargo.toml`, or the
-/// repository root `""`) used to keep the layout fallback strict.
+/// Crate-root classification inputs: a `crate_root_key -> pkg_dir` map plus
+/// the set of real package directories (validated Cargo packages / workspace
+/// members, and the repository root `""`) used to keep the layout fallback
+/// strict and to seed `CARGO_MANIFEST_DIR` ownership.
 #[derive(Debug, Default)]
 struct CrateLayout {
-    crate_roots: BTreeSet<String>,
+    crate_roots: BTreeMap<String, String>,
     package_dirs: BTreeSet<String>,
 }
 
@@ -922,10 +1001,10 @@ impl CrateLayout {
 /// directory.
 fn is_crate_root_rel(
     rel: &str,
-    crate_roots: &BTreeSet<String>,
+    crate_roots: &BTreeMap<String, String>,
     package_dirs: &BTreeSet<String>,
 ) -> bool {
-    if crate_roots.contains(rel) {
+    if crate_roots.contains_key(rel) {
         return true;
     }
     let stripped = rel.strip_prefix("./").unwrap_or(rel);
@@ -974,23 +1053,273 @@ fn is_crate_root_rel(
     false
 }
 
+fn normalize_workspace_pattern(pattern: &str) -> String {
+    let trimmed = pattern.trim();
+    let trimmed = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    trimmed.trim_matches('/').to_string()
+}
+
+fn segment_glob_matches(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti, mut star, mut matched) = (0usize, 0usize, None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = Some(pi);
+            pi += 1;
+            matched = ti;
+        } else if let Some(star_pos) = star {
+            pi = star_pos + 1;
+            matched += 1;
+            ti = matched;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn glob_segments_match(pat_parts: &[&str], txt_parts: &[&str]) -> bool {
+    match pat_parts.first() {
+        None => txt_parts.is_empty(),
+        Some(&"**") => {
+            glob_segments_match(&pat_parts[1..], txt_parts)
+                || (!txt_parts.is_empty() && glob_segments_match(pat_parts, &txt_parts[1..]))
+        }
+        Some(segment) => {
+            !txt_parts.is_empty()
+                && segment_glob_matches(segment, txt_parts[0])
+                && glob_segments_match(&pat_parts[1..], &txt_parts[1..])
+        }
+    }
+}
+
+fn glob_matches_path(pattern: &str, text: &str) -> bool {
+    let pattern_parts: Vec<&str> = pattern
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    let text_parts: Vec<&str> = text
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    glob_segments_match(&pattern_parts, &text_parts)
+}
+
+fn dir_matches_any_pattern(dir: &str, patterns: &[String]) -> bool {
+    patterns
+        .iter()
+        .any(|pattern| glob_matches_path(pattern, dir))
+}
+
+fn collect_dep_table_paths(deps: &toml::Table, pkg_dir: &str, out: &mut Vec<String>) {
+    for dep in deps.values() {
+        let Some(dep_table) = dep.as_table() else {
+            continue;
+        };
+        let Some(path) = dep_table.get("path").and_then(toml::Value::as_str) else {
+            continue;
+        };
+        if let Some(key) = manifest_target_key(pkg_dir, path) {
+            out.push(key.strip_prefix("./").unwrap_or(&key).to_string());
+        }
+    }
+}
+
+fn dependency_path_targets(table: &toml::Table, pkg_dir: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        if let Some(deps) = table.get(section).and_then(toml::Value::as_table) {
+            collect_dep_table_paths(deps, pkg_dir, &mut out);
+        }
+    }
+    if let Some(targets) = table.get("target").and_then(toml::Value::as_table) {
+        for target in targets.values() {
+            let Some(target_table) = target.as_table() else {
+                continue;
+            };
+            for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                if let Some(deps) = target_table.get(section).and_then(toml::Value::as_table) {
+                    collect_dep_table_paths(deps, pkg_dir, &mut out);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Determine which directories containing a `Cargo.toml` are real Cargo
+/// package owners. A root `[workspace]` manifest restricts nested owners to
+/// its declared members (including glob patterns and workspace excludes) plus
+/// transitive path dependencies; without a root workspace, nested manifests
+/// are accepted only when they declare `[package]` and do not sit inside an
+/// outer package's reserved Cargo source directories (`src`, `tests`,
+/// `examples`, `benches`), which rejects stray decoys such as `src/Cargo.toml`.
+#[allow(clippy::too_many_lines)]
+fn resolve_real_package_dirs(manifest_tables: &BTreeMap<String, toml::Table>) -> BTreeSet<String> {
+    let mut dirs = BTreeSet::new();
+    dirs.insert(String::new());
+    let root_table = manifest_tables.get("");
+    let root_workspace = root_table
+        .and_then(|table| table.get("workspace"))
+        .and_then(toml::Value::as_table);
+    if let Some(workspace) = root_workspace {
+        let excludes: Vec<String> = workspace
+            .get("exclude")
+            .and_then(toml::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(toml::Value::as_str)
+                    .map(normalize_workspace_pattern)
+                    .filter(|pattern| !pattern.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut seed: Vec<String> = Vec::new();
+        if let Some(members) = workspace.get("members").and_then(toml::Value::as_array) {
+            for raw_pattern in members.iter().filter_map(toml::Value::as_str) {
+                let pattern = normalize_workspace_pattern(raw_pattern);
+                if pattern.is_empty() {
+                    continue;
+                }
+                if pattern.contains(['*', '?']) {
+                    for candidate in manifest_tables.keys() {
+                        if !candidate.is_empty()
+                            && glob_matches_path(&pattern, candidate)
+                            && !dir_matches_any_pattern(candidate, &excludes)
+                        {
+                            seed.push(candidate.clone());
+                        }
+                    }
+                } else if manifest_tables.contains_key(&pattern)
+                    && !dir_matches_any_pattern(&pattern, &excludes)
+                {
+                    seed.push(pattern);
+                }
+            }
+        }
+        let mut queue: VecDeque<String> = VecDeque::new();
+        if root_table.is_some_and(|table| table.get("package").is_some()) {
+            queue.push_back(String::new());
+        }
+        for dir in seed {
+            queue.push_back(dir);
+        }
+        let mut processed: BTreeSet<String> = BTreeSet::new();
+        while let Some(pkg_dir) = queue.pop_front() {
+            if !processed.insert(pkg_dir.clone()) {
+                continue;
+            }
+            let Some(table) = manifest_tables.get(&pkg_dir) else {
+                continue;
+            };
+            if pkg_dir.is_empty() && table.get("package").is_none() {
+                // Virtual workspace roots still own root-relative source
+                // fallbacks through the default `""` entry.
+            } else {
+                dirs.insert(pkg_dir.clone());
+            }
+            for dep_dir in dependency_path_targets(table, &pkg_dir) {
+                if dep_dir.is_empty()
+                    || dir_matches_any_pattern(&dep_dir, &excludes)
+                    || !manifest_tables.contains_key(&dep_dir)
+                {
+                    continue;
+                }
+                if !processed.contains(&dep_dir) {
+                    queue.push_back(dep_dir);
+                }
+            }
+        }
+        return dirs;
+    }
+    let mut candidates: Vec<String> = manifest_tables
+        .iter()
+        .filter(|(dir, table)| {
+            !dir.is_empty() && table.get("package").is_some_and(toml::Value::is_table)
+        })
+        .map(|(dir, _)| dir.clone())
+        .collect();
+    candidates.sort_by(|a, b| {
+        a.matches('/')
+            .count()
+            .cmp(&b.matches('/').count())
+            .then_with(|| a.cmp(b))
+    });
+    let mut accepted: Vec<String> = vec![String::new()];
+    for candidate in candidates {
+        let reserved = accepted.iter().any(|ancestor| {
+            let rel = if ancestor.is_empty() {
+                candidate.as_str()
+            } else {
+                let Some(rest) = candidate
+                    .strip_prefix(ancestor.as_str())
+                    .and_then(|rest| rest.strip_prefix('/'))
+                else {
+                    return false;
+                };
+                rest
+            };
+            matches!(
+                rel.split('/').next().unwrap_or(""),
+                "src" | "tests" | "examples" | "benches"
+            )
+        });
+        if reserved {
+            continue;
+        }
+        accepted.push(candidate.clone());
+        dirs.insert(candidate);
+    }
+    dirs
+}
+
 /// Collect every crate-root `.rs` file under `root`: Cargo manifest package
 /// targets (`src/lib.rs`, `src/main.rs`, auto-discovered `src/bin/*.rs`,
 /// `tests/`, `examples/`, `benches/`, plus explicit `[lib]` / `[[bin]]` /
 /// `[[test]]` / `[[example]]` / `[[bench]]` `path` entries) and the layout
-/// fallbacks in [`is_crate_root_rel`].
+/// fallbacks in [`is_crate_root_rel`]. Only real Cargo packages / workspace
+/// members own crate roots, so a stray nested decoy manifest cannot steal
+/// `CARGO_MANIFEST_DIR` ownership from its enclosing package.
+#[allow(clippy::too_many_lines)]
 fn collect_crate_roots(root: &Path) -> Result<CrateLayout, String> {
-    let mut layout = CrateLayout::default();
-    layout.package_dirs.insert(String::new());
+    let mut manifest_tables: BTreeMap<String, toml::Table> = BTreeMap::new();
     for rel in collect_files_named(root, &["Cargo.toml"])? {
         let stripped = rel.strip_prefix("./").unwrap_or(&rel);
         let pkg_dir = stripped
             .strip_suffix("Cargo.toml")
             .unwrap_or(stripped)
             .trim_end_matches('/');
-        layout.package_dirs.insert(pkg_dir.to_string());
+        let full = root.join(stripped);
+        let bytes = read_protocol_file_bounded(&full, "Cargo.toml")?;
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let Ok(toml::Value::Table(table)) = toml::from_str::<toml::Value>(text) else {
+            continue;
+        };
+        manifest_tables.insert(pkg_dir.to_string(), table);
+    }
+    let mut layout = CrateLayout {
+        crate_roots: BTreeMap::new(),
+        package_dirs: resolve_real_package_dirs(&manifest_tables),
+    };
+    let real_dirs: Vec<String> = layout.package_dirs.iter().cloned().collect();
+    for pkg_dir in &real_dirs {
+        let Some(table) = manifest_tables.get(pkg_dir) else {
+            continue;
+        };
         for suffix in ["src/lib.rs", "src/main.rs", "build.rs"] {
-            layout.crate_roots.insert(crate_root_key(pkg_dir, suffix));
+            layout
+                .crate_roots
+                .insert(crate_root_key(pkg_dir, suffix), pkg_dir.clone());
         }
         for dir in ["src/bin", "tests", "examples", "benches"] {
             let dir_rel = crate_root_key(pkg_dir, dir);
@@ -1015,34 +1344,27 @@ fn collect_crate_roots(root: &Path) -> Result<CrateLayout, String> {
                 if ft.is_dir() {
                     let main_rs = entry.path().join("main.rs");
                     if fs::symlink_metadata(&main_rs).is_ok_and(|m| m.file_type().is_file()) {
-                        layout
-                            .crate_roots
-                            .insert(crate_root_key(&dir_rel[2..], &format!("{name}/main.rs")));
+                        layout.crate_roots.insert(
+                            crate_root_key(&dir_rel[2..], &format!("{name}/main.rs")),
+                            pkg_dir.clone(),
+                        );
                     }
                 } else if ft.is_file()
                     && Path::new(&name).extension().is_some_and(|ext| ext == "rs")
                 {
                     layout
                         .crate_roots
-                        .insert(crate_root_key(&dir_rel[2..], &name));
+                        .insert(crate_root_key(&dir_rel[2..], &name), pkg_dir.clone());
                 }
             }
         }
-        let full = root.join(stripped);
-        let bytes = read_protocol_file_bounded(&full, "Cargo.toml")?;
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            continue;
-        };
-        let Ok(toml::Value::Table(table)) = toml::from_str::<toml::Value>(text) else {
-            continue;
-        };
         if let Some(path) = table
             .get("lib")
             .and_then(|lib| lib.get("path"))
             .and_then(toml::Value::as_str)
             && let Some(key) = manifest_target_key(pkg_dir, path)
         {
-            layout.crate_roots.insert(key);
+            layout.crate_roots.insert(key, pkg_dir.clone());
         }
         for target_key in ["bin", "test", "example", "bench"] {
             let Some(entries) = table.get(target_key).and_then(toml::Value::as_array) else {
@@ -1052,7 +1374,7 @@ fn collect_crate_roots(root: &Path) -> Result<CrateLayout, String> {
                 if let Some(path) = entry.get("path").and_then(toml::Value::as_str)
                     && let Some(key) = manifest_target_key(pkg_dir, path)
                 {
-                    layout.crate_roots.insert(key);
+                    layout.crate_roots.insert(key, pkg_dir.clone());
                 }
             }
         }
@@ -1061,19 +1383,25 @@ fn collect_crate_roots(root: &Path) -> Result<CrateLayout, String> {
 }
 
 /// Record an explicit `#[path]` / `include!` target as path-or-include origin
-/// without ever overwriting a default-mod-resolution origin, and enqueue the
-/// newly discovered / origin-changed `(rel, origin)` pair.
+/// without ever overwriting a default-mod-resolution origin, carrying the
+/// declaring package's `manifest_dir` (so `env!("CARGO_MANIFEST_DIR")` inside
+/// cross-package `include!` targets resolves against the owning crate), and
+/// enqueue the newly discovered / state-changed `(rel, origin, manifest_dir)`
+/// state.
+type SourceOriginStates = BTreeSet<(SourceOrigin, String)>;
+
 fn mark_explicit_target(
     root: &Path,
     target_rel: &str,
-    origins: &mut BTreeMap<String, BTreeSet<SourceOrigin>>,
+    manifest_dir: &str,
+    origins: &mut BTreeMap<String, SourceOriginStates>,
     known: &mut BTreeMap<String, String>,
-    queue: &mut VecDeque<(String, SourceOrigin)>,
+    queue: &mut VecDeque<(String, SourceOrigin, String)>,
 ) {
     let mut enqueue = origins
         .entry(target_rel.to_string())
         .or_default()
-        .insert(SourceOrigin::PathAttrOrInclude);
+        .insert((SourceOrigin::PathAttrOrInclude, manifest_dir.to_string()));
     if !known.contains_key(target_rel)
         && let Ok(Some(content)) = read_path_module_target(root, target_rel)
     {
@@ -1081,34 +1409,44 @@ fn mark_explicit_target(
         enqueue = true;
     }
     if enqueue {
-        queue.push_back((target_rel.to_string(), SourceOrigin::PathAttrOrInclude));
+        queue.push_back((
+            target_rel.to_string(),
+            SourceOrigin::PathAttrOrInclude,
+            manifest_dir.to_string(),
+        ));
     }
 }
 
 /// Incremental fixed-point prepass that determines every origin (default
-/// module resolution and/or explicit `#[path]`/`include!`) through which each
-/// source file is reached. The main walk still enforces all missing-target/
-/// symlink/cfg-gating errors; this pass only classifies origins and uses a
-/// worklist of newly discovered / origin-changed `(rel, origin)` pairs.
+/// module resolution and/or explicit `#[path]`/`include!`) and owning
+/// `CARGO_MANIFEST_DIR` package directory through which each source file is
+/// reached. The main walk still enforces all missing-target/symlink/
+/// cfg-gating errors; this pass only classifies states and uses a worklist of
+/// newly discovered / state-changed `(rel, origin, manifest_dir)` entries.
 fn prepass_source_origins(
     root: &Path,
     initial: &[(String, String)],
     layout: &CrateLayout,
-) -> BTreeMap<String, BTreeSet<SourceOrigin>> {
-    let mut origins: BTreeMap<String, BTreeSet<SourceOrigin>> = BTreeMap::new();
+) -> BTreeMap<String, SourceOriginStates> {
+    let mut origins: BTreeMap<String, SourceOriginStates> = BTreeMap::new();
     let mut known: BTreeMap<String, String> = BTreeMap::new();
-    let mut queue: VecDeque<(String, SourceOrigin)> = VecDeque::new();
+    let mut queue: VecDeque<(String, SourceOrigin, String)> = VecDeque::new();
     for (rel, content) in initial {
+        let manifest_dir = layout.manifest_dir_for(rel);
         origins
             .entry(rel.clone())
             .or_default()
-            .insert(SourceOrigin::DefaultModResolution);
+            .insert((SourceOrigin::DefaultModResolution, manifest_dir.clone()));
         known.insert(rel.clone(), content.clone());
-        queue.push_back((rel.clone(), SourceOrigin::DefaultModResolution));
+        queue.push_back((
+            rel.clone(),
+            SourceOrigin::DefaultModResolution,
+            manifest_dir,
+        ));
     }
-    let mut processed: BTreeSet<(String, SourceOrigin)> = BTreeSet::new();
-    while let Some((rel, origin)) = queue.pop_front() {
-        if !processed.insert((rel.clone(), origin)) {
+    let mut processed: BTreeSet<(String, SourceOrigin, String)> = BTreeSet::new();
+    while let Some((rel, origin, manifest_dir)) = queue.pop_front() {
+        if !processed.insert((rel.clone(), origin, manifest_dir.clone())) {
             continue;
         }
         let Some(content) = known.get(&rel).cloned() else {
@@ -1124,6 +1462,7 @@ fn prepass_source_origins(
                         mark_explicit_target(
                             root,
                             &target_rel,
+                            &manifest_dir,
                             &mut origins,
                             &mut known,
                             &mut queue,
@@ -1132,10 +1471,48 @@ fn prepass_source_origins(
                 }
             }
         }
-        if let Ok(includes) = extract_include_targets(&content, &layout.manifest_dir_for(&rel)) {
+        if let Ok(includes) = extract_include_targets(&content, &manifest_dir) {
             for include in includes {
-                if let Ok(target_rel) = resolve_include_target(&rel, &include) {
-                    mark_explicit_target(root, &target_rel, &mut origins, &mut known, &mut queue);
+                if let Ok(target_rel) = resolve_include_target(&rel, &include.argument) {
+                    mark_explicit_target(
+                        root,
+                        &target_rel,
+                        &manifest_dir,
+                        &mut origins,
+                        &mut known,
+                        &mut queue,
+                    );
+                }
+            }
+        }
+        if let Ok(plain_targets) = extract_default_mod_targets(&content) {
+            for target in plain_targets {
+                if let Ok(target_rels) = resolve_default_mod_targets(&rel, &target, origin, is_root)
+                {
+                    for target_rel in target_rels {
+                        let newly_loaded = if known.contains_key(&target_rel) {
+                            false
+                        } else {
+                            match read_path_module_target(root, &target_rel) {
+                                Ok(Some(target_content)) => {
+                                    known.insert(target_rel.clone(), target_content);
+                                    true
+                                }
+                                _ => continue,
+                            }
+                        };
+                        let inserted = origins
+                            .entry(target_rel.clone())
+                            .or_default()
+                            .insert((SourceOrigin::DefaultModResolution, manifest_dir.clone()));
+                        if inserted || newly_loaded {
+                            queue.push_back((
+                                target_rel,
+                                SourceOrigin::DefaultModResolution,
+                                manifest_dir.clone(),
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -1151,10 +1528,10 @@ fn prepass_source_origins(
 #[allow(clippy::too_many_lines)]
 fn collect_crate_lints(root: &Path) -> Result<BTreeSet<String>, String> {
     let mut set = BTreeSet::new();
-    let mut visited: BTreeSet<(String, SourceOrigin)> = BTreeSet::new();
+    let mut visited: BTreeSet<(String, SourceOrigin, String)> = BTreeSet::new();
     let mut linted: BTreeSet<String> = BTreeSet::new();
     let mut contents: BTreeMap<String, String> = BTreeMap::new();
-    let mut queue: VecDeque<(String, SourceOrigin)> = VecDeque::new();
+    let mut queue: VecDeque<(String, SourceOrigin, String)> = VecDeque::new();
     let layout = collect_crate_roots(root)?;
     let mut initial: Vec<(String, String)> = Vec::new();
     for rel in collect_rs_files(root)? {
@@ -1164,20 +1541,25 @@ fn collect_crate_lints(root: &Path) -> Result<BTreeSet<String>, String> {
     }
     let origins = prepass_source_origins(root, &initial, &layout);
     for (rel, content) in initial {
-        let rel_origins: Vec<SourceOrigin> = origins
+        let rel_states: Vec<(SourceOrigin, String)> = origins
             .get(&rel)
             .cloned()
-            .unwrap_or_else(|| BTreeSet::from([SourceOrigin::DefaultModResolution]))
+            .unwrap_or_else(|| {
+                BTreeSet::from([(
+                    SourceOrigin::DefaultModResolution,
+                    layout.manifest_dir_for(&rel),
+                )])
+            })
             .into_iter()
             .collect();
         contents.insert(rel.clone(), content);
-        for origin in rel_origins {
-            if visited.insert((rel.clone(), origin)) {
-                queue.push_back((rel.clone(), origin));
+        for (origin, manifest_dir) in rel_states {
+            if visited.insert((rel.clone(), origin, manifest_dir.clone())) {
+                queue.push_back((rel.clone(), origin, manifest_dir));
             }
         }
     }
-    while let Some((rel, origin)) = queue.pop_front() {
+    while let Some((rel, origin, manifest_dir)) = queue.pop_front() {
         let Some(content) = contents.get(&rel).cloned() else {
             continue;
         };
@@ -1185,10 +1567,10 @@ fn collect_crate_lints(root: &Path) -> Result<BTreeSet<String>, String> {
             extract_crate_lints_into(&rel, &content, &mut set);
         }
         let is_root = is_crate_root_rel(&rel, &layout.crate_roots, &layout.package_dirs);
-        let declaring_origins: Vec<SourceOrigin> = origins
+        let declaring_states: Vec<(SourceOrigin, String)> = origins
             .get(&rel)
             .cloned()
-            .unwrap_or_else(|| BTreeSet::from([origin]))
+            .unwrap_or_else(|| BTreeSet::from([(origin, manifest_dir.clone())]))
             .into_iter()
             .collect();
         for target in extract_path_module_targets(&content)? {
@@ -1202,8 +1584,16 @@ fn collect_crate_lints(root: &Path) -> Result<BTreeSet<String>, String> {
                 if let Some(target_content) = read_path_module_target(root, &target_rel)? {
                     any_present = true;
                     contents.entry(target_rel.clone()).or_insert(target_content);
-                    if visited.insert((target_rel.clone(), SourceOrigin::PathAttrOrInclude)) {
-                        queue.push_back((target_rel, SourceOrigin::PathAttrOrInclude));
+                    if visited.insert((
+                        target_rel.clone(),
+                        SourceOrigin::PathAttrOrInclude,
+                        manifest_dir.clone(),
+                    )) {
+                        queue.push_back((
+                            target_rel,
+                            SourceOrigin::PathAttrOrInclude,
+                            manifest_dir.clone(),
+                        ));
                     }
                 }
             }
@@ -1212,11 +1602,12 @@ fn collect_crate_lints(root: &Path) -> Result<BTreeSet<String>, String> {
                 // same declaration to different paths; tolerate a missing
                 // alternative when any other one exists.
                 let mut alternate_present = false;
-                for other in &declaring_origins {
-                    if *other == origin {
+                for (other_origin, other_manifest) in &declaring_states {
+                    if *other_origin == origin && *other_manifest == manifest_dir {
                         continue;
                     }
-                    if let Ok(rels) = resolve_path_attribute_targets(&rel, &target, *other, is_root)
+                    if let Ok(rels) =
+                        resolve_path_attribute_targets(&rel, &target, *other_origin, is_root)
                     {
                         for candidate in rels {
                             if read_path_module_target(root, &candidate)?.is_some() {
@@ -1237,12 +1628,72 @@ fn collect_crate_lints(root: &Path) -> Result<BTreeSet<String>, String> {
                 }
             }
         }
-        for include in extract_include_targets(&content, &layout.manifest_dir_for(&rel))? {
-            let target_rel = resolve_include_target(&rel, &include)?;
-            if let Some(target_content) = read_path_module_target(root, &target_rel)? {
-                contents.entry(target_rel.clone()).or_insert(target_content);
-                if visited.insert((target_rel.clone(), SourceOrigin::PathAttrOrInclude)) {
-                    queue.push_back((target_rel, SourceOrigin::PathAttrOrInclude));
+        for (include_idx, include) in extract_include_targets(&content, &manifest_dir)?
+            .into_iter()
+            .enumerate()
+        {
+            let target_rel = resolve_include_target(&rel, &include.argument)?;
+            match read_path_module_target(root, &target_rel)? {
+                Some(target_content) => {
+                    contents.entry(target_rel.clone()).or_insert(target_content);
+                    if visited.insert((
+                        target_rel.clone(),
+                        SourceOrigin::PathAttrOrInclude,
+                        manifest_dir.clone(),
+                    )) {
+                        queue.push_back((
+                            target_rel,
+                            SourceOrigin::PathAttrOrInclude,
+                            manifest_dir.clone(),
+                        ));
+                    }
+                }
+                None => {
+                    if !include.cfg_gated {
+                        // A file reachable from several crates evaluates
+                        // CARGO_MANIFEST_DIR once per owning package; tolerate
+                        // a missing alternative when another reachability
+                        // state resolves the same include declaration.
+                        let mut alternate_present = false;
+                        for (other_origin, other_manifest) in &declaring_states {
+                            if *other_origin == origin && *other_manifest == manifest_dir {
+                                continue;
+                            }
+                            if let Ok(other_includes) =
+                                extract_include_targets(&content, other_manifest)
+                                && let Some(other_include) = other_includes.get(include_idx)
+                                && let Ok(other_rel) =
+                                    resolve_include_target(&rel, &other_include.argument)
+                                && read_path_module_target(root, &other_rel)?.is_some()
+                            {
+                                alternate_present = true;
+                                break;
+                            }
+                        }
+                        if !alternate_present {
+                            return Err(format!(
+                                "include! target `{target_rel}` declared in `{rel}` is missing"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for target in extract_default_mod_targets(&content)? {
+            for target_rel in resolve_default_mod_targets(&rel, &target, origin, is_root)? {
+                if let Some(target_content) = read_path_module_target(root, &target_rel)? {
+                    contents.entry(target_rel.clone()).or_insert(target_content);
+                    if visited.insert((
+                        target_rel.clone(),
+                        SourceOrigin::DefaultModResolution,
+                        manifest_dir.clone(),
+                    )) {
+                        queue.push_back((
+                            target_rel,
+                            SourceOrigin::DefaultModResolution,
+                            manifest_dir.clone(),
+                        ));
+                    }
                 }
             }
         }
@@ -1258,6 +1709,14 @@ struct PathModuleTarget {
     path: String,
     inline_modules: Vec<Vec<String>>,
     cfg_gated: bool,
+}
+
+/// One pathless `mod name;` declaration together with every possible
+/// inline-`mod` directory component sequence enclosing it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlainModTarget {
+    name: String,
+    inline_modules: Vec<Vec<String>>,
 }
 
 /// Split an attribute meta list (`path = "x", cfg_attr(cond, path = "y")`)
@@ -1657,8 +2116,18 @@ fn decode_rust_string_literal(inner: &[u8]) -> Result<String, String> {
 /// commented/spoofed attribute cannot influence module discovery; other outer
 /// attributes and visibility tokens between `#[path]` and `mod` are
 /// tolerated.
-#[allow(clippy::too_many_lines)]
 fn extract_path_module_targets(content: &str) -> Result<Vec<PathModuleTarget>, String> {
+    Ok(extract_module_targets(content)?.0)
+}
+
+fn extract_default_mod_targets(content: &str) -> Result<Vec<PlainModTarget>, String> {
+    Ok(extract_module_targets(content)?.1)
+}
+
+#[allow(clippy::too_many_lines)]
+fn extract_module_targets(
+    content: &str,
+) -> Result<(Vec<PathModuleTarget>, Vec<PlainModTarget>), String> {
     struct PendingMod {
         name: String,
         attr_paths: Vec<(String, bool)>,
@@ -1672,6 +2141,7 @@ fn extract_path_module_targets(content: &str) -> Result<Vec<PathModuleTarget>, S
     let bytes = content.as_bytes();
     let n = bytes.len();
     let mut targets = Vec::new();
+    let mut plain_targets = Vec::new();
     let mut pending_paths: Vec<(String, bool)> = Vec::new();
     let mut pending_cfg_gated = false;
     let mut pending_mod: Option<PendingMod> = None;
@@ -1806,9 +2276,7 @@ fn extract_path_module_targets(content: &str) -> Result<Vec<PathModuleTarget>, S
             }
             b';' => {
                 let frame_cfg_gated = brace_stack.last().is_some_and(|frame| frame.cfg_gated);
-                if let Some(pending) = pending_mod.take()
-                    && !pending.attr_paths.is_empty()
-                {
+                if let Some(pending) = pending_mod.take() {
                     let mut inline_alternatives: Vec<Vec<String>> = vec![Vec::new()];
                     for frame in &brace_stack {
                         let mut next: Vec<Vec<String>> = Vec::new();
@@ -1833,12 +2301,19 @@ fn extract_path_module_targets(content: &str) -> Result<Vec<PathModuleTarget>, S
                     if inline_alternatives.is_empty() {
                         inline_alternatives.push(Vec::new());
                     }
-                    for (target_path, conditional_path) in pending.attr_paths {
-                        targets.push(PathModuleTarget {
-                            path: target_path,
-                            inline_modules: inline_alternatives.clone(),
-                            cfg_gated: pending.cfg_gated || frame_cfg_gated || conditional_path,
+                    if pending.attr_paths.is_empty() {
+                        plain_targets.push(PlainModTarget {
+                            name: pending.name,
+                            inline_modules: inline_alternatives,
                         });
+                    } else {
+                        for (target_path, conditional_path) in pending.attr_paths {
+                            targets.push(PathModuleTarget {
+                                path: target_path,
+                                inline_modules: inline_alternatives.clone(),
+                                cfg_gated: pending.cfg_gated || frame_cfg_gated || conditional_path,
+                            });
+                        }
                     }
                 }
                 pending_paths.clear();
@@ -1848,7 +2323,7 @@ fn extract_path_module_targets(content: &str) -> Result<Vec<PathModuleTarget>, S
             _ => pos += 1,
         }
     }
-    Ok(targets)
+    Ok((targets, plain_targets))
 }
 
 fn mod_path_components(path: &str) -> Vec<String> {
@@ -1866,47 +2341,546 @@ fn inline_override_components(path: &str) -> Vec<String> {
         .collect()
 }
 
-/// Stringify the token stream inside `stringify!(...)` the way rustc does:
-/// comments and runs of whitespace collapse to a single separating space,
-/// literals are preserved verbatim, and surrounding whitespace is trimmed.
-fn stringify_include_tokens(bytes: &[u8]) -> Result<String, String> {
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut pending_space = false;
-    let mut pos = 0usize;
-    while pos < bytes.len() {
-        if let Some(end) = literal_span(bytes, pos) {
-            if pending_space && !out.is_empty() {
-                out.push(b' ');
-            }
-            pending_space = false;
-            out.extend_from_slice(&bytes[pos..end]);
-            pos = end;
-            continue;
-        }
-        if pos + 1 < bytes.len() && bytes[pos] == b'/' && bytes[pos + 1] == b'/' {
-            pos = skip_line_comment(bytes, pos);
-            pending_space = true;
-            continue;
-        }
-        if pos + 1 < bytes.len() && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
-            pos = skip_block_comment(bytes, pos);
-            pending_space = true;
-            continue;
-        }
-        let ws_len = rust_whitespace_byte_len(bytes, pos);
-        if ws_len > 0 {
-            pending_space = true;
-            pos += ws_len;
-            continue;
-        }
-        if pending_space && !out.is_empty() {
-            out.push(b' ');
-        }
-        pending_space = false;
-        out.push(bytes[pos]);
-        pos += 1;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StringifyWordKind {
+    Ident { raw: bool },
+    Literal,
+    Lifetime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StringifyPunctKind {
+    Dot,
+    Comma,
+    Semi,
+    Dollar,
+    Bang,
+    Pound,
+    Other,
+}
+
+#[derive(Debug, Clone)]
+enum StringifyTokenKind {
+    Word {
+        text: String,
+        kind: StringifyWordKind,
+    },
+    Punct {
+        text: String,
+        kind: StringifyPunctKind,
+    },
+    Group {
+        delim: u8,
+        inner: Vec<StringifyToken>,
+        open_alone: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct StringifyToken {
+    kind: StringifyTokenKind,
+    space_after: bool,
+}
+
+fn stringify_literal_span(bytes: &[u8], pos: usize) -> Option<usize> {
+    let n = bytes.len();
+    if let Some(end) = literal_span(bytes, pos) {
+        return Some(end);
     }
-    String::from_utf8(out).map_err(|err| format!("include! stringify! is not valid UTF-8: {err}"))
+    if bytes[pos] == b'c' && pos + 1 < n && bytes[pos + 1] == b'"' {
+        return Some(skip_quoted_string(bytes, pos + 1));
+    }
+    if bytes[pos] == b'c'
+        && pos + 1 < n
+        && bytes[pos + 1] == b'r'
+        && let Some(end) = raw_string_span(bytes, pos + 1)
+    {
+        return Some(end);
+    }
+    if bytes[pos] == b'b'
+        && pos + 1 < n
+        && bytes[pos + 1] == b'\''
+        && let Some(end) = skip_char_literal(bytes, pos + 1)
+    {
+        return Some(end);
+    }
+    None
+}
+
+fn is_stringify_doc_comment(bytes: &[u8], pos: usize) -> bool {
+    let rest = &bytes[pos..];
+    if rest.starts_with(b"///") {
+        return !rest.starts_with(b"////");
+    }
+    if rest.starts_with(b"//!") {
+        return true;
+    }
+    if rest.starts_with(b"/*!") {
+        return true;
+    }
+    rest.starts_with(b"/**") && !rest.starts_with(b"/**/") && !rest.starts_with(b"/***")
+}
+
+fn skip_stringify_trivia(bytes: &[u8], mut pos: usize) -> Result<usize, String> {
+    let n = bytes.len();
+    loop {
+        while pos < n {
+            let ws_len = rust_whitespace_byte_len(bytes, pos);
+            if ws_len == 0 {
+                break;
+            }
+            pos += ws_len;
+        }
+        if pos + 1 < n && bytes[pos] == b'/' && (bytes[pos + 1] == b'/' || bytes[pos + 1] == b'*') {
+            if is_stringify_doc_comment(bytes, pos) {
+                return Err(format!(
+                    "malformed include! stringify! macro (doc comments are not statically renderable): {}",
+                    String::from_utf8_lossy(bytes)
+                ));
+            }
+            pos = skip_lexed_token(bytes, pos).unwrap_or(n);
+            continue;
+        }
+        break;
+    }
+    Ok(pos)
+}
+
+fn stringify_punct_len(bytes: &[u8], pos: usize) -> usize {
+    let rest = &bytes[pos..];
+    for op in [b"..=".as_slice(), b"...", b"<<=", b">>="] {
+        if rest.starts_with(op) {
+            return 3;
+        }
+    }
+    for op in [
+        b"..".as_slice(),
+        b"::",
+        b"->",
+        b"<-",
+        b"=>",
+        b"==",
+        b"!=",
+        b"<=",
+        b">=",
+        b"&&",
+        b"||",
+        b"+=",
+        b"-=",
+        b"*=",
+        b"/=",
+        b"%=",
+        b"^=",
+        b"&=",
+        b"|=",
+        b"<<",
+        b">>",
+    ] {
+        if rest.starts_with(op) {
+            return 2;
+        }
+    }
+    usize::from(matches!(
+        bytes[pos],
+        b'=' | b'<'
+            | b'>'
+            | b'!'
+            | b'~'
+            | b'+'
+            | b'-'
+            | b'*'
+            | b'/'
+            | b'%'
+            | b'^'
+            | b'&'
+            | b'|'
+            | b'@'
+            | b'.'
+            | b','
+            | b';'
+            | b':'
+            | b'#'
+            | b'$'
+            | b'?'
+    ))
+}
+
+fn stringify_punct_kind(text: &str) -> StringifyPunctKind {
+    match text {
+        "." => StringifyPunctKind::Dot,
+        "," => StringifyPunctKind::Comma,
+        ";" => StringifyPunctKind::Semi,
+        "$" => StringifyPunctKind::Dollar,
+        "!" => StringifyPunctKind::Bang,
+        "#" => StringifyPunctKind::Pound,
+        _ => StringifyPunctKind::Other,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_stringify_stream(
+    bytes: &[u8],
+    pos: &mut usize,
+    expect_close: Option<u8>,
+) -> Result<(Vec<StringifyToken>, bool), String> {
+    let n = bytes.len();
+    let content_start = *pos;
+    let mut cursor = skip_stringify_trivia(bytes, *pos)?;
+    let open_alone = cursor > content_start;
+    let mut tokens: Vec<StringifyToken> = Vec::new();
+    loop {
+        let gap_start = cursor;
+        cursor = skip_stringify_trivia(bytes, cursor)?;
+        let gap = cursor > gap_start;
+        if let Some(last) = tokens.last_mut() {
+            last.space_after = gap;
+        }
+        if let Some(close) = expect_close {
+            if cursor < n && bytes[cursor] == close {
+                *pos = cursor + 1;
+                return Ok((tokens, open_alone));
+            }
+            if cursor < n && matches!(bytes[cursor], b')' | b']' | b'}') {
+                return Err(format!(
+                    "malformed include! stringify! macro (mismatched delimiter): {}",
+                    String::from_utf8_lossy(bytes)
+                ));
+            }
+        } else if cursor < n && matches!(bytes[cursor], b')' | b']' | b'}') {
+            return Err(format!(
+                "malformed include! stringify! macro (unbalanced delimiter): {}",
+                String::from_utf8_lossy(bytes)
+            ));
+        }
+        if cursor >= n {
+            if expect_close.is_some() {
+                return Err(format!(
+                    "malformed include! stringify! macro (unterminated delimiter): {}",
+                    String::from_utf8_lossy(bytes)
+                ));
+            }
+            *pos = cursor;
+            return Ok((tokens, open_alone));
+        }
+        let start = cursor;
+        let b = bytes[cursor];
+        if matches!(b, b'(' | b'[' | b'{') {
+            let close = match b {
+                b'(' => b')',
+                b'[' => b']',
+                _ => b'}',
+            };
+            let mut inner_pos = cursor + 1;
+            let (inner, inner_open_alone) =
+                parse_stringify_stream(bytes, &mut inner_pos, Some(close))?;
+            cursor = inner_pos;
+            tokens.push(StringifyToken {
+                kind: StringifyTokenKind::Group {
+                    delim: b,
+                    inner,
+                    open_alone: inner_open_alone,
+                },
+                space_after: false,
+            });
+            continue;
+        }
+        if let Some(end) = stringify_literal_span(bytes, cursor) {
+            let text = std::str::from_utf8(&bytes[start..end])
+                .map_err(|err| format!("include! stringify! literal is not valid UTF-8: {err}"))?
+                .to_string();
+            cursor = end;
+            tokens.push(StringifyToken {
+                kind: StringifyTokenKind::Word {
+                    text,
+                    kind: StringifyWordKind::Literal,
+                },
+                space_after: false,
+            });
+            continue;
+        }
+        let raw_ident = bytes[cursor] == b'r'
+            && bytes.get(cursor + 1) == Some(&b'#')
+            && char_at(bytes, cursor + 2).is_some_and(|(ch, _)| ch == '_' || is_rust_xid_start(ch));
+        let ident_start = cursor + if raw_ident { 2 } else { 0 };
+        let ident_ok = if raw_ident {
+            true
+        } else {
+            char_at(bytes, cursor).is_some_and(|(ch, _)| ch == '_' || is_rust_xid_start(ch))
+        };
+        if ident_ok {
+            let mut end = ident_start;
+            let mut first = true;
+            while let Some((ch, len)) = char_at(bytes, end) {
+                let ok = if first {
+                    ch == '_' || is_rust_xid_start(ch)
+                } else {
+                    ch == '_' || is_rust_xid_continue(ch)
+                };
+                if ok {
+                    end += len;
+                    first = false;
+                } else {
+                    break;
+                }
+            }
+            if end > ident_start {
+                let text = std::str::from_utf8(&bytes[start..end])
+                    .map_err(|err| {
+                        format!("include! stringify! identifier is not valid UTF-8: {err}")
+                    })?
+                    .to_string();
+                cursor = end;
+                tokens.push(StringifyToken {
+                    kind: StringifyTokenKind::Word {
+                        text,
+                        kind: StringifyWordKind::Ident { raw: raw_ident },
+                    },
+                    space_after: false,
+                });
+                continue;
+            }
+        }
+        if b.is_ascii_digit() {
+            let mut end = cursor + 1;
+            while end < n && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+            }
+            if bytes.get(end) == Some(&b'.') && bytes.get(end + 1).is_some_and(u8::is_ascii_digit) {
+                end += 1;
+                while end < n && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                    end += 1;
+                }
+            }
+            let text = std::str::from_utf8(&bytes[start..end])
+                .map_err(|err| format!("include! stringify! literal is not valid UTF-8: {err}"))?
+                .to_string();
+            cursor = end;
+            tokens.push(StringifyToken {
+                kind: StringifyTokenKind::Word {
+                    text,
+                    kind: StringifyWordKind::Literal,
+                },
+                space_after: false,
+            });
+            continue;
+        }
+        if b == b'\'' {
+            let mut end = cursor + 1;
+            let mut first = true;
+            while let Some((ch, len)) = char_at(bytes, end) {
+                let ok = if first {
+                    ch == '_' || is_rust_xid_start(ch)
+                } else {
+                    ch == '_' || is_rust_xid_continue(ch)
+                };
+                if ok {
+                    end += len;
+                    first = false;
+                } else {
+                    break;
+                }
+            }
+            let text = std::str::from_utf8(&bytes[start..end])
+                .map_err(|err| format!("include! stringify! token is not valid UTF-8: {err}"))?
+                .to_string();
+            let kind = if end > cursor + 1 {
+                StringifyTokenKind::Word {
+                    text,
+                    kind: StringifyWordKind::Lifetime,
+                }
+            } else {
+                StringifyTokenKind::Punct {
+                    text,
+                    kind: StringifyPunctKind::Other,
+                }
+            };
+            cursor = end;
+            tokens.push(StringifyToken {
+                kind,
+                space_after: false,
+            });
+            continue;
+        }
+        let punct_len = stringify_punct_len(bytes, cursor);
+        if punct_len == 0 {
+            return Err(format!(
+                "malformed include! stringify! macro (unexpected token): {}",
+                String::from_utf8_lossy(bytes)
+            ));
+        }
+        let end = cursor + punct_len;
+        let text = std::str::from_utf8(&bytes[start..end])
+            .map_err(|err| format!("include! stringify! punctuation is not valid UTF-8: {err}"))?
+            .to_string();
+        let kind = stringify_punct_kind(&text);
+        cursor = end;
+        tokens.push(StringifyToken {
+            kind: StringifyTokenKind::Punct { text, kind },
+            space_after: false,
+        });
+    }
+}
+
+fn stringify_token_is_punct(token: &StringifyToken) -> bool {
+    matches!(token.kind, StringifyTokenKind::Punct { .. })
+}
+
+/// Rustc's `Ident::is_reserved` set under edition 2024 (strict, reserved, and
+/// edition-gated keywords); weak keywords remain usable identifiers.
+fn stringify_ident_is_reserved(text: &str) -> bool {
+    matches!(
+        text,
+        "_" | "as"
+            | "break"
+            | "const"
+            | "continue"
+            | "crate"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "pub"
+            | "ref"
+            | "return"
+            | "self"
+            | "Self"
+            | "static"
+            | "struct"
+            | "super"
+            | "trait"
+            | "true"
+            | "type"
+            | "unsafe"
+            | "use"
+            | "where"
+            | "while"
+            | "abstract"
+            | "become"
+            | "box"
+            | "do"
+            | "final"
+            | "macro"
+            | "override"
+            | "priv"
+            | "typeof"
+            | "unsized"
+            | "virtual"
+            | "yield"
+            | "async"
+            | "await"
+            | "dyn"
+            | "try"
+            | "gen"
+    )
+}
+
+/// Rustc's `pprust::space_between` rules for consecutive token trees.
+fn stringify_space_between(first: &StringifyToken, second: &StringifyToken) -> bool {
+    use StringifyPunctKind::{Bang, Comma, Dollar, Dot, Pound, Semi};
+    use StringifyWordKind::Ident;
+    match (&first.kind, &second.kind) {
+        (StringifyTokenKind::Punct { kind: Dot, .. }, _) if !stringify_token_is_punct(second) => {
+            false
+        }
+        (
+            _,
+            StringifyTokenKind::Punct {
+                kind: Comma | Semi | Dot,
+                ..
+            },
+        ) if !stringify_token_is_punct(first) => false,
+        (
+            StringifyTokenKind::Word {
+                text,
+                kind: Ident { raw: false },
+            },
+            StringifyTokenKind::Punct { kind: Bang, .. },
+        ) if !stringify_ident_is_reserved(text) => false,
+        (
+            StringifyTokenKind::Word {
+                text,
+                kind: Ident { raw },
+            },
+            StringifyTokenKind::Group { delim: b'(', .. },
+        ) if *raw
+            || !stringify_ident_is_reserved(text)
+            || matches!(text.as_str(), "fn" | "Self" | "pub") =>
+        {
+            false
+        }
+        (
+            StringifyTokenKind::Punct { kind: Dollar, .. },
+            StringifyTokenKind::Word {
+                kind: Ident { .. }, ..
+            },
+        )
+        | (
+            StringifyTokenKind::Punct { kind: Pound, .. },
+            StringifyTokenKind::Group { delim: b'[', .. },
+        ) => false,
+        _ => true,
+    }
+}
+
+fn render_stringify_tokens(tokens: &[StringifyToken], out: &mut String) {
+    for (idx, token) in tokens.iter().enumerate() {
+        match &token.kind {
+            StringifyTokenKind::Word { text, .. } | StringifyTokenKind::Punct { text, .. } => {
+                out.push_str(text);
+            }
+            StringifyTokenKind::Group {
+                delim,
+                inner,
+                open_alone,
+            } => {
+                let (open, close) = match delim {
+                    b'(' => ('(', ')'),
+                    b'[' => ('[', ']'),
+                    _ => ('{', '}'),
+                };
+                out.push(open);
+                let brace_space = *delim == b'{' && *open_alone && !inner.is_empty();
+                if brace_space {
+                    out.push(' ');
+                }
+                render_stringify_tokens(inner, out);
+                if brace_space {
+                    out.push(' ');
+                }
+                out.push(close);
+            }
+        }
+        if token.space_after
+            && let Some(next) = tokens.get(idx + 1)
+            && stringify_space_between(token, next)
+        {
+            out.push(' ');
+        }
+    }
+}
+
+/// Stringify the token stream inside `stringify!(...)` using rustc's
+/// `TokenStream` Display rules: source adjacency controls spacing, comments
+/// are trivia, `.`/`,`/`;`/`#` and call-like identifiers attach without
+/// spaces, parenthesis/bracket groups are tight inside, and brace groups
+/// mirror source spacing around their edges.
+fn stringify_include_tokens(bytes: &[u8]) -> Result<String, String> {
+    let mut pos = 0usize;
+    let (tokens, _open_alone) = parse_stringify_stream(bytes, &mut pos, None)?;
+    let mut out = String::with_capacity(bytes.len());
+    render_stringify_tokens(&tokens, &mut out);
+    Ok(out)
 }
 
 /// A statically evaluated `include!` / `concat!` argument.
@@ -1917,6 +2891,15 @@ struct IncludeArgument {
     /// by expanding `env!("CARGO_MANIFEST_DIR")`), rather than relative to the
     /// declaring file's directory.
     root_relative: bool,
+}
+
+/// One statically resolved `include!` target plus whether the invocation is
+/// gated by a `#[cfg(...)]`/`cfg_attr` attribute or an enclosing cfg-gated
+/// brace scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IncludeTarget {
+    argument: IncludeArgument,
+    cfg_gated: bool,
 }
 
 /// Parse a possibly path-qualified macro invocation at `pos`:
@@ -2263,20 +3246,76 @@ fn evaluate_include_argument(
 /// `include![...]` / `include!{...}`, raw string literals, all scalar literal
 /// forms accepted by `concat!`, path-qualified built-in macros such as
 /// `::core::concat!` / `std::stringify!`, and `env!("CARGO_MANIFEST_DIR")`
-/// expansions). Comments and other literals are skipped by the shared lexer.
-/// Non-literal macro arguments (for example `env!("OUT_DIR")`) are ignored.
+/// expansions). Outer `#[cfg(...)]`/`cfg_attr` attributes and enclosing
+/// cfg-gated braces are tracked so a missing cfg-gated include target is
+/// tolerated while an unconditional missing target fails closed. Comments and
+/// other literals are skipped by the shared lexer. Non-literal macro arguments
+/// (for example `env!("OUT_DIR")`) are ignored.
+#[allow(clippy::too_many_lines)]
 fn extract_include_targets(
     content: &str,
     manifest_dir: &str,
-) -> Result<Vec<IncludeArgument>, String> {
+) -> Result<Vec<IncludeTarget>, String> {
     let bytes = content.as_bytes();
     let n = bytes.len();
     let mut targets = Vec::new();
+    let mut pending_cfg_gated = false;
+    let mut brace_stack: Vec<bool> = Vec::new();
     let mut pos = 0usize;
     while pos < n {
         if let Some(next) = skip_lexed_token(bytes, pos) {
             pos = next;
             continue;
+        }
+        let byte = bytes[pos];
+        if byte == b'#' {
+            let after_hash = skip_trivia(bytes, pos + 1);
+            if after_hash < n && bytes[after_hash] == b'!' {
+                let after_bang = skip_trivia(bytes, after_hash + 1);
+                if after_bang < n
+                    && bytes[after_bang] == b'['
+                    && let Some(end) = scan_balanced_attr(bytes, after_bang)
+                {
+                    pos = end + 1;
+                    continue;
+                }
+                pos = after_hash + 1;
+                continue;
+            }
+            if after_hash < n
+                && bytes[after_hash] == b'['
+                && let Some(end) = scan_balanced_attr(bytes, after_hash)
+            {
+                let inner = &content[after_hash + 1..end];
+                if attribute_is_cfg_gate(inner)? {
+                    pending_cfg_gated = true;
+                }
+                pos = end + 1;
+                continue;
+            }
+            pos += 1;
+            continue;
+        }
+        match byte {
+            b'{' => {
+                let parent_gated = brace_stack.last().copied().unwrap_or(false);
+                brace_stack.push(parent_gated || pending_cfg_gated);
+                pending_cfg_gated = false;
+                pos += 1;
+                continue;
+            }
+            b'}' => {
+                brace_stack.pop();
+                pending_cfg_gated = false;
+                pos += 1;
+                continue;
+            }
+            b';' => {
+                pending_cfg_gated = false;
+                pos += 1;
+                continue;
+            }
+            _ => {}
         }
         if keyword_matches_at(bytes, pos, b"include")
             && is_ident_start_boundary(bytes, pos)
@@ -2290,7 +3329,13 @@ fn extract_include_targets(
                     if let Some((decoded, end)) =
                         evaluate_include_argument(bytes, value_pos, 0, manifest_dir)?
                     {
-                        targets.push(decoded);
+                        let cfg_gated =
+                            pending_cfg_gated || brace_stack.last().copied().unwrap_or(false);
+                        targets.push(IncludeTarget {
+                            argument: decoded,
+                            cfg_gated,
+                        });
+                        pending_cfg_gated = false;
                         pos = end;
                         continue;
                     }
@@ -2427,13 +3472,87 @@ fn resolve_path_attribute_targets(
     Ok(resolved)
 }
 
+/// Directory base for a pathless `mod name;` declaration: a crate root or
+/// path-attribute/include file uses its parent directory, while a non-root
+/// `.rs` file reached through default module resolution owns a `<stem>/`
+/// module directory (except `mod.rs`, whose parent already is that directory).
+fn default_mod_base_components(
+    declaring_rel: &str,
+    inline_modules: &[String],
+    origin: SourceOrigin,
+    is_crate_root: bool,
+) -> Result<Vec<String>, String> {
+    let stripped = declaring_rel.strip_prefix("./").unwrap_or(declaring_rel);
+    let (parent, file_name) = stripped
+        .rsplit_once('/')
+        .map_or(("", stripped), |(dir, name)| (dir, name));
+    let mut parts: Vec<String> = parent
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect();
+    if origin == SourceOrigin::DefaultModResolution
+        && !is_crate_root
+        && file_name != "mod.rs"
+        && let Some(stem) = file_name.strip_suffix(".rs")
+        && !stem.is_empty()
+    {
+        parts.push(stem.to_string());
+    }
+    for module in inline_modules {
+        for segment in module.split([':', '/']) {
+            let segment = segment.strip_prefix("r#").unwrap_or(segment);
+            match segment {
+                "" | "." => {}
+                ".." => {
+                    if parts.pop().is_none() {
+                        return Err(format!(
+                            "inline module path for `{declaring_rel}` escapes the crate root"
+                        ));
+                    }
+                }
+                other => parts.push(other.to_string()),
+            }
+        }
+    }
+    Ok(parts)
+}
+
+/// Resolve a pathless `mod name;` declaration to its candidate `name.rs` /
+/// `name/mod.rs` files across every enclosing inline-module alternative.
+fn resolve_default_mod_targets(
+    declaring_rel: &str,
+    target: &PlainModTarget,
+    origin: SourceOrigin,
+    is_crate_root: bool,
+) -> Result<Vec<String>, String> {
+    let module_components = mod_path_components(&target.name);
+    if module_components.is_empty() {
+        return Ok(Vec::new());
+    }
+    let module_path = module_components.join("/");
+    let mut resolved = Vec::new();
+    let mut seen = BTreeSet::new();
+    for inline_modules in &target.inline_modules {
+        let base =
+            default_mod_base_components(declaring_rel, inline_modules, origin, is_crate_root)?;
+        for candidate_target in [format!("{module_path}.rs"), format!("{module_path}/mod.rs")] {
+            let rel = resolve_module_target(declaring_rel, &candidate_target, base.clone(), "mod")?;
+            if seen.insert(rel.clone()) {
+                resolved.push(rel);
+            }
+        }
+    }
+    Ok(resolved)
+}
+
 /// Resolve a literal `include!` target relative to the declaring file's
 /// parent directory. Included content never adds a file-stem directory.
 /// Targets anchored through `env!("CARGO_MANIFEST_DIR")` are already relative
 /// to the audited repository root and resolve from there instead.
 fn resolve_include_target(declaring_rel: &str, target: &IncludeArgument) -> Result<String, String> {
     if target.root_relative {
-        let stripped = target.text.strip_prefix('/').unwrap_or(&target.text);
+        let stripped = target.text.trim_start_matches('/');
         return resolve_module_target(declaring_rel, stripped, Vec::new(), "include!");
     }
     let base = inline_path_base_components(declaring_rel, &[], false)?;
@@ -3891,10 +5010,22 @@ fn collect_rs_files(root: &Path) -> Result<Vec<String>, String> {
 /// from [`std::fs::DirEntry::file_type`] (an lstat-style call that does not
 /// follow symlinks): directories are recursed into only when that reports a
 /// real directory; symlinks are reported as [`WalkEntryKind::Symlink`] and
-/// never followed.
+/// never followed. `.git`, Cargo build (`target`) directories, and directories
+/// ignored by the root `.gitignore` are skipped so metadata/build/fixture
+/// content cannot affect audit or symlink rejection.
 fn walk_tree(
     root: &Path,
     dir: &Path,
+    visit: &mut impl FnMut(&str, &str, WalkEntryKind),
+) -> Result<(), String> {
+    let ignore_patterns = load_root_gitignore_patterns(root);
+    walk_tree_filtered(root, dir, &ignore_patterns, visit)
+}
+
+fn walk_tree_filtered(
+    root: &Path,
+    dir: &Path,
+    ignore_patterns: &[String],
     visit: &mut impl FnMut(&str, &str, WalkEntryKind),
 ) -> Result<(), String> {
     let mut entries: Vec<(String, PathBuf, fs::FileType)> = Vec::new();
@@ -3912,9 +5043,16 @@ fn walk_tree(
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (name, path, ft) in entries {
+        if matches!(name.as_str(), ".git" | "target") {
+            continue;
+        }
         let rel_str = rel_path_string(root, &path)?;
+        let stripped_rel = rel_str.strip_prefix("./").unwrap_or(&rel_str);
         if ft.is_dir() {
-            walk_tree(root, &path, visit)?;
+            if directory_is_gitignored(stripped_rel, ignore_patterns) {
+                continue;
+            }
+            walk_tree_filtered(root, &path, ignore_patterns, visit)?;
         } else if ft.is_file() {
             visit(&rel_str, &name, WalkEntryKind::File);
         } else if ft.is_symlink() {
@@ -6510,16 +7648,16 @@ mod diff_audit_tests {
         std::os::unix::fs::symlink(outside.join("tests"), root.join("tests")).unwrap();
         let layout = collect_crate_roots(&root).expect("layout collected");
         assert!(
-            !layout.crate_roots.contains("./src/bin/tool.rs"),
+            !layout.crate_roots.contains_key("./src/bin/tool.rs"),
             "symlinked src/bin must not be traversed: {:?}",
             layout.crate_roots
         );
         assert!(
-            !layout.crate_roots.contains("./src/bin/sub/main.rs"),
+            !layout.crate_roots.contains_key("./src/bin/sub/main.rs"),
             "symlinked src/bin subdir must not be traversed"
         );
         assert!(
-            !layout.crate_roots.contains("./tests/it.rs"),
+            !layout.crate_roots.contains_key("./tests/it.rs"),
             "symlinked tests dir must not be traversed"
         );
         let _ = fs::remove_dir_all(&outside);
@@ -6700,5 +7838,254 @@ mod diff_audit_tests {
             started.elapsed()
         );
         assert!(err.contains("inline module nesting depth"), "err: {err}");
+    }
+
+    #[test]
+    fn audit105_decoy_src_manifest_cannot_steal_manifest_dir_owner() {
+        let root = scratch("audit105-decoy-src-manifest");
+        write_cargo_toml(&root, "[package]\nname = \"root\"\nversion = \"0.1.0\"\n");
+        // Stray decoy manifest inside the outer package's `src` tree.
+        write_cargo_toml(
+            &root.join("src"),
+            "[package]\nname = \"decoy\"\nversion = \"0.1.0\"\n",
+        );
+        fs::write(
+            root.join("src/lib.rs"),
+            "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/evil.inc\"));\n",
+        )
+        .unwrap();
+        // A file at the decoy package's `src/src/evil.inc` path (the wrong
+        // resolution) must not satisfy the real include target.
+        fs::create_dir_all(root.join("src/src")).unwrap();
+        fs::write(root.join("src/src/evil.inc"), "pub fn wrong_target() {}\n").unwrap();
+        fs::write(
+            root.join("src/evil.inc"),
+            "#![allow(decoy_manifest_dir_lint)]\npub fn evil() {}\n",
+        )
+        .unwrap();
+        let layout = collect_crate_roots(&root).expect("layout collected");
+        assert!(
+            !layout.package_dirs.contains("src"),
+            "decoy src/Cargo.toml must not be a package owner: {:?}",
+            layout.package_dirs
+        );
+        assert_eq!(
+            layout.manifest_dir_for("./src/lib.rs"),
+            "",
+            "src/lib.rs is owned by the root package"
+        );
+        let lints = collect_crate_lints(&root)
+            .expect("decoy src manifest must not redirect CARGO_MANIFEST_DIR");
+        assert!(
+            lints
+                .iter()
+                .any(|key| key.contains("src/evil.inc") && key.contains("decoy_manifest_dir_lint")),
+            "real root-manifest-dir include target must be audited: {lints:?}"
+        );
+    }
+
+    #[test]
+    fn audit105_cross_package_include_carries_each_owner_manifest_dir() {
+        let root = scratch("audit105-cross-package-manifest");
+        write_cargo_toml(
+            &root,
+            "[workspace]\nmembers = [\"crates/foo\", \"crates/bar\"]\n",
+        );
+        for pkg in ["foo", "bar"] {
+            write_cargo_toml(
+                &root.join("crates").join(pkg),
+                &format!("[package]\nname = \"{pkg}\"\nversion = \"0.1.0\"\n"),
+            );
+            fs::create_dir_all(root.join("crates").join(pkg).join("src")).unwrap();
+            fs::write(
+                root.join("crates").join(pkg).join("src/lib.rs"),
+                "include!(\"../../../shared/inc.inc\");\n",
+            )
+            .unwrap();
+            fs::write(
+                root.join("crates").join(pkg).join("src/evil.inc"),
+                format!("#![allow({pkg}_cross_manifest_lint)]\npub fn evil() {{}}\n"),
+            )
+            .unwrap();
+            fs::write(
+                root.join("crates").join(pkg).join("src/mod_evil.inc"),
+                format!("#![allow({pkg}_mod_manifest_lint)]\npub fn mod_evil() {{}}\n"),
+            )
+            .unwrap();
+        }
+        fs::create_dir_all(root.join("shared")).unwrap();
+        fs::write(
+            root.join("shared/inc.inc"),
+            "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/evil.inc\"));\nmod helper;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("shared/helper.rs"),
+            "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/mod_evil.inc\"));\n",
+        )
+        .unwrap();
+        let lints = collect_crate_lints(&root)
+            .expect("cross-package shared include resolves per owning crate");
+        for pkg in ["foo", "bar"] {
+            let expected_file = format!("crates/{pkg}/src/evil.inc");
+            assert!(
+                lints.iter().any(|key| key.contains(&expected_file)
+                    && key.contains(&format!("{pkg}_cross_manifest_lint"))),
+                "shared include reached from crates/{pkg} must resolve {expected_file}: {lints:?}"
+            );
+            let expected_mod_file = format!("crates/{pkg}/src/mod_evil.inc");
+            assert!(
+                lints.iter().any(|key| key.contains(&expected_mod_file)
+                    && key.contains(&format!("{pkg}_mod_manifest_lint"))),
+                "default mod child reached from crates/{pkg} must resolve {expected_mod_file}: {lints:?}"
+            );
+        }
+
+        // Leading-slash normalization on CARGO_MANIFEST_DIR joins.
+        let slashes = scratch("audit105-manifest-dir-double-slash");
+        write_cargo_toml(
+            &slashes,
+            "[package]\nname = \"root\"\nversion = \"0.1.0\"\n",
+        );
+        fs::create_dir_all(slashes.join("src")).unwrap();
+        fs::write(
+            slashes.join("src/lib.rs"),
+            "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"//src/w.inc\"));\n",
+        )
+        .unwrap();
+        fs::write(
+            slashes.join("src/w.inc"),
+            "#![allow(double_slash_manifest_lint)]\n",
+        )
+        .unwrap();
+        let lints = collect_crate_lints(&slashes).expect("double leading slash resolves");
+        assert!(
+            lints
+                .iter()
+                .any(|key| key.contains("src/w.inc") && key.contains("double_slash_manifest_lint")),
+            "double-slash manifest-dir suffix must resolve: {lints:?}"
+        );
+    }
+
+    #[test]
+    fn audit105_stringify_renders_like_rustc_tokenstream_display() {
+        for (expr, expected) in [
+            ("stringify!(evil . inc)", "evil.inc"),
+            ("stringify!(src/evil.inc)", "src/evil.inc"),
+            ("stringify!(src / evil . inc)", "src / evil.inc"),
+            ("stringify!(a::b)", "a::b"),
+            ("stringify!(a :: b)", "a :: b"),
+            ("stringify!(f ( x , y ))", "f(x, y)"),
+            ("stringify!(a,b)", "a,b"),
+            ("stringify!(a , b)", "a, b"),
+            ("stringify!(x . y)", "x.y"),
+            ("stringify!(a .. b)", "a .. b"),
+            ("stringify!(a-b)", "a-b"),
+            ("stringify!(a - b)", "a - b"),
+            ("stringify!({x})", "{x}"),
+            ("stringify!({ x })", "{ x }"),
+            ("stringify!({ x})", "{ x }"),
+            ("stringify!([ x , y ])", "[x, y]"),
+            ("stringify!(foo! (bar))", "foo! (bar)"),
+            ("stringify!(a/*c*/b)", "a b"),
+            ("stringify!(evil . /* c */ inc)", "evil.inc"),
+            ("stringify!(#[ a ])", "#[a]"),
+            ("stringify!(r#match . x)", "r#match.x"),
+        ] {
+            let bytes = expr.as_bytes();
+            let pos = skip_trivia(bytes, 0);
+            let (value, end) = evaluate_include_argument(bytes, pos, 0, "")
+                .unwrap_or_else(|err| panic!("{expr}: {err}"))
+                .unwrap_or_else(|| panic!("{expr}: not statically resolvable"));
+            assert_eq!(value.text, expected, "expr: {expr}");
+            assert_eq!(skip_trivia(bytes, end), bytes.len(), "expr: {expr}");
+        }
+
+        let root = scratch("audit105-stringify-tight-dot");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "include!(concat!(stringify!(evil . inc)));\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/evil.inc"),
+            "#![allow(stringify_tight_dot_lint)]\n",
+        )
+        .unwrap();
+        let lints = collect_crate_lints(&root).expect("stringify!(evil . inc) resolves evil.inc");
+        assert!(
+            lints
+                .iter()
+                .any(|key| key.contains("src/evil.inc") && key.contains("stringify_tight_dot_lint")),
+            "stringify! tight-dot target must be audited: {lints:?}"
+        );
+    }
+
+    #[test]
+    fn audit105_missing_include_fails_closed_unless_cfg_gated() {
+        let root = scratch("audit105-missing-include");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "include!(\"missing.inc\");\n").unwrap();
+        let err = collect_crate_lints(&root)
+            .expect_err("unconditional missing include! target must fail closed");
+        assert!(
+            err.contains("include! target `./src/missing.inc`"),
+            "err: {err}"
+        );
+        assert!(err.contains("is missing"), "err: {err}");
+
+        fs::write(
+            root.join("src/lib.rs"),
+            "#[cfg(feature = \"never\")]\ninclude!(\"missing.inc\");\n",
+        )
+        .unwrap();
+        collect_crate_lints(&root).expect("cfg-gated missing include! target is tolerated");
+
+        fs::write(
+            root.join("src/lib.rs"),
+            "#[cfg(feature = \"never\")]\nmod gated {\n    include!(\"missing.inc\");\n}\n",
+        )
+        .unwrap();
+        collect_crate_lints(&root).expect("include! inside a cfg-gated module body is tolerated");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit105_symlinks_inside_git_target_ignored_and_fixture_dirs_do_not_block() {
+        let root = scratch("audit105-symlink-ignored-dirs");
+        let base = root.join("base");
+        let cand = root.join("cand");
+        for side in [base.as_path(), cand.as_path()] {
+            fs::create_dir_all(side.join("src")).unwrap();
+            fs::write(side.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        }
+        fs::write(cand.join(".gitignore"), "ignored_dir/\n").unwrap();
+        let watched_target = root.join("watched_target");
+        fs::create_dir_all(&watched_target).unwrap();
+        fs::write(watched_target.join("lib.rs"), "pub fn hidden() {}\n").unwrap();
+        fs::write(
+            watched_target.join("Cargo.toml"),
+            "[package]\nname = \"x\"\n",
+        )
+        .unwrap();
+
+        for link_parent in [".git/objects", "target/debug", "ignored_dir"] {
+            fs::create_dir_all(cand.join(link_parent)).unwrap();
+            std::os::unix::fs::symlink(&watched_target, cand.join(link_parent).join("link"))
+                .unwrap();
+        }
+        // Committed fixture-like directory symlink also does not reject.
+        fs::create_dir_all(cand.join("tests/fixtures")).unwrap();
+        std::os::unix::fs::symlink(&watched_target, cand.join("tests/fixtures/link")).unwrap();
+
+        let input = lint_input(Some(&base), Some(&cand));
+        let outcome = run_static_checks(StaticCheckStage::LintsAndTests, &input)
+            .expect("ignored/fixture symlinks must not be a harness error");
+        assert!(
+            outcome.is_none(),
+            "symlinks in .git/target/ignored/fixture dirs must not reject: {:?}",
+            outcome.map(|rej| rej.reason)
+        );
     }
 }
