@@ -1047,6 +1047,8 @@ enum CargoScan {
 struct CredentialEnvRoots {
     /// Lexical and canonicalized spellings of `XDG_CONFIG_HOME`.
     xdg_config_home: Vec<PathBuf>,
+    /// Lexical and canonicalized spellings of `XDG_DATA_HOME`.
+    xdg_data_home: Vec<PathBuf>,
     /// Lexical and canonicalized spellings of `GH_CONFIG_DIR`.
     gh_config_dir: Vec<PathBuf>,
     /// Lexical and canonicalized spellings of `CLOUDSDK_CONFIG`.
@@ -1082,6 +1084,30 @@ const CONFIG_CREDENTIAL_CHILDREN: &[(&str, &str, &str)] = &[
     ("heroku", "XDG_CONFIG_HOME/heroku", ".config/heroku"),
 ];
 
+/// Known credential child directories under an XDG data root / default
+/// `~/.local/share`: `(child name, XDG_DATA_HOME label, .local/share label)`.
+const DATA_CREDENTIAL_CHILDREN: &[(&str, &str, &str)] = &[
+    (
+        "keyrings",
+        "XDG_DATA_HOME/keyrings",
+        ".local/share/keyrings",
+    ),
+    ("gnupg", "XDG_DATA_HOME/gnupg", ".local/share/gnupg"),
+    ("gpg", "XDG_DATA_HOME/gpg", ".local/share/gpg"),
+    (
+        "password-store",
+        "XDG_DATA_HOME/password-store",
+        ".local/share/password-store",
+    ),
+    ("sops", "XDG_DATA_HOME/sops", ".local/share/sops"),
+    ("age", "XDG_DATA_HOME/age", ".local/share/age"),
+    (
+        "1password",
+        "XDG_DATA_HOME/1password",
+        ".local/share/1password",
+    ),
+];
+
 /// Single-path credential environment overrides (files or directories).
 const CREDENTIAL_ENV_PATH_VARS: &[&str] = &[
     "RCLONE_CONFIG",
@@ -1091,6 +1117,9 @@ const CREDENTIAL_ENV_PATH_VARS: &[&str] = &[
     "DOCKER_CONFIG",
     "BOTO_CONFIG",
     "GOOGLE_APPLICATION_CREDENTIALS",
+    "GNUPGHOME",
+    "NETRC",
+    "NPM_CONFIG_USERCONFIG",
 ];
 
 fn lexical_normalize_absolute(path: &Path) -> Option<PathBuf> {
@@ -1192,6 +1221,26 @@ fn add_config_credential_children(
     }
 }
 
+fn add_data_credential_children(
+    data_roots: &[PathBuf],
+    env_root: bool,
+    out: &mut Vec<(PathBuf, &'static str)>,
+) {
+    for root in data_roots {
+        for (child, env_label, default_label) in DATA_CREDENTIAL_CHILDREN {
+            let path = root.join(child);
+            let mut spellings = Vec::new();
+            push_spelling(&mut spellings, &path);
+            let label = if env_root { *env_label } else { *default_label };
+            for spelling in spellings {
+                if !out.iter().any(|(existing, _)| existing == &spelling) {
+                    out.push((spelling, label));
+                }
+            }
+        }
+    }
+}
+
 fn default_home_credential_parts(home: &Path) -> (Vec<PathBuf>, Vec<(PathBuf, &'static str)>) {
     let mut config_home = Vec::new();
     push_spelling(&mut config_home, &home.join(".config"));
@@ -1222,6 +1271,8 @@ fn default_home_credential_parts(home: &Path) -> (Vec<PathBuf>, Vec<(PathBuf, &'
             }
         }
     }
+    // Canonical spellings of credential children under `~/.local/share`.
+    add_data_credential_children(&[home.join(".local/share")], false, &mut roots);
     (config_home, roots)
 }
 
@@ -1233,7 +1284,7 @@ impl CredentialEnvRoots {
 
     fn from_env_without_home() -> Self {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-        Self::from_env_lookup(None, false, &|name| std::env::var_os(name), &cwd)
+        Self::from_env_lookup(None, true, &|name| std::env::var_os(name), &cwd)
     }
 
     fn from_env_lookup(
@@ -1248,6 +1299,7 @@ impl CredentialEnvRoots {
         };
         let mut roots = Self {
             xdg_config_home: env_paths("XDG_CONFIG_HOME"),
+            xdg_data_home: env_paths("XDG_DATA_HOME"),
             gh_config_dir: env_paths("GH_CONFIG_DIR"),
             cloudsdk_config: env_paths("CLOUDSDK_CONFIG"),
             azure_config_dir: env_paths("AZURE_CONFIG_DIR"),
@@ -1269,6 +1321,11 @@ impl CredentialEnvRoots {
         }
         add_config_credential_children(
             &roots.xdg_config_home,
+            true,
+            &mut roots.config_credential_roots,
+        );
+        add_data_credential_children(
+            &roots.xdg_data_home,
             true,
             &mut roots.config_credential_roots,
         );
@@ -1317,6 +1374,9 @@ impl CredentialEnvRoots {
         if let Some(label) = xdg_config_child_hit(&self.xdg_config_home, path, true) {
             return Some(label);
         }
+        if let Some(label) = xdg_data_child_hit(&self.xdg_data_home, path, true) {
+            return Some(label);
+        }
         for (root, label) in &self.config_credential_roots {
             if path == root || path.starts_with(root) {
                 return Some(label);
@@ -1347,6 +1407,27 @@ fn xdg_config_child_hit(roots: &[PathBuf], path: &Path, env_root: bool) -> Optio
         };
         let first = first.to_string_lossy();
         if let Some((_, env_label, default_label)) = CONFIG_CREDENTIAL_CHILDREN
+            .iter()
+            .find(|(child, _, _)| *child == first.as_ref())
+        {
+            return Some(if env_root { env_label } else { default_label });
+        }
+    }
+    None
+}
+
+/// Match a path beneath one of the XDG data roots against the credential
+/// subdirectories carried by those roots.
+fn xdg_data_child_hit(roots: &[PathBuf], path: &Path, env_root: bool) -> Option<&'static str> {
+    for root in roots {
+        let Ok(relative) = path.strip_prefix(root) else {
+            continue;
+        };
+        let Some(std::path::Component::Normal(first)) = relative.components().next() else {
+            continue;
+        };
+        let first = first.to_string_lossy();
+        if let Some((_, env_label, default_label)) = DATA_CREDENTIAL_CHILDREN
             .iter()
             .find(|(child, _, _)| *child == first.as_ref())
         {
@@ -3061,8 +3142,9 @@ mod audit81_credential_tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        CredentialEnvRoots, audit_gate_bind_source_with_mode, env_list_spellings_from,
-        rescan_directory_credentials, secret_entry_hit_with_roots, validate_workspace_path,
+        CredentialEnvRoots, audit_gate_bind_source_with_mode, credential_env_roots_for_home,
+        env_list_spellings_from, host_home_from_shield_roots, rescan_directory_credentials,
+        secret_entry_hit_with_roots, validate_workspace_path,
     };
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -3226,5 +3308,132 @@ mod audit81_credential_tests {
         );
         assert!(spellings.contains(&PathBuf::from("/work/relative-kube")));
         assert!(spellings.contains(&PathBuf::from("/abs-kube")));
+    }
+
+    #[test]
+    fn audit88_empty_shield_roots_falls_back_to_process_home_credentials() {
+        let shields: Vec<PathBuf> = Vec::new();
+        let host_home = host_home_from_shield_roots(&shields);
+        assert_eq!(host_home, None, "empty shield roots yield no explicit home");
+
+        // The mock lookup proves the `include_process_home` branch becomes
+        // live for `host_home = None` (it used to be dead code).
+        let lookup = |name: &str| -> Option<OsString> {
+            if name == "HOME" {
+                Some(OsString::from("/mock/home"))
+            } else {
+                None
+            }
+        };
+        let mock_roots = CredentialEnvRoots::from_env_lookup(None, true, &lookup, Path::new("/"));
+        assert!(
+            mock_roots
+                .default_home_roots
+                .iter()
+                .any(|(path, _)| path == Path::new("/mock/home/.ssh")),
+            "include_process_home must record process HOME credential roots: {:?}",
+            mock_roots.default_home_roots
+        );
+
+        if std::env::var_os("HOME").is_some_and(|value| !value.is_empty()) {
+            let roots = credential_env_roots_for_home(host_home.as_deref());
+            assert!(
+                !roots.default_home_roots.is_empty(),
+                "host_home=None fallback must include process $HOME credential roots"
+            );
+            assert!(
+                roots
+                    .default_home_roots
+                    .iter()
+                    .any(|(path, _)| path.ends_with(".ssh")),
+                "process $HOME .ssh root missing: {:?}",
+                roots.default_home_roots
+            );
+        }
+    }
+
+    #[test]
+    fn audit88_xdg_data_children_and_new_env_path_vars_are_denied() {
+        let root = scratch("xdg-data-children");
+        let xdg_data = root.join("xdg-data");
+        let keyrings_real = root.join("keyrings-real");
+        let gnupg_real = root.join("gnupg-real");
+        std::fs::create_dir_all(&xdg_data).unwrap();
+        std::fs::create_dir_all(&keyrings_real).unwrap();
+        std::fs::create_dir_all(&gnupg_real).unwrap();
+        std::fs::write(keyrings_real.join("login.keyring"), b"secret").unwrap();
+        std::fs::write(gnupg_real.join("pubring.kbx"), b"secret").unwrap();
+        std::os::unix::fs::symlink(&keyrings_real, xdg_data.join("keyrings")).unwrap();
+        std::os::unix::fs::symlink(&gnupg_real, xdg_data.join("gnupg")).unwrap();
+
+        let xdg_data_for_lookup = xdg_data.clone();
+        let lookup = move |name: &str| -> Option<OsString> {
+            match name {
+                "XDG_DATA_HOME" => Some(OsString::from(xdg_data_for_lookup.as_os_str())),
+                "GNUPGHOME" => Some(OsString::from("/srv/gnupg-home")),
+                "NETRC" => Some(OsString::from("/srv/netrc-file")),
+                "NPM_CONFIG_USERCONFIG" => Some(OsString::from("/srv/npmrc")),
+                _ => None,
+            }
+        };
+        let roots = CredentialEnvRoots::from_env_lookup(
+            Some(Path::new("/home/owner")),
+            false,
+            &lookup,
+            Path::new("/"),
+        );
+        let cases: Vec<(PathBuf, &str)> = vec![
+            (
+                xdg_data.join("keyrings/login.keyring"),
+                "XDG_DATA_HOME/keyrings",
+            ),
+            (
+                keyrings_real.join("login.keyring"),
+                "XDG_DATA_HOME/keyrings",
+            ),
+            (gnupg_real.join("pubring.kbx"), "XDG_DATA_HOME/gnupg"),
+            (
+                PathBuf::from("/srv/gnupg-home/private-keys-v1.d/key"),
+                "GNUPGHOME",
+            ),
+            (PathBuf::from("/srv/gnupg-home"), "GNUPGHOME"),
+            (PathBuf::from("/srv/netrc-file"), "NETRC"),
+            (PathBuf::from("/srv/npmrc"), "NPM_CONFIG_USERCONFIG"),
+        ];
+        for (path, expected) in &cases {
+            assert_eq!(
+                secret_entry_hit_with_roots(path, false, &roots),
+                Some(*expected),
+                "path {} must be denied as {expected}",
+                path.display()
+            );
+        }
+
+        // Default `~/.local/share/<child>` symlink targets are also denied.
+        let home = root.join("home");
+        let default_keyrings = root.join("default-keyrings-real");
+        std::fs::create_dir_all(home.join(".local/share")).unwrap();
+        std::fs::create_dir_all(&default_keyrings).unwrap();
+        std::os::unix::fs::symlink(&default_keyrings, home.join(".local/share/keyrings")).unwrap();
+        let default_roots =
+            CredentialEnvRoots::from_env_lookup(Some(&home), false, &|_| None, Path::new("/"));
+        assert_eq!(
+            secret_entry_hit_with_roots(
+                &default_keyrings.join("login.keyring"),
+                false,
+                &default_roots
+            ),
+            Some(".local/share/keyrings"),
+            "canonical target of ~/.local/share/keyrings must be denied"
+        );
+        assert_eq!(
+            secret_entry_hit_with_roots(
+                &home.join(".local/share/keyrings/login.keyring"),
+                false,
+                &default_roots
+            ),
+            Some(".local/share/keyrings"),
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
