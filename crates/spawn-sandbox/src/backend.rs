@@ -373,9 +373,12 @@ enum TrampolineKind {
 }
 
 /// Lightweight trusted Perl fd-guard trampoline for pin-free Unix launches
-/// (Audit 86 P2-5). It avoids loading POSIX/Fcntl (keeps launch overhead near
-/// native) and closes every inherited fd > 2 via Perl's built-in `open`/`close`
-/// fd-handle binding before restoring escaped env keys and exec'ing the target.
+/// (Audit 86 P2-5). On the normal Linux path it avoids loading POSIX/Fcntl
+/// (keeps launch overhead near native) and closes every inherited fd > 2 via
+/// Perl's built-in `open`/`close` fd-handle binding; when neither `/proc/self/fd`
+/// nor `/dev/fd` is available it falls back to `POSIX::sysconf(_SC_OPEN_MAX)`
+/// and fails closed with exit 126. It then restores escaped env keys and
+/// execs the target.
 #[cfg(unix)]
 const PERL_FD_GUARD_SCRIPT: &str = r#"my $esc_prefix = shift @ARGV;
 my $spawn_k = shift @ARGV;
@@ -384,8 +387,17 @@ my @spawn_fds;
 if (opendir(my $spawn_dh, "/proc/self/fd")) {
     @spawn_fds = grep { /^[0-9]+$/ } readdir($spawn_dh);
     closedir($spawn_dh);
+} elsif (opendir(my $spawn_dh, "/dev/fd")) {
+    @spawn_fds = grep { /^[0-9]+$/ } readdir($spawn_dh);
+    closedir($spawn_dh);
 } else {
-    @spawn_fds = (3 .. 1024);
+    my $spawn_max;
+    eval { require POSIX; $spawn_max = POSIX::sysconf(POSIX::_SC_OPEN_MAX()); };
+    defined($spawn_max) && $spawn_max > 2 or do {
+        print STDERR "SPAWN_TRAMPOLINE_FD_ERR=no_fd_source\n";
+        exit 126;
+    };
+    @spawn_fds = (3 .. $spawn_max - 1);
 }
 my %spawn_keep = map { $_ => 1 } (3 .. 3 + $spawn_k - 1);
 for my $spawn_fd (@spawn_fds) {
@@ -401,7 +413,10 @@ if (length($esc_prefix)) {
         $ENV{$orig} = delete $ENV{$ek};
     }
 }
-length($spawn_prog) or exit 127;
+if (!length($spawn_prog)) {
+    print STDERR "SPAWN_TRAMPOLINE_EXEC_ERR=2\n";
+    exit 127;
+}
 exec { $spawn_prog } $spawn_prog, @ARGV;
 if ($!) {
     my $spawn_errno = 0 + $!;
@@ -449,8 +464,14 @@ my @spawn_fds;
 if (opendir(my $spawn_dh, "/proc/self/fd")) {
     @spawn_fds = grep { /^[0-9]+$/ } readdir($spawn_dh);
     closedir($spawn_dh);
+} elsif (opendir(my $spawn_dh, "/dev/fd")) {
+    @spawn_fds = grep { /^[0-9]+$/ } readdir($spawn_dh);
+    closedir($spawn_dh);
 } else {
-    @spawn_fds = (3 .. 1024);
+    my $spawn_max;
+    eval { $spawn_max = POSIX::sysconf(POSIX::_SC_OPEN_MAX()); };
+    defined($spawn_max) && $spawn_max > 2 or POSIX::_exit(126);
+    @spawn_fds = (3 .. $spawn_max - 1);
 }
 for my $spawn_fd (@spawn_fds) {
     next if $spawn_fd <= 2 || $spawn_keep{$spawn_fd};
@@ -463,7 +484,10 @@ if (length($esc_prefix)) {
         $ENV{$orig} = delete $ENV{$ek};
     }
 }
-length($prog) or POSIX::_exit(127);
+if (!length($prog)) {
+    print STDERR "SPAWN_TRAMPOLINE_EXEC_ERR=2\n";
+    POSIX::_exit(127);
+}
 exec { $prog } $prog, @ARGV;
 if ($!) {
     my $spawn_errno = 0 + $!;
@@ -525,7 +549,17 @@ keep_fds = set(range(3, 3 + k))
 try:
     close_candidates = [int(name) for name in os.listdir("/proc/self/fd") if name.isdigit()]
 except OSError:
-    close_candidates = list(range(3, 1024))
+    try:
+        close_candidates = [int(name) for name in os.listdir("/dev/fd") if name.isdigit()]
+    except OSError:
+        try:
+            import resource
+            soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            if soft <= 2:
+                os._exit(126)
+            close_candidates = range(3, soft)
+        except (ImportError, OSError, ValueError):
+            os._exit(126)
 for fd in close_candidates:
     if fd > 2 and fd not in keep_fds:
         try:
@@ -540,12 +574,13 @@ if prefix_b:
             os.environb[orig] = os.environb.pop(key)
 
 if not prog:
+    os.write(2, b"SPAWN_TRAMPOLINE_EXEC_ERR=2\n")
     os._exit(127)
 clean_env = {key: value for key, value in os.environb.items() if key in allowed_keys}
 try:
     os.execve(prog, [prog] + args, clean_env)
 except OSError as exc:
-    sys.stderr.write("SPAWN_TRAMPOLINE_EXEC_ERR=%d\n" % exc.errno)
+    os.write(2, ("SPAWN_TRAMPOLINE_EXEC_ERR=%d\n" % exc.errno).encode())
 os._exit(127)
 "#;
 
@@ -1473,10 +1508,31 @@ struct MaskSlot {
     raw_fd: i32,
 }
 
+/// Whether the open descriptor `fd` carries `FD_CLOEXEC` / `O_CLOEXEC` in
+/// `/proc/self/fdinfo/<fd>` (`flags:` octal). Returns `true` only when the
+/// flag is confirmed set; an unreadable/unparseable fdinfo is treated as
+/// NOT cloexec so callers fail closed toward the fd-guard trampoline.
+#[cfg(unix)]
+fn fdinfo_has_cloexec(fd: i32) -> bool {
+    const O_CLOEXEC_FLAG: u32 = 0o2_000_000;
+    let Ok(info) = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")) else {
+        return false;
+    };
+    for line in info.lines() {
+        if let Some(rest) = line.strip_prefix("flags:") {
+            return u32::from_str_radix(rest.trim(), 8)
+                .is_ok_and(|flags| flags & O_CLOEXEC_FLAG != 0);
+        }
+    }
+    false
+}
+
 /// Whether the current process holds any open file descriptor above 2 besides
-/// the directory descriptor used for this scan (Audit 86 P2-5). Returns `true`
-/// fail-closed when `/proc/self/fd` cannot be inspected so a launch falls back
-/// to the fd-guard trampoline.
+/// the directory descriptor used for this scan (Audit 86 P2-5). Audit 101
+/// P1-9/P1-10: descriptors that already carry `O_CLOEXEC` (Rust std's
+/// inherited CLOEXEC files/FIFOs) are closed automatically at exec and are
+/// ignored, so they do not force the interpreter trampoline on minimal hosts.
+/// Returns `true` fail-closed when `/proc/self/fd` cannot be inspected.
 #[cfg(unix)]
 fn inherited_fds_above_2() -> bool {
     use std::os::fd::AsRawFd;
@@ -1502,7 +1558,7 @@ fn inherited_fds_above_2() -> bool {
         let Ok(fd) = name.parse::<i32>() else {
             continue;
         };
-        if fd > 2 && fd != outer_raw && Some(fd) != inner_raw {
+        if fd > 2 && fd != outer_raw && Some(fd) != inner_raw && !fdinfo_has_cloexec(fd) {
             return true;
         }
     }
@@ -2985,9 +3041,20 @@ print("R11_F1_12_FD_PROOF_OK tokens=3..14")
         assert!(PERL_TRAMPOLINE_SCRIPT.contains("POSIX::dup2($o, $fd)"));
         assert!(PERL_TRAMPOLINE_SCRIPT.contains("fcntl($fh, F_SETFD, 0)"));
         assert!(PERL_TRAMPOLINE_SCRIPT.contains("index($_, $esc_prefix) == 0"));
-        assert!(PERL_TRAMPOLINE_SCRIPT.contains("length($prog) or POSIX::_exit(127)"));
+        assert!(PERL_TRAMPOLINE_SCRIPT.contains("length($prog)"));
+        assert!(PERL_TRAMPOLINE_SCRIPT.contains("SPAWN_TRAMPOLINE_EXEC_ERR=2\\n"));
         assert!(PERL_TRAMPOLINE_SCRIPT.contains("exec { $prog } $prog, @ARGV;"));
         assert!(PERL_TRAMPOLINE_SCRIPT.contains("POSIX::_exit(126)"));
+        // Audit 101 P1-9: no hardcoded 1024 fallback cap; try /dev/fd then
+        // sysconf(_SC_OPEN_MAX).
+        assert!(PERL_TRAMPOLINE_SCRIPT.contains("/proc/self/fd"));
+        assert!(PERL_TRAMPOLINE_SCRIPT.contains("/dev/fd"));
+        assert!(PERL_TRAMPOLINE_SCRIPT.contains("POSIX::sysconf(POSIX::_SC_OPEN_MAX())"));
+        assert!(!PERL_TRAMPOLINE_SCRIPT.contains("3 .. 1024"));
+        assert!(PERL_FD_GUARD_SCRIPT.contains("/dev/fd"));
+        assert!(PERL_FD_GUARD_SCRIPT.contains("POSIX::sysconf(POSIX::_SC_OPEN_MAX())"));
+        assert!(PERL_FD_GUARD_SCRIPT.contains("SPAWN_TRAMPOLINE_EXEC_ERR=2\\n"));
+        assert!(!PERL_FD_GUARD_SCRIPT.contains("3 .. 1024"));
         // The obsolete R10 shared-fd dash script shape must not remain.
         assert!(!PERL_TRAMPOLINE_SCRIPT.contains("exec 3</dev/null"));
 
@@ -3015,6 +3082,10 @@ print("R11_F1_12_FD_PROOF_OK tokens=3..14")
         ));
         assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("os.execve(prog, [prog] + args, clean_env)"));
         assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("os._exit(127)"));
+        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("/dev/fd"));
+        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("resource.getrlimit(resource.RLIMIT_NOFILE)"));
+        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("SPAWN_TRAMPOLINE_EXEC_ERR=2\\n"));
+        assert!(!PYTHON_TRAMPOLINE_SCRIPT.contains("range(3, 1024)"));
         // The old unfiltered `dict(os.environb)` exec must be gone.
         assert!(!PYTHON_TRAMPOLINE_SCRIPT.contains("dict(os.environb)"));
     }
@@ -4524,5 +4595,107 @@ mod audit86_backend_tests {
         // The parent's own descriptor is still open (the closing happens in
         // the child trampoline, not in the parent process).
         rustix::io::fcntl_getfd(&inherited).expect("parent inherited fd stays valid");
+    }
+
+    #[test]
+    fn p1_9_fdinfo_cloexec_distinguishes_rust_std_file_from_dup() {
+        let file = std::fs::File::open("/etc/hostname").expect("open fixture file");
+        let raw_fd = file.as_raw_fd();
+        assert!(raw_fd > 2);
+        assert!(
+            fdinfo_has_cloexec(raw_fd),
+            "Rust std File descriptors carry O_CLOEXEC"
+        );
+        let inherited = rustix::io::dup(&file).expect("dup inherited fd");
+        assert!(
+            !fdinfo_has_cloexec(inherited.as_raw_fd()),
+            "bare dup(2) clears FD_CLOEXEC"
+        );
+    }
+
+    #[test]
+    fn p1_10_empty_program_emits_exec_err_sentinel_in_all_scripts() {
+        let (interp, kind) = resolve_mask_trampoline().expect("a trusted interpreter exists");
+        if kind == TrampolineKind::Perl {
+            for script in [PERL_FD_GUARD_SCRIPT, PERL_TRAMPOLINE_SCRIPT] {
+                let output = std::process::Command::new(&interp)
+                    .arg("-e")
+                    .arg(script)
+                    .arg("")
+                    .arg("0")
+                    .arg("")
+                    .env_clear()
+                    .output()
+                    .expect("run Perl trampoline script");
+                assert_eq!(
+                    output.status.code(),
+                    Some(127),
+                    "empty prog must exit 127: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(
+                    String::from_utf8_lossy(&output.stderr).contains("SPAWN_TRAMPOLINE_EXEC_ERR=2"),
+                    "empty prog must emit the ENOENT sentinel: {:?}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        } else {
+            let output = std::process::Command::new(&interp)
+                .arg("-I")
+                .arg("-S")
+                .arg("-c")
+                .arg(PYTHON_TRAMPOLINE_SCRIPT)
+                .arg("")
+                .arg("0")
+                .arg("0")
+                .arg("")
+                .env_clear()
+                .output()
+                .expect("run Python trampoline script");
+            assert_eq!(
+                output.status.code(),
+                Some(127),
+                "empty prog must exit 127: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("SPAWN_TRAMPOLINE_EXEC_ERR=2"),
+                "empty prog must emit the ENOENT sentinel: {:?}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        // Also exercise the Python mirror when available, independently of
+        // which interpreter the resolver prefers.
+        if let Some(python) = ["/usr/bin/python3", "/bin/python3"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|path| {
+                std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
+            })
+        {
+            let output = std::process::Command::new(&python)
+                .arg("-I")
+                .arg("-S")
+                .arg("-c")
+                .arg(PYTHON_TRAMPOLINE_SCRIPT)
+                .arg("")
+                .arg("0")
+                .arg("0")
+                .arg("")
+                .env_clear()
+                .output()
+                .expect("run Python mirror script");
+            assert_eq!(
+                output.status.code(),
+                Some(127),
+                "Python empty prog exit 127: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("SPAWN_TRAMPOLINE_EXEC_ERR=2"),
+                "Python mirror must emit sentinel: {:?}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 }

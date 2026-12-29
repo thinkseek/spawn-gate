@@ -5504,3 +5504,53 @@ mod r5_p1_5_exemption_predicate_tests {
         assert_exemption_row("/etc2", "/etc2", &[ExemptionShape::RoBindTry], false);
     }
 }
+
+#[cfg(all(test, unix))]
+mod audit101_bwrap_probe_tests {
+    use super::m_slim_support;
+    use super::{parse_trampoline_exec_errno, probe_systemd_major_version};
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn p1_10_parse_trampoline_exec_errno_sentinel() {
+        assert_eq!(
+            parse_trampoline_exec_errno(b"prefix\nSPAWN_TRAMPOLINE_EXEC_ERR=2\n"),
+            Some(2)
+        );
+        assert_eq!(
+            parse_trampoline_exec_errno(b"SPAWN_TRAMPOLINE_EXEC_ERR=13\n"),
+            Some(13)
+        );
+        assert_eq!(parse_trampoline_exec_errno(b"plain error\n"), None);
+    }
+
+    #[test]
+    fn p1_10_enoent_sentinel_probe_is_transient_and_uncached() {
+        let root = m_slim_support::unique_scratch_dir("a101", "enobt");
+        let stub = root.join("systemd-run");
+        fs::write(
+            &stub,
+            "#!/bin/sh\nprintf 'SPAWN_TRAMPOLINE_EXEC_ERR=2\\n' >&2\nexit 127\n",
+        )
+        .expect("write sentinel stub");
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).expect("chmod stub");
+        let env = BTreeMap::new();
+        assert_eq!(
+            probe_systemd_major_version(&stub, &env),
+            None,
+            "ENOENT sentinel must be transient (None), not authoritative cacheable output"
+        );
+        m_slim_support::assert_cache_has_no_path(
+            &stub,
+            "ENOENT sentinel must not insert a cached Authoritative(None)",
+        );
+        let canonical = fs::canonicalize(&stub).expect("canonical stub");
+        m_slim_support::assert_cache_has_no_path(
+            &canonical,
+            "canonical ENOENT sentinel path must also stay uncached",
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+}

@@ -68,10 +68,14 @@ pub fn audit_core_purity(path: &str, source: &str) -> Vec<Diagnostic> {
         diagnostics: Vec::new(),
         aliases: BTreeMap::new(),
         module_exports: BTreeMap::new(),
+        module_path: vec!["crate".to_string()],
         inline_mod_depth: 0,
         clock_locals: BTreeMap::new(),
         clock_fns: BTreeMap::new(),
         clock_methods: BTreeMap::new(),
+        clock_fields: BTreeMap::new(),
+        local_types: BTreeMap::new(),
+        return_type_names: BTreeMap::new(),
     };
     visitor.visit_file(&parsed);
     visitor.diagnostics
@@ -392,10 +396,15 @@ struct PurityVisitor<'a> {
     /// Expression/glob resolution checks EVERY stored expansion and flags a
     /// forbidden route through any of them.
     aliases: BTreeMap<String, BTreeSet<Vec<String>>>,
-    /// Exported aliases of inline modules (module name -> exported local name
-    /// -> canonical `std` prefixes), for cross-module `pub use` / `pub type`
-    /// resolution (Audit 67 P2-2).
+    /// Exported aliases of modules keyed by their FULL resolved module path
+    /// (`crate::a::m` -> exported local name -> canonical `std` prefixes), for
+    /// cross-module `pub use` / `pub type` resolution (Audit 67 P2-2; Audit
+    /// 101 P1-2/P2-8 full-path keying).
     module_exports: BTreeMap<String, BTreeMap<String, BTreeSet<Vec<String>>>>,
+    /// Current module scope path (`["crate"]` at the file root, extended by
+    /// each enclosing inline `mod`). Used to resolve `crate`/`self`/`super`
+    /// and key `module_exports` without bare-name collisions.
+    module_path: Vec<String>,
     /// Nesting depth of inline `mod` bodies currently being visited. File-scope
     /// `pub use` / `pub type` re-exports of `std` roots and clocks are diagnosed
     /// at depth 0 (cross-file re-export boundary, Audit 67 P2-2).
@@ -408,8 +417,18 @@ struct PurityVisitor<'a> {
     /// (`SystemTime` / `Instant` or an alias), keyed by local name.
     clock_fns: BTreeMap<String, &'static str>,
     /// Methods in scope whose return type resolves to a clock, keyed by
-    /// method name.
-    clock_methods: BTreeMap<String, &'static str>,
+    /// `(receiver type name, method name)` so an unrelated type with a
+    /// same-named method cannot be misclassified (Audit 101 P2-2).
+    clock_methods: BTreeMap<(String, String), &'static str>,
+    /// Clock-typed fields of structs in scope, keyed by `(struct name, field
+    /// name)` (Audit 101 P2-2).
+    clock_fields: BTreeMap<String, BTreeMap<String, &'static str>>,
+    /// Declared/inferred type names of local variables and parameters, used to
+    /// resolve typed field and method accesses.
+    local_types: BTreeMap<String, String>,
+    /// Simple return type names of functions in scope (for constructor/method
+    /// receiver inference), keyed by function name.
+    return_type_names: BTreeMap<String, String>,
 }
 
 impl<'ast> Visit<'ast> for PurityVisitor<'_> {
@@ -444,6 +463,9 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
         if has_cfg_test(&node.attrs) {
             return;
         }
+        let mut child_path = self.module_path.clone();
+        child_path.push(ident_name(&node.ident));
+        let module_key = child_path.join("::");
         // Codex High R2 P2-4: aliases bound by `use` inside a module are
         // local to that module. Visit the module body with a fresh alias map
         // and restore the parent map afterwards, so `use std::fs;` in `mod a`
@@ -451,6 +473,10 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
         let parent_aliases = std::mem::take(&mut self.aliases);
         let parent_clock_fns = std::mem::take(&mut self.clock_fns);
         let parent_clock_methods = std::mem::take(&mut self.clock_methods);
+        let parent_clock_fields = std::mem::take(&mut self.clock_fields);
+        let parent_local_types = std::mem::take(&mut self.local_types);
+        let parent_return_types = std::mem::take(&mut self.return_type_names);
+        let parent_module_path = std::mem::replace(&mut self.module_path, child_path);
         if let Some((_, items)) = &node.content {
             let uses: Vec<&'ast ItemUse> = items
                 .iter()
@@ -466,7 +492,7 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
             self.prescan_clock_fns(&item_refs);
             let exports = self.collect_module_exports(items);
             if !exports.is_empty() {
-                self.module_exports.insert(ident_name(&node.ident), exports);
+                self.module_exports.insert(module_key, exports);
             }
         }
         self.inline_mod_depth += 1;
@@ -475,6 +501,10 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
         self.aliases = parent_aliases;
         self.clock_fns = parent_clock_fns;
         self.clock_methods = parent_clock_methods;
+        self.clock_fields = parent_clock_fields;
+        self.local_types = parent_local_types;
+        self.return_type_names = parent_return_types;
+        self.module_path = parent_module_path;
     }
 
     fn visit_item_type(&mut self, node: &'ast syn::ItemType) {
@@ -514,42 +544,61 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
             return;
         }
         let parent_clocks = std::mem::take(&mut self.clock_locals);
+        let parent_local_types = std::mem::take(&mut self.local_types);
         for input in &node.sig.inputs {
             if let syn::FnArg::Typed(pat_type) = input
-                && let Some(clock) = self.type_clock(&pat_type.ty)
                 && let syn::Pat::Ident(pat_ident) = &*pat_type.pat
                 && pat_ident.subpat.is_none()
             {
-                self.clock_locals
-                    .insert(ident_name(&pat_ident.ident), clock);
+                let name = ident_name(&pat_ident.ident);
+                if let Some(clock) = self.type_clock(&pat_type.ty) {
+                    self.clock_locals.insert(name, clock);
+                } else if let Some(type_name) = type_name_of(&pat_type.ty) {
+                    self.local_types.insert(name, type_name);
+                }
             }
         }
         visit::visit_item_fn(self, node);
         self.clock_locals = parent_clocks;
+        self.local_types = parent_local_types;
     }
 
     fn visit_local(&mut self, node: &'ast syn::Local) {
-        let (pat_ident, annotation_clock) = match &node.pat {
-            syn::Pat::Ident(pat_ident) if pat_ident.subpat.is_none() => (Some(pat_ident), None),
+        let (pat_ident, annotation_clock, annotation_type) = match &node.pat {
+            syn::Pat::Ident(pat_ident) if pat_ident.subpat.is_none() => {
+                (Some(pat_ident), None, None)
+            }
             syn::Pat::Type(pat_type) => match &*pat_type.pat {
-                syn::Pat::Ident(pat_ident) if pat_ident.subpat.is_none() => {
-                    (Some(pat_ident), self.type_clock(&pat_type.ty))
-                }
-                _ => (None, None),
+                syn::Pat::Ident(pat_ident) if pat_ident.subpat.is_none() => (
+                    Some(pat_ident),
+                    self.type_clock(&pat_type.ty),
+                    type_name_of(&pat_type.ty),
+                ),
+                _ => (None, None, None),
             },
-            _ => (None, None),
+            _ => (None, None, None),
         };
         if let Some(pat_ident) = pat_ident {
-            let clock = node
+            let init_clock = node
                 .init
                 .as_ref()
-                .and_then(|init| self.receiver_clock_type(&init.expr))
-                .or(annotation_clock);
+                .and_then(|init| self.receiver_clock_type(&init.expr));
+            let clock = init_clock.or(annotation_clock);
+            let inferred_type = node
+                .init
+                .as_ref()
+                .and_then(|init| self.expr_type_name(&init.expr));
             let name = ident_name(&pat_ident.ident);
             if let Some(clock) = clock {
-                self.clock_locals.insert(name, clock);
+                self.clock_locals.insert(name.clone(), clock);
+                self.local_types.remove(&name);
             } else {
                 self.clock_locals.remove(&name);
+                if let Some(type_name) = inferred_type.or(annotation_type) {
+                    self.local_types.insert(name, type_name);
+                } else {
+                    self.local_types.remove(&name);
+                }
             }
         }
         visit::visit_local(self, node);
@@ -563,8 +612,19 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
         // never leak into sibling functions or later blocks.
         let parent_aliases = self.aliases.clone();
         let parent_clocks = self.clock_locals.clone();
+        let parent_local_types = self.local_types.clone();
         let parent_clock_fns = self.clock_fns.clone();
         let parent_clock_methods = self.clock_methods.clone();
+        let parent_clock_fields = self.clock_fields.clone();
+        let parent_return_types = self.return_type_names.clone();
+        // Audit 101 P1-4: pre-collect direct block-local inline module exports
+        // before prescanning the block's `use` items so `use m::*;` resolves
+        // regardless of whether `mod m { ... }` appears before or after it.
+        for stmt in &node.stmts {
+            if let Stmt::Item(syn::Item::Mod(module)) = stmt {
+                self.precollect_module_exports(module);
+            }
+        }
         let uses: Vec<&'ast ItemUse> = node
             .stmts
             .iter()
@@ -593,8 +653,11 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
         visit::visit_block(self, node);
         self.aliases = parent_aliases;
         self.clock_locals = parent_clocks;
+        self.local_types = parent_local_types;
         self.clock_fns = parent_clock_fns;
         self.clock_methods = parent_clock_methods;
+        self.clock_fields = parent_clock_fields;
+        self.return_type_names = parent_return_types;
     }
 
     fn visit_item_use(&mut self, node: &'ast ItemUse) {
@@ -675,7 +738,7 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
         // Audit 67 P2-2: `.elapsed()` on a `SystemTime` / `Instant` receiver is
         // a wall-clock/monotonic-clock read even when the receiver is the
         // `SystemTime::UNIX_EPOCH` constant rather than a `::now()` call.
-        if node.method == "elapsed"
+        if ident_name(&node.method) == "elapsed"
             && let Some(clock) = self.receiver_clock_type(&node.receiver)
         {
             let start = node.method.span().start();
@@ -863,42 +926,103 @@ impl PurityVisitor<'_> {
 
     /// Prescan function and method return types in one scope so helper calls
     /// returning `SystemTime` / `Instant` (or aliases) participate in
-    /// `.elapsed()` receiver classification (Audit 86 P1-9).
+    /// `.elapsed()` receiver classification (Audit 86 P1-9). Audit 101 P2-2:
+    /// skip `#[cfg(test)]`/provably-inactive items, key methods by receiver
+    /// type, and record struct field clock types.
     fn prescan_clock_fns(&mut self, items: &[&syn::Item]) {
         for item in items {
             match item {
                 syn::Item::Fn(func) => {
-                    if let syn::ReturnType::Type(_, ty) = &func.sig.output
-                        && let Some(clock) = self.type_clock(ty)
-                    {
-                        self.clock_fns.insert(ident_name(&func.sig.ident), clock);
+                    if !use_attrs_may_be_active_in_production(&func.attrs) {
+                        continue;
+                    }
+                    let name = ident_name(&func.sig.ident);
+                    if let syn::ReturnType::Type(_, ty) = &func.sig.output {
+                        if let Some(clock) = self.type_clock(ty) {
+                            self.clock_fns.insert(name.clone(), clock);
+                        }
+                        if let Some(type_name) = type_name_of(ty) {
+                            self.return_type_names.insert(name, type_name);
+                        }
                     }
                 }
                 syn::Item::Impl(impl_item) => {
+                    if !use_attrs_may_be_active_in_production(&impl_item.attrs) {
+                        continue;
+                    }
+                    let Some(impl_type) = type_name_of(&impl_item.self_ty) else {
+                        continue;
+                    };
                     for impl_entry in &impl_item.items {
                         if let syn::ImplItem::Fn(method) = impl_entry
+                            && use_attrs_may_be_active_in_production(&method.attrs)
                             && let syn::ReturnType::Type(_, ty) = &method.sig.output
                             && let Some(clock) = self.type_clock(ty)
                         {
                             self.clock_methods
-                                .insert(ident_name(&method.sig.ident), clock);
+                                .insert((impl_type.clone(), ident_name(&method.sig.ident)), clock);
                         }
                     }
                 }
                 syn::Item::Trait(trait_item) => {
+                    if !use_attrs_may_be_active_in_production(&trait_item.attrs) {
+                        continue;
+                    }
+                    let trait_name = ident_name(&trait_item.ident);
                     for trait_entry in &trait_item.items {
                         if let syn::TraitItem::Fn(method) = trait_entry
+                            && use_attrs_may_be_active_in_production(&method.attrs)
                             && let syn::ReturnType::Type(_, ty) = &method.sig.output
                             && let Some(clock) = self.type_clock(ty)
                         {
                             self.clock_methods
-                                .insert(ident_name(&method.sig.ident), clock);
+                                .insert((trait_name.clone(), ident_name(&method.sig.ident)), clock);
                         }
                     }
                 }
+                syn::Item::Struct(struct_item) => {
+                    if !use_attrs_may_be_active_in_production(&struct_item.attrs) {
+                        continue;
+                    }
+                    let struct_name = ident_name(&struct_item.ident);
+                    let mut fields = BTreeMap::new();
+                    if let syn::Fields::Named(named) = &struct_item.fields {
+                        for field in &named.named {
+                            if !use_attrs_may_be_active_in_production(&field.attrs) {
+                                continue;
+                            }
+                            let Some(field_ident) = &field.ident else {
+                                continue;
+                            };
+                            if let Some(clock) = self.type_clock(&field.ty) {
+                                fields.insert(ident_name(field_ident), clock);
+                            }
+                        }
+                    }
+                    if fields.is_empty() {
+                        self.clock_fields.remove(&struct_name);
+                    } else {
+                        self.clock_fields.insert(struct_name, fields);
+                    }
+                }
                 syn::Item::Mod(module) => {
+                    if has_cfg_test(&module.attrs)
+                        || !use_attrs_may_be_active_in_production(&module.attrs)
+                    {
+                        continue;
+                    }
                     if let Some((_, content)) = &module.content {
+                        // Keep nested-module declarations isolated from the
+                        // enclosing scope's clock tables.
+                        let saved_clocks = std::mem::take(&mut self.clock_fns);
+                        let saved_methods = std::mem::take(&mut self.clock_methods);
+                        let saved_fields = std::mem::take(&mut self.clock_fields);
+                        let saved_return_types = std::mem::take(&mut self.return_type_names);
                         self.prescan_clock_fns(&content.iter().collect::<Vec<_>>());
+                        self.clock_fns = saved_clocks;
+                        self.clock_methods = saved_methods;
+                        self.clock_fields = saved_fields;
+                        self.return_type_names = saved_return_types;
                     }
                 }
                 _ => {}
@@ -1186,6 +1310,7 @@ impl PurityVisitor<'_> {
 
     /// Parse one token-level `use` tree (possibly recursing into a group)
     /// and register aliases conservatively (Audit 67 P1-1).
+    #[allow(clippy::too_many_lines)]
     fn parse_macro_use_tree(&mut self, tokens: &[TokenTree], prefix: &[String], emit: bool) {
         let mut idx = 0usize;
         let mut segments = prefix.to_vec();
@@ -1247,7 +1372,57 @@ impl PurityVisitor<'_> {
                 }
             }
             Some(TokenTree::Punct(punct)) if punct.as_char() == '*' => {
-                let _ = punct;
+                // Audit 101 P1-3: honor `use ...::*` inside macro token
+                // streams with the same forbidden-glob diagnostic, module
+                // export expansion/poisoning, and additive alias binding as
+                // the AST `register_use_tree` glob arm.
+                let mut forbidden_glob = self
+                    .canonicalize_segments_all(&segments)
+                    .into_iter()
+                    .find_map(|canonical_prefix| {
+                        if canonical_prefix.len() == 1 && canonical_prefix[0] == "std" {
+                            Some("std".to_string())
+                        } else if canonical_prefix.len() >= 2 && canonical_prefix[0] == "std" {
+                            forbidden_std_sub(&canonical_prefix[1]).or_else(|| {
+                                (canonical_prefix[1] == "time").then(|| "std::time".to_string())
+                            })
+                        } else {
+                            None
+                        }
+                    });
+                for module_name in self.glob_module_keys(&segments) {
+                    if let Some(exports) = self.module_exports.get(&module_name).cloned() {
+                        if let Some(poisoned) = module_exports_poison(&exports) {
+                            forbidden_glob = Some(poisoned);
+                        }
+                        for (local_name, prefixes) in &exports {
+                            if local_name == "*" {
+                                continue;
+                            }
+                            self.bind_alias_prefixes_all(
+                                local_name,
+                                prefixes.iter().cloned().collect(),
+                                true,
+                                false,
+                            );
+                        }
+                    }
+                }
+                if let Some(canonical_name) = forbidden_glob
+                    && emit
+                {
+                    let start = punct.span().start();
+                    self.diagnostics.push(Diagnostic::new(
+                        self.path,
+                        start.line,
+                        start.column + 1,
+                        Severity::Error,
+                        CheckKind::ImpureCoreIo,
+                        format!(
+                            "disallowed host IO/clock glob import `{canonical_name}::*` in pure core module"
+                        ),
+                    ));
+                }
             }
             _ => {
                 if let Some(last) = segments.last() {
@@ -1263,14 +1438,25 @@ impl PurityVisitor<'_> {
     }
 
     /// Conservatively bind a macro-declared alias additively (never erasing an
-    /// enclosing alias).
+    /// enclosing alias). Audit 101 P1-2/P2-8: non-`std` module aliases are
+    /// recorded as resolved absolute module paths too.
     fn bind_macro_alias(&mut self, raw_segments: &[String], local_name: &str) {
         let canonicals = self.canonicalize_segments_all(raw_segments);
         let effective: Vec<Vec<String>> = canonicals
             .into_iter()
             .map(|canonical| strip_trailing_self(&canonical))
             .collect();
+        let module_paths: BTreeSet<Vec<String>> = effective
+            .iter()
+            .filter(|c| c.first().is_none_or(|first| first != "std"))
+            .map(|c| self.resolve_module_path(c))
+            .collect();
         self.bind_alias_prefixes_all(local_name, effective, true, false);
+        if !module_paths.is_empty() {
+            let bound = normalize_ident(local_name);
+            let entry = self.aliases.entry(bound).or_default();
+            entry.extend(module_paths);
+        }
     }
 
     fn push_macro_path_diag(&mut self, span: Span, forbidden: &str) {
@@ -1393,22 +1579,22 @@ impl PurityVisitor<'_> {
                 // recorded exports. Exported aliases are bound additively, and
                 // a module that re-exports `std` / forbidden types (or globs
                 // them itself) fails the glob closed.
-                if let Some(module_name) = glob_module_key(prefix)
-                    && let Some(exports) = self.module_exports.get(&module_name).cloned()
-                {
-                    if let Some(poisoned) = module_exports_poison(&exports) {
-                        forbidden_glob = Some(poisoned);
-                    }
-                    for (local_name, prefixes) in &exports {
-                        if local_name == "*" {
-                            continue;
+                for module_name in self.glob_module_keys(prefix) {
+                    if let Some(exports) = self.module_exports.get(&module_name).cloned() {
+                        if let Some(poisoned) = module_exports_poison(&exports) {
+                            forbidden_glob = Some(poisoned);
                         }
-                        self.bind_alias_prefixes_all(
-                            local_name,
-                            prefixes.iter().cloned().collect(),
-                            bind_std,
-                            false,
-                        );
+                        for (local_name, prefixes) in &exports {
+                            if local_name == "*" {
+                                continue;
+                            }
+                            self.bind_alias_prefixes_all(
+                                local_name,
+                                prefixes.iter().cloned().collect(),
+                                bind_std,
+                                false,
+                            );
+                        }
                     }
                 }
                 if let Some(canonical_name) = forbidden_glob
@@ -1432,13 +1618,19 @@ impl PurityVisitor<'_> {
 
     /// Pre-collect the exported aliases of one inline module into
     /// `module_exports` without disturbing the enclosing scope's alias map
-    /// (Audit 67 P2-2).
+    /// (Audit 67 P2-2). Audit 101 P1-2: exports are keyed by the full resolved
+    /// module path (`crate::a::m`), with `self`/`super`/`crate` resolution
+    /// relative to the enclosing module scope.
     fn precollect_module_exports(&mut self, node: &ItemMod) {
         if has_cfg_test(&node.attrs) {
             return;
         }
+        let mut child_path = self.module_path.clone();
+        child_path.push(ident_name(&node.ident));
+        let module_key = child_path.join("::");
         if let Some((_, items)) = &node.content {
             let saved_aliases = std::mem::take(&mut self.aliases);
+            let saved_path = std::mem::replace(&mut self.module_path, child_path);
             let uses: Vec<&ItemUse> = items
                 .iter()
                 .filter_map(|item| match item {
@@ -1449,15 +1641,18 @@ impl PurityVisitor<'_> {
             let item_refs: Vec<&syn::Item> = items.iter().collect();
             self.prescan_scope(&uses, &item_refs);
             let exports = self.collect_module_exports(items);
-            self.aliases = saved_aliases;
-            if !exports.is_empty() {
-                self.module_exports.insert(ident_name(&node.ident), exports);
+            if exports.is_empty() {
+                self.module_exports.remove(&module_key);
+            } else {
+                self.module_exports.insert(module_key, exports);
             }
             for item in items {
                 if let syn::Item::Mod(inner) = item {
                     self.precollect_module_exports(inner);
                 }
             }
+            self.module_path = saved_path;
+            self.aliases = saved_aliases;
         }
     }
 
@@ -1562,23 +1757,23 @@ impl PurityVisitor<'_> {
                 if let Some(name) = dangerous {
                     out.entry("*".to_string()).or_default().insert(vec![name]);
                 }
-                if let Some(module_name) = glob_module_key(prefix)
-                    && let Some(exports) = self.module_exports.get(&module_name).cloned()
-                {
-                    if let Some(poisoned) = module_exports_poison(&exports) {
-                        out.entry("*".to_string())
-                            .or_default()
-                            .insert(vec![poisoned]);
-                    } else {
-                        for (local, prefixes) in exports {
-                            if local == "*" {
-                                continue;
-                            }
-                            if prefixes.iter().any(|canonical| {
-                                reexport_dangerous(canonical).is_some()
-                                    || forbidden_path_segments(canonical).is_some()
-                            }) {
-                                out.entry(local).or_default().extend(prefixes);
+                for module_name in self.glob_module_keys(prefix) {
+                    if let Some(exports) = self.module_exports.get(&module_name).cloned() {
+                        if let Some(poisoned) = module_exports_poison(&exports) {
+                            out.entry("*".to_string())
+                                .or_default()
+                                .insert(vec![poisoned]);
+                        } else {
+                            for (local, prefixes) in exports {
+                                if local == "*" {
+                                    continue;
+                                }
+                                if prefixes.iter().any(|canonical| {
+                                    reexport_dangerous(canonical).is_some()
+                                        || forbidden_path_segments(canonical).is_some()
+                                }) {
+                                    out.entry(local).or_default().extend(prefixes);
+                                }
                             }
                         }
                     }
@@ -1664,9 +1859,14 @@ impl PurityVisitor<'_> {
                 if let Some(found) = direct {
                     return Some((glob.span(), format!("{found}::*")));
                 }
-                if let Some(module_name) = glob_module_key(prefix)
-                    && let Some(exports) = self.module_exports.get(&module_name)
-                    && let Some(poisoned) = module_exports_poison(exports)
+                if let Some(poisoned) =
+                    self.glob_module_keys(prefix)
+                        .into_iter()
+                        .find_map(|module_name| {
+                            self.module_exports
+                                .get(&module_name)
+                                .and_then(module_exports_poison)
+                        })
                 {
                     return Some((glob.span(), format!("{poisoned}::*")));
                 }
@@ -1675,59 +1875,199 @@ impl PurityVisitor<'_> {
         }
     }
 
-    /// Rewrite a raw path's leading segment through EVERY prefix stored for
-    /// that alias key, returning one fully canonical segment list per possible
-    /// resolution (Codex High R10 P2-2). Only the FIRST segment is an alias
-    /// key in Rust path resolution (`s::fs::read`); each stored prefix is
-    /// already canonical because every binding is stored through
-    /// [`Self::bind_alias_prefix`]. Inline module re-exports are resolved next
-    /// (`m::s`, `crate::m::s`, `super::m::s`). When nothing matches, the raw
-    /// segments are returned as the sole expansion.
-    fn canonicalize_segments_all(&self, segments: &[String]) -> Vec<Vec<String>> {
+    /// Resolve a module path expression (`crate::...`, `self::...`,
+    /// `super::...`, or a plain path relative to the current module scope) to
+    /// an absolute `crate`-rooted module path.
+    fn resolve_module_path(&self, segments: &[String]) -> Vec<String> {
         let segments: Vec<String> = segments
             .iter()
             .map(|segment| normalize_ident(segment))
             .collect();
-        let Some(first) = segments.first() else {
+        if segments.is_empty() {
+            return self.module_path.clone();
+        }
+        match segments[0].as_str() {
+            "crate" => {
+                let mut out = vec!["crate".to_string()];
+                out.extend(segments[1..].iter().cloned());
+                out
+            }
+            "self" => {
+                let mut out = self.module_path.clone();
+                out.extend(segments[1..].iter().cloned());
+                out
+            }
+            "super" => {
+                let mut out = self.module_path.clone();
+                let mut idx = 0usize;
+                while idx < segments.len() && segments[idx] == "super" {
+                    if out.len() > 1 {
+                        out.pop();
+                    }
+                    idx += 1;
+                }
+                out.extend(segments[idx..].iter().cloned());
+                out
+            }
+            _ => {
+                let mut out = self.module_path.clone();
+                out.extend(segments);
+                out
+            }
+        }
+    }
+
+    /// Candidate absolute module paths for a (possibly plain) path, in
+    /// resolution priority order: current-scope relative first, then crate
+    /// root for plain spellings. `crate`/`self`/`super` prefixes have exactly
+    /// one absolute resolution.
+    fn module_lookup_paths(&self, segments: &[String]) -> Vec<Vec<String>> {
+        let normalized: Vec<String> = segments
+            .iter()
+            .map(|segment| normalize_ident(segment))
+            .collect();
+        let Some(first) = normalized.first() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let push_unique = |path: Vec<String>, out: &mut Vec<Vec<String>>| {
+            if !path.is_empty() && !out.contains(&path) {
+                out.push(path);
+            }
+        };
+        match first.as_str() {
+            "crate" | "self" | "super" => {
+                push_unique(self.resolve_module_path(&normalized), &mut out);
+            }
+            _ => {
+                let relative = self.resolve_module_path(&normalized);
+                push_unique(relative, &mut out);
+                let mut absolute = vec!["crate".to_string()];
+                absolute.extend(normalized);
+                push_unique(absolute, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Resolve leading path segments through local aliases and then through
+    /// full-path `module_exports` entries. Returns one fully canonical segment
+    /// list per possible resolution; when nothing matches, the raw (or
+    /// alias-expanded) segments are returned unchanged.
+    fn canonicalize_segments_all(&self, segments: &[String]) -> Vec<Vec<String>> {
+        let normalized: Vec<String> = segments
+            .iter()
+            .map(|segment| normalize_ident(segment))
+            .collect();
+        let Some(first) = normalized.first() else {
             return vec![Vec::new()];
         };
-        if let Some(prefixes) = self.aliases.get(first)
+        let initial: Vec<Vec<String>> = if let Some(prefixes) = self.aliases.get(first)
             && !prefixes.is_empty()
         {
-            let rest = &segments[1..];
-            return prefixes
+            let rest = &normalized[1..];
+            prefixes
                 .iter()
                 .map(|prefix| {
                     let mut canonical = prefix.clone();
                     canonical.extend(rest.iter().cloned());
                     canonical
                 })
-                .collect();
-        }
-        // Cross-module re-export resolution: `m::s`, `crate::m::s`,
-        // `self::m::s`, `super::m::s`.
-        let (module_name, export_idx) = match first.as_str() {
-            "crate" | "self" | "super" if segments.len() >= 3 => (&segments[1], 2usize),
-            _ if segments.len() >= 2 => (first, 1usize),
-            _ => return vec![segments.clone()],
+                .collect()
+        } else {
+            vec![normalized.clone()]
         };
-        if let Some(export_prefixes) = self
-            .module_exports
-            .get(module_name)
-            .and_then(|exports| exports.get(&segments[export_idx]))
-            && !export_prefixes.is_empty()
+        let mut out: Vec<Vec<String>> = Vec::new();
+        for candidate in initial {
+            for expanded in self.expand_module_exports_for_path(&candidate) {
+                if !out.contains(&expanded) {
+                    out.push(expanded);
+                }
+            }
+        }
+        if out.is_empty() {
+            vec![normalized]
+        } else {
+            out
+        }
+    }
+
+    /// Expand a canonical candidate path when its prefix names a module with a
+    /// recorded export (`crate::a::m::s::fs` -> `crate::a::m` export `s` ->
+    /// `std::fs`). Only the first priority module match is expanded to avoid
+    /// cross-module collisions from bare names.
+    fn expand_module_exports_for_path(&self, candidate: &[String]) -> Vec<Vec<String>> {
+        for lookup in self.module_lookup_paths(candidate) {
+            if lookup.len() < 2 {
+                continue;
+            }
+            for end in (1..lookup.len()).rev() {
+                let key = lookup[..end].join("::");
+                let Some(exports) = self.module_exports.get(&key) else {
+                    continue;
+                };
+                let Some(export_name) = lookup.get(end) else {
+                    continue;
+                };
+                let Some(prefixes) = exports.get(export_name) else {
+                    continue;
+                };
+                if prefixes.is_empty() {
+                    continue;
+                }
+                let rest = &lookup[end + 1..];
+                return prefixes
+                    .iter()
+                    .map(|prefix| {
+                        let mut canonical = prefix.clone();
+                        canonical.extend(rest.iter().cloned());
+                        canonical
+                    })
+                    .collect();
+            }
+        }
+        vec![candidate.to_vec()]
+    }
+
+    /// Full-path module keys for a glob use prefix, resolving leading module
+    /// aliases and `crate`/`self`/`super` relative to the current module
+    /// scope. Only keys present in `module_exports` are returned.
+    fn glob_module_keys(&self, prefix: &[String]) -> Vec<String> {
+        let normalized: Vec<String> = prefix
+            .iter()
+            .map(|segment| normalize_ident(segment))
+            .collect();
+        let Some(first) = normalized.first() else {
+            return Vec::new();
+        };
+        let initial: Vec<Vec<String>> = if let Some(prefixes) = self.aliases.get(first)
+            && !prefixes.is_empty()
         {
-            let rest = &segments[export_idx + 1..];
-            return export_prefixes
+            let rest = &normalized[1..];
+            prefixes
                 .iter()
                 .map(|prefix| {
-                    let mut canonical = prefix.clone();
-                    canonical.extend(rest.iter().cloned());
-                    canonical
+                    let mut candidate = prefix.clone();
+                    candidate.extend(rest.iter().cloned());
+                    candidate
                 })
-                .collect();
+                .collect()
+        } else {
+            vec![normalized.clone()]
+        };
+        let mut keys = Vec::new();
+        for candidate in initial {
+            let lookup_paths = self.module_lookup_paths(&candidate);
+            if let Some(key) = lookup_paths
+                .iter()
+                .map(|path| path.join("::"))
+                .find(|key| self.module_exports.contains_key(key))
+                && !keys.contains(&key)
+            {
+                keys.push(key);
+            }
         }
-        vec![segments.clone()]
+        keys
     }
 
     /// Apply the R10 P2-2 activity-aware alias write for a use leaf whose raw
@@ -1885,8 +2225,8 @@ impl PurityVisitor<'_> {
         // `use std::time as t;` -> `t = ["std","time"]`;
         // `use std::time::{Instant as Clock}` -> `Clock = ["std","time","Instant"]`.
         if effective_canonicals
-            .first()
-            .is_some_and(|c| c.first().is_some_and(|first| first == "std"))
+            .iter()
+            .any(|c| c.first().is_some_and(|first| first == "std"))
         {
             // Importing a deep member through a forbidden IO submodule is
             // itself a purity violation (e.g. `use std::fs::read_to_string;`).
@@ -1904,18 +2244,31 @@ impl PurityVisitor<'_> {
                 self.push_import_diag(leaf, &canonical_name);
             }
             self.bind_alias_prefixes_all(&bound_name, effective_canonicals, bind_std, must_active);
-        } else if allow_erase {
-            // Codex High R5 P2-6: a local import that does NOT resolve to a
-            // `std` path (e.g. `use crate::time::Instant;` or a block-local
-            // `use crate::portable::host::{self};`) binds the same local name
-            // to a pure crate item and must remove any stale `std` alias
-            // inherited from an outer scope, otherwise later calls are falsely
-            // attributed to the host standard library.
+        } else if allow_erase || bind_std {
+            // Non-`std` import: record it as a module alias resolved to an
+            // absolute `crate`-rooted module path so `use crate::m as n;`
+            // resolves later `n::...` paths and globs (Audit 101 P1-2/P2-8).
+            let module_paths: BTreeSet<Vec<String>> = effective_canonicals
+                .iter()
+                .filter(|c| c.first().is_none_or(|first| first != "std"))
+                .map(|c| self.resolve_module_path(c))
+                .collect();
+            // Codex High R5 P2-6: a MUST-active local import that does NOT
+            // resolve to a `std` path binds the same local name to a pure
+            // crate item and must remove any stale `std` alias inherited from
+            // an outer scope.
             // Codex High R9 P2-3: this erase is only permitted for a
-            // MUST-active use; a `#[cfg(test)]` gate (may-inactive) or an
-            // unknown/conditional `cfg_attr` composition (may-active but not
-            // must-active) leaves the definite outer `std` alias in place.
-            self.aliases.remove(&bound_name);
+            // MUST-active use; a conditional may-active use adds its module
+            // aliases additively without erasing a definite outer `std` alias.
+            if allow_erase {
+                self.aliases.remove(&bound_name);
+                if !module_paths.is_empty() {
+                    self.aliases.insert(bound_name, module_paths);
+                }
+            } else if bind_std && !module_paths.is_empty() {
+                let entry = self.aliases.entry(bound_name).or_default();
+                entry.extend(module_paths);
+            }
         }
     }
 
@@ -1991,11 +2344,107 @@ impl PurityVisitor<'_> {
 
     /// Classify a `.elapsed()` receiver expression as `SystemTime` / `Instant`
     /// when its path resolves to a clock type or `UNIX_EPOCH` (Audit 67 P2-2).
+    /// Audit 101 P2-2: `Option`/`Result` wrappers of clocks resolve through
+    /// their first type argument, and references/parens recurse.
     fn type_clock(&self, ty: &syn::Type) -> Option<&'static str> {
-        let segments = type_path_segments(ty)?;
-        self.canonicalize_segments_all(&segments)
-            .iter()
-            .find_map(|canonical| clock_receiver_segments(canonical))
+        match ty {
+            syn::Type::Path(type_path) if type_path.qself.is_none() => {
+                if let Some(segments) = type_path_segments(ty)
+                    && let Some(clock) = self
+                        .canonicalize_segments_all(&segments)
+                        .iter()
+                        .find_map(|canonical| clock_receiver_segments(canonical))
+                {
+                    return Some(clock);
+                }
+                let last = type_path.path.segments.last()?;
+                let name = ident_name(&last.ident);
+                if matches!(name.as_str(), "Option" | "Result")
+                    && let syn::PathArguments::AngleBracketed(args) = &last.arguments
+                {
+                    for arg in &args.args {
+                        if let syn::GenericArgument::Type(inner) = arg
+                            && let Some(clock) = self.type_clock(inner)
+                        {
+                            return Some(clock);
+                        }
+                    }
+                }
+                None
+            }
+            syn::Type::Paren(paren) => self.type_clock(&paren.elem),
+            syn::Type::Group(group) => self.type_clock(&group.elem),
+            syn::Type::Reference(reference) => self.type_clock(&reference.elem),
+            syn::Type::Ptr(ptr) => self.type_clock(&ptr.elem),
+            _ => None,
+        }
+    }
+
+    /// Infer the receiver type name of an expression for typed field/method
+    /// resolution (variables, struct literals, constructors, wrappers).
+    fn expr_type_name(&self, expr: &Expr) -> Option<String> {
+        match expr {
+            Expr::Path(path) if path.qself.is_none() => {
+                if path.path.segments.len() == 1
+                    && let Some(segment) = path.path.segments.first()
+                {
+                    let name = ident_name(&segment.ident);
+                    if let Some(ty) = self.local_types.get(&name) {
+                        return Some(ty.clone());
+                    }
+                    if let Some(clock) = self.clock_locals.get(&name) {
+                        return Some((*clock).to_string());
+                    }
+                }
+                None
+            }
+            Expr::Paren(paren) => self.expr_type_name(&paren.expr),
+            Expr::Group(group) => self.expr_type_name(&group.expr),
+            Expr::Reference(reference) => self.expr_type_name(&reference.expr),
+            Expr::Try(try_expr) => self.expr_type_name(&try_expr.expr),
+            Expr::Struct(expr_struct) => expr_struct
+                .path
+                .segments
+                .last()
+                .map(|segment| ident_name(&segment.ident)),
+            Expr::Call(call) => {
+                let Expr::Path(path) = &*call.func else {
+                    return None;
+                };
+                if path.qself.is_some() {
+                    return None;
+                }
+                if path.path.segments.len() == 1 {
+                    let name = ident_name(&path.path.segments.last()?.ident);
+                    if self.clock_fields.contains_key(&name) {
+                        return Some(name);
+                    }
+                    if let Some(ty) = self.return_type_names.get(&name) {
+                        return Some(ty.clone());
+                    }
+                    if let Some(clock) = self.clock_fns.get(&name) {
+                        return Some((*clock).to_string());
+                    }
+                } else {
+                    let first = ident_name(&path.path.segments.first()?.ident);
+                    if self.clock_fields.contains_key(&first) {
+                        return Some(first);
+                    }
+                }
+                None
+            }
+            Expr::MethodCall(method_call) => {
+                let method = ident_name(&method_call.method);
+                if matches!(
+                    method.as_str(),
+                    "unwrap" | "expect" | "unwrap_err" | "expect_err"
+                ) {
+                    return self.expr_type_name(&method_call.receiver);
+                }
+                None
+            }
+            _ => None,
+        }
     }
 
     fn receiver_clock_type(&self, expr: &Expr) -> Option<&'static str> {
@@ -2018,7 +2467,18 @@ impl PurityVisitor<'_> {
             Expr::Paren(paren) => self.receiver_clock_type(&paren.expr),
             Expr::Group(group) => self.receiver_clock_type(&group.expr),
             Expr::Reference(reference) => self.receiver_clock_type(&reference.expr),
-            Expr::Field(field) => self.receiver_clock_type(&field.base),
+            Expr::Field(field) => {
+                if let syn::Member::Named(ident) = &field.member
+                    && let Some(base_type) = self.expr_type_name(&field.base)
+                    && let Some(clock) = self
+                        .clock_fields
+                        .get(&base_type)
+                        .and_then(|fields| fields.get(&ident_name(ident)))
+                {
+                    return Some(*clock);
+                }
+                self.receiver_clock_type(&field.base)
+            }
             Expr::Try(try_expr) => self.receiver_clock_type(&try_expr.expr),
             Expr::Call(call) => match &*call.func {
                 Expr::Path(path) => self
@@ -2026,10 +2486,7 @@ impl PurityVisitor<'_> {
                     .or_else(|| {
                         path.path.segments.last().and_then(|segment| {
                             let name = ident_name(&segment.ident);
-                            self.clock_fns
-                                .get(&name)
-                                .or_else(|| self.clock_methods.get(&name))
-                                .copied()
+                            self.clock_fns.get(&name).copied()
                         })
                     })
                     .or_else(|| {
@@ -2039,10 +2496,22 @@ impl PurityVisitor<'_> {
                     }),
                 _ => None,
             },
-            Expr::MethodCall(method_call) => self
-                .clock_methods
-                .get(&ident_name(&method_call.method))
-                .copied(),
+            Expr::MethodCall(method_call) => {
+                let method = ident_name(&method_call.method);
+                if matches!(
+                    method.as_str(),
+                    "unwrap" | "expect" | "unwrap_err" | "expect_err"
+                ) && let Some(clock) = self.receiver_clock_type(&method_call.receiver)
+                {
+                    return Some(clock);
+                }
+                if let Some(receiver_type) = self.expr_type_name(&method_call.receiver)
+                    && let Some(clock) = self.clock_methods.get(&(receiver_type, method))
+                {
+                    return Some(*clock);
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -2480,12 +2949,13 @@ fn is_macro_metavar_path_position(tokens: &[TokenTree], pos: usize) -> bool {
         || (tokens.get(pos + 2).is_some_and(|tree| is_punct(tree, '>')) && double_colon_at(pos + 3))
 }
 
-/// Whether the tokens immediately following `next` are `. elapsed`.
+/// Whether the tokens immediately following `next` are `. elapsed`
+/// (raw-identifier aware: `r#elapsed` matches).
 fn is_elapsed_following(tokens: &[TokenTree], next: usize) -> bool {
     if next >= tokens.len() || !is_punct(&tokens[next], '.') {
         return false;
     }
-    matches!(tokens.get(next + 1), Some(TokenTree::Ident(ident)) if *ident == "elapsed")
+    matches!(tokens.get(next + 1), Some(TokenTree::Ident(ident)) if normalize_ident(&ident.to_string()) == "elapsed")
 }
 
 /// Parse a macro token-level `<path>::segment` qualified path starting at the
@@ -2533,19 +3003,6 @@ fn parse_qualified_path_tokens(tokens: &[TokenTree], start: usize) -> Option<(us
         break;
     }
     Some((idx, segments))
-}
-
-/// Resolve the inline-module key for a glob use prefix (`m::*`,
-/// `crate::m::*`, `self::m::*`, `super::m::*`).
-fn glob_module_key(prefix: &[String]) -> Option<String> {
-    match prefix {
-        [single] => Some(normalize_ident(single)),
-        [first, second] if matches!(first.as_str(), "crate" | "self" | "super") => {
-            Some(normalize_ident(second))
-        }
-        [_, _, ..] => prefix.last().map(|segment| normalize_ident(segment)),
-        [] => None,
-    }
 }
 
 /// First dangerous canonical target among an inline module's exported aliases
@@ -2612,6 +3069,36 @@ fn type_path_segments(ty: &syn::Type) -> Option<Vec<String>> {
         ),
         syn::Type::Paren(paren) => type_path_segments(&paren.elem),
         syn::Type::Group(group) => type_path_segments(&group.elem),
+        _ => None,
+    }
+}
+
+/// Simple type name for receiver inference (`&Times` -> `Times`,
+/// `Option<Times>` -> `Times`), ignoring path prefixes.
+fn type_name_of(ty: &syn::Type) -> Option<String> {
+    match ty {
+        syn::Type::Path(type_path) if type_path.qself.is_none() => {
+            let last = type_path.path.segments.last()?;
+            let name = ident_name(&last.ident);
+            if matches!(name.as_str(), "Option" | "Result")
+                && let syn::PathArguments::AngleBracketed(args) = &last.arguments
+            {
+                for arg in &args.args {
+                    if let syn::GenericArgument::Type(inner) = arg
+                        && let Some(inner_name) = type_name_of(inner)
+                    {
+                        return Some(inner_name);
+                    }
+                }
+            }
+            Some(name)
+        }
+        syn::Type::Paren(paren) => type_name_of(&paren.elem),
+        syn::Type::Group(group) => type_name_of(&group.elem),
+        syn::Type::Reference(reference) => type_name_of(&reference.elem),
+        syn::Type::Ptr(ptr) => type_name_of(&ptr.elem),
+        syn::Type::Slice(slice) => type_name_of(&slice.elem),
+        syn::Type::Array(array) => type_name_of(&array.elem),
         _ => None,
     }
 }
@@ -2699,7 +3186,7 @@ impl<'ast> Visit<'ast> for CommitMapFnInspector {
     }
 
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
-        let name = node.method.to_string();
+        let name = ident_name(&node.method);
         if name.contains("commit_map")
             || name.contains("map_commit")
             || name.contains("resolve_commit")

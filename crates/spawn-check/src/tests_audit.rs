@@ -180,6 +180,7 @@ impl TestFileVisitor<'_> {
         let mut inspector: BodyInspector<'_, 'item> = BodyInspector {
             path: self.path,
             test_name: &name,
+            cfg_test_active: !path_is_integration_test(self.path),
             meaningful_checks: 0,
             swallowed_calls: Vec::new(),
             diagnostics: Vec::new(),
@@ -323,6 +324,10 @@ fn is_noop_stmt(stmt: &Stmt) -> bool {
 struct BodyInspector<'a, 'ast> {
     path: &'a str,
     test_name: &'a str,
+    /// Whether `cfg(test)` is active for this file. Unit-test targets compile
+    /// with `cfg(test)` on; integration/example/bench targets (Audit 101
+    /// P1-8/P2-5) model it as `false`.
+    cfg_test_active: bool,
     meaningful_checks: usize,
     swallowed_calls: Vec<(usize, usize, String)>,
     diagnostics: Vec<Diagnostic>,
@@ -430,24 +435,53 @@ struct ProducedFuture<'ast> {
 
 impl<'ast> Visit<'ast> for BodyInspector<'_, 'ast> {
     fn visit_stmt(&mut self, node: &'ast Stmt) {
-        if attrs_provably_inactive_in_test(stmt_attrs(node)) {
+        if attrs_provably_inactive_in_test(stmt_attrs(node), self.cfg_test_active) {
             return;
         }
         visit::visit_stmt(self, node);
     }
 
     fn visit_item(&mut self, node: &'ast syn::Item) {
-        if attrs_provably_inactive_in_test(item_attrs(node)) {
+        if attrs_provably_inactive_in_test(item_attrs(node), self.cfg_test_active) {
             return;
         }
         visit::visit_item(self, node);
     }
 
     fn visit_expr(&mut self, node: &'ast Expr) {
-        if attrs_provably_inactive_in_test(expr_attrs(node)) {
+        if attrs_provably_inactive_in_test(expr_attrs(node), self.cfg_test_active) {
             return;
         }
         visit::visit_expr(self, node);
+    }
+
+    fn visit_arm(&mut self, node: &'ast syn::Arm) {
+        // Audit 101 P1-8: dead `cfg` arms never execute and must not credit
+        // checks or emit tautology diagnostics.
+        if attrs_provably_inactive_in_test(&node.attrs, self.cfg_test_active) {
+            return;
+        }
+        visit::visit_arm(self, node);
+    }
+
+    fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
+        // Audit 101 P1-8: `if false { ... }` dead branch (still visiting the
+        // live `else` branch when present).
+        if expr_is_const_false(&node.cond) {
+            if let Some((_else_token, else_branch)) = &node.else_branch {
+                self.visit_expr(else_branch);
+            }
+            return;
+        }
+        visit::visit_expr_if(self, node);
+    }
+
+    fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
+        // Audit 101 P1-8: `while false { ... }` never executes.
+        if expr_is_const_false(&node.cond) {
+            return;
+        }
+        visit::visit_expr_while(self, node);
     }
 
     fn visit_item_fn(&mut self, _node: &'ast ItemFn) {
@@ -609,7 +643,7 @@ impl<'ast> Visit<'ast> for BodyInspector<'_, 'ast> {
     }
 
     fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
-        let method = node.method.to_string();
+        let method = normalized_ident(&node.method);
         if matches!(
             method.as_str(),
             "unwrap" | "expect" | "unwrap_err" | "expect_err"
@@ -649,7 +683,7 @@ impl<'ast> Visit<'ast> for BodyInspector<'_, 'ast> {
                     .path
                     .segments
                     .first()
-                    .map(|segment| segment.ident.to_string())
+                    .map(|segment| normalized_ident(&segment.ident))
                     .unwrap_or_default();
                 if let Some(binding) = self.async_bindings.get(&name).cloned() {
                     // R9 P2-4: the stored future runs with the lexical
@@ -677,7 +711,7 @@ impl<'ast> Visit<'ast> for BodyInspector<'_, 'ast> {
         if let Expr::Path(path) = node.func.as_ref()
             && let Some(last) = path.path.segments.last()
         {
-            let name = last.ident.to_string();
+            let name = normalized_ident(&last.ident);
             if name.starts_with("assert_")
                 || name.starts_with("check_")
                 || name.starts_with("verify_")
@@ -825,7 +859,7 @@ impl<'ast> BodyInspector<'_, 'ast> {
                     .path
                     .segments
                     .first()
-                    .map(|segment| segment.ident.to_string())
+                    .map(|segment| normalized_ident(&segment.ident))
                     .unwrap_or_default();
                 let Some(binding) = self.closure_bindings.get(&name).cloned() else {
                     return false;
@@ -1008,7 +1042,7 @@ impl<'ast> BodyInspector<'_, 'ast> {
                     .path
                     .segments
                     .first()
-                    .map(|segment| segment.ident.to_string())
+                    .map(|segment| normalized_ident(&segment.ident))
                     .unwrap_or_default();
                 let binding = self.closure_bindings.get(&name)?;
                 let body = closure_async_body(binding.closure)?;
@@ -1129,29 +1163,64 @@ fn expr_attrs(expr: &Expr) -> &[Attribute] {
     }
 }
 
-/// Three-valued evaluation of a raw `cfg` predicate token stream under the
-/// test configuration (`test = true`). `cfg(any())` and `cfg(false)` are
-/// provably false; `cfg(not(test))` is provably false; unknown keys yield
-/// `None` (conservatively active).
-fn eval_test_cfg_tokens(tokens: &TokenStream) -> Option<bool> {
-    let expr = syn::parse2::<Expr>(tokens.clone()).ok()?;
-    eval_test_cfg_expr(&expr)
+/// Whether `path` names an integration/example/bench target rather than a
+/// unit-test module inside a crate's `src` tree. In such targets `cfg(test)`
+/// is modeled as `false` (Audit 101 P1-8/P2-5).
+fn path_is_integration_test(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let components: Vec<&str> = normalized
+        .split('/')
+        .filter(|component| !component.is_empty() && *component != ".")
+        .collect();
+    if let Some(src_index) = components.iter().rposition(|component| *component == "src") {
+        let first_after_src = components.get(src_index + 1).copied().unwrap_or("");
+        if matches!(first_after_src, "tests" | "examples" | "benches") {
+            return false;
+        }
+    }
+    components
+        .iter()
+        .any(|component| matches!(*component, "tests" | "examples" | "benches"))
 }
 
-fn eval_test_cfg_expr(expr: &Expr) -> Option<bool> {
+/// True when a condition expression is a provably false constant (`false`,
+/// `!true`, with transparent parens/groups).
+fn expr_is_const_false(expr: &Expr) -> bool {
+    matches!(
+        eval_const_bool_literal(expr).as_deref(),
+        Some("false" | "!true")
+    )
+}
+
+/// Three-valued evaluation of a raw `cfg` predicate token stream under the
+/// modeled `cfg(test)` value. `cfg(any())` and `cfg(false)` are provably
+/// false; `cfg(not(test))` is provably false when `test_config` is true (and
+/// provably true when it is false); unknown keys yield `None` (conservatively
+/// active).
+fn eval_test_cfg_tokens(tokens: &TokenStream, test_config: bool) -> Option<bool> {
+    let expr = syn::parse2::<Expr>(tokens.clone()).ok()?;
+    eval_test_cfg_expr(&expr, test_config)
+}
+
+fn eval_test_cfg_expr(expr: &Expr, test_config: bool) -> Option<bool> {
     match expr {
         Expr::Lit(ExprLit {
             lit: Lit::Bool(b), ..
         }) => Some(b.value),
-        Expr::Paren(paren) => eval_test_cfg_expr(&paren.expr),
-        Expr::Group(group) => eval_test_cfg_expr(&group.expr),
+        Expr::Paren(paren) => eval_test_cfg_expr(&paren.expr, test_config),
+        Expr::Group(group) => eval_test_cfg_expr(&group.expr, test_config),
         Expr::Unary(unary) if matches!(unary.op, UnOp::Not(_)) => {
-            eval_test_cfg_expr(&unary.expr).map(|value| !value)
+            eval_test_cfg_expr(&unary.expr, test_config).map(|value| !value)
         }
         Expr::Path(path) => {
-            let ident = path.path.segments.last()?.ident.to_string();
+            let ident = path
+                .path
+                .segments
+                .last()
+                .map(|seg| normalized_ident(&seg.ident))?;
             match ident.as_str() {
-                "test" | "true" => Some(true),
+                "test" => Some(test_config),
+                "true" => Some(true),
                 "false" => Some(false),
                 _ => None,
             }
@@ -1160,14 +1229,20 @@ fn eval_test_cfg_expr(expr: &Expr) -> Option<bool> {
             let Expr::Path(callee_path) = &*call.func else {
                 return None;
             };
-            let name = callee_path.path.segments.last()?.ident.to_string();
+            let name = callee_path
+                .path
+                .segments
+                .last()
+                .map(|seg| normalized_ident(&seg.ident))?;
             let args: Vec<&Expr> = call.args.iter().collect();
             match name.as_str() {
-                "not" if args.len() == 1 => eval_test_cfg_expr(args[0]).map(|value| !value),
+                "not" if args.len() == 1 => {
+                    eval_test_cfg_expr(args[0], test_config).map(|value| !value)
+                }
                 "all" => {
                     let mut all_known_true = true;
                     for arg in args {
-                        match eval_test_cfg_expr(arg) {
+                        match eval_test_cfg_expr(arg, test_config) {
                             Some(false) => return Some(false),
                             Some(true) => {}
                             None => all_known_true = false,
@@ -1178,7 +1253,7 @@ fn eval_test_cfg_expr(expr: &Expr) -> Option<bool> {
                 "any" => {
                     let mut all_known_false = true;
                     for arg in args {
-                        match eval_test_cfg_expr(arg) {
+                        match eval_test_cfg_expr(arg, test_config) {
                             Some(true) => return Some(true),
                             Some(false) => {}
                             None => all_known_false = false,
@@ -1193,8 +1268,9 @@ fn eval_test_cfg_expr(expr: &Expr) -> Option<bool> {
     }
 }
 
-/// Whether one nested `cfg_attr` payload meta is provably inactive in tests.
-fn meta_provably_inactive_in_test(meta: &Meta) -> bool {
+/// Whether one nested `cfg_attr` payload meta is provably inactive under the
+/// modeled `cfg(test)` value.
+fn meta_provably_inactive_in_test(meta: &Meta, test_config: bool) -> bool {
     let Meta::List(list) = meta else {
         return false;
     };
@@ -1205,7 +1281,7 @@ fn meta_provably_inactive_in_test(meta: &Meta) -> bool {
         .map(|seg| normalized_ident(&seg.ident))
         .unwrap_or_default();
     match name.as_str() {
-        "cfg" => eval_test_cfg_tokens(&list.tokens) == Some(false),
+        "cfg" => eval_test_cfg_tokens(&list.tokens, test_config) == Some(false),
         "cfg_attr" => {
             let Ok(entries) = parse_meta_entries(&list.tokens) else {
                 return false;
@@ -1213,21 +1289,25 @@ fn meta_provably_inactive_in_test(meta: &Meta) -> bool {
             let Some((pred, payloads)) = entries.split_first() else {
                 return false;
             };
-            eval_test_cfg_tokens(&pred.to_token_stream()) == Some(true)
-                && payloads.iter().any(meta_provably_inactive_in_test)
+            eval_test_cfg_tokens(&pred.to_token_stream(), test_config) == Some(true)
+                && payloads
+                    .iter()
+                    .any(|payload| meta_provably_inactive_in_test(payload, test_config))
         }
         _ => false,
     }
 }
 
 /// Whether any `#[cfg(...)]` / `#[cfg_attr(..., ...)]` attribute on a node is
-/// provably inactive when `test = true`. Provably-inactive nodes (for example
-/// `#[cfg(any())]`, `#[cfg(false)]`, `#[cfg(not(test))]`) never execute in a
-/// test and must not contribute assertion counts.
-fn attrs_provably_inactive_in_test(attrs: &[Attribute]) -> bool {
+/// provably inactive under the modeled `cfg(test)` value. Provably-inactive
+/// nodes (for example `#[cfg(any())]`, `#[cfg(false)]`, or `#[cfg(test)]` in
+/// an integration target) never execute and must not contribute assertion
+/// counts.
+fn attrs_provably_inactive_in_test(attrs: &[Attribute], test_config: bool) -> bool {
     attrs.iter().any(|attr| {
         if path_is_named(attr.path(), "cfg") {
-            matches!(&attr.meta, Meta::List(list) if eval_test_cfg_tokens(&list.tokens) == Some(false))
+            matches!(&attr.meta, Meta::List(list)
+                if eval_test_cfg_tokens(&list.tokens, test_config) == Some(false))
         } else if path_is_named(attr.path(), "cfg_attr") {
             let Meta::List(list) = &attr.meta else {
                 return false;
@@ -1238,8 +1318,10 @@ fn attrs_provably_inactive_in_test(attrs: &[Attribute]) -> bool {
             let Some((pred, payloads)) = entries.split_first() else {
                 return false;
             };
-            eval_test_cfg_tokens(&pred.to_token_stream()) == Some(true)
-                && payloads.iter().any(meta_provably_inactive_in_test)
+            eval_test_cfg_tokens(&pred.to_token_stream(), test_config) == Some(true)
+                && payloads
+                    .iter()
+                    .any(|payload| meta_provably_inactive_in_test(payload, test_config))
         } else {
             false
         }
@@ -1252,7 +1334,7 @@ fn suspicious_swallowed_expr(expr: &Expr) -> Option<String> {
             if let Expr::Path(path) = call.func.as_ref()
                 && let Some(last) = path.path.segments.last()
             {
-                let name = last.ident.to_string();
+                let name = normalized_ident(&last.ident);
                 if name.starts_with("assert_")
                     || name.starts_with("check_")
                     || name.starts_with("verify_")
@@ -1267,7 +1349,7 @@ fn suspicious_swallowed_expr(expr: &Expr) -> Option<String> {
             None
         }
         Expr::MethodCall(mc) => {
-            let method = mc.method.to_string();
+            let method = normalized_ident(&mc.method);
             if matches!(
                 method.as_str(),
                 "parse" | "check" | "verify" | "validate" | "run"
@@ -1335,7 +1417,7 @@ fn peel_outer_wrappers(expr: &Expr) -> &Expr {
 fn pat_bound_idents(pat: &Pat, out: &mut Vec<String>) {
     match pat {
         Pat::Ident(ident) => {
-            out.push(ident.ident.to_string());
+            out.push(normalized_ident(&ident.ident));
             // `x @ SubPat` binds `x` AND all idents inside the subpattern.
             if let Some((_at, subpat)) = &ident.subpat {
                 pat_bound_idents(subpat, out);
@@ -2167,7 +2249,8 @@ fn live_assert() {
     assert_eq!(compute(), 1);
 }
 ";
-        let diags = audit_rust_tests("tests/audit86.rs", src);
+        // Unit-test target (`src/...`), where `cfg(test)` is active.
+        let diags = audit_rust_tests("crates/spawn-check/src/audit86.rs", src);
         let tautologies: Vec<_> = diags
             .iter()
             .filter(|d| d.kind == CheckKind::TautologicalAssertion)
@@ -2218,6 +2301,191 @@ fn raw_counted() {
                 .iter()
                 .any(|d| d.kind == CheckKind::NoAssertions && d.message.contains("raw_counted")),
             "raw assertion macros count as meaningful checks: {diags:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod audit101_tests_audit_tests {
+    use super::*;
+
+    const UNIT_PATH: &str = "crates/spawn-check/src/audit101.rs";
+
+    #[test]
+    fn p1_8_dead_cfg_match_arms_are_not_counted() {
+        let src = r"
+#[test]
+fn dead_arm() {
+    match compute() {
+        0 => {
+            #[cfg(any())]
+            assert!(true);
+        }
+        _ => {}
+    }
+}
+#[test]
+fn live_arm() {
+    match compute() {
+        0 => { assert_eq!(compute(), 1); }
+        _ => {}
+    }
+}
+";
+        let diags = audit_rust_tests(UNIT_PATH, src);
+        assert!(
+            !diags
+                .iter()
+                .any(|d| d.kind == CheckKind::TautologicalAssertion),
+            "dead cfg match arm assertion must not be tautology-audited: {diags:?}"
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.kind == CheckKind::NoAssertions && d.message.contains("dead_arm")),
+            "dead-only arm test has no live assertions: {diags:?}"
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|d| d.kind == CheckKind::NoAssertions && d.message.contains("live_arm")),
+            "live arm has a real assertion: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn p2_4_if_false_and_while_false_dead_branches_are_skipped() {
+        let src = r"
+#[test]
+fn dead_if() {
+    if false { assert!(true); }
+}
+#[test]
+fn dead_while() {
+    while false { assert!(true); }
+}
+#[test]
+fn live_else() {
+    if false { assert!(true); } else { assert_eq!(compute(), 1); }
+}
+";
+        let diags = audit_rust_tests(UNIT_PATH, src);
+        assert!(
+            !diags
+                .iter()
+                .any(|d| d.kind == CheckKind::TautologicalAssertion),
+            "dead if/while branch asserts must not be audited: {diags:?}"
+        );
+        for name in ["dead_if", "dead_while"] {
+            assert!(
+                diags
+                    .iter()
+                    .any(|d| d.kind == CheckKind::NoAssertions && d.message.contains(name)),
+                "{name} has no live assertions: {diags:?}"
+            );
+        }
+        assert!(
+            !diags
+                .iter()
+                .any(|d| d.kind == CheckKind::NoAssertions && d.message.contains("live_else")),
+            "live else branch assertion must count: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn p1_8_integration_target_models_cfg_test_as_false() {
+        let src = r"
+#[test]
+fn only_cfg_test() {
+    #[cfg(test)]
+    assert_eq!(compute(), 1);
+}
+#[test]
+fn not_test_tautology() {
+    #[cfg(not(test))]
+    assert!(true);
+}
+";
+        for path in [
+            "tests/audit101.rs",
+            "examples/audit101.rs",
+            "benches/audit101.rs",
+        ] {
+            let diags = audit_rust_tests(path, src);
+            assert!(
+                diags.iter().any(|d| {
+                    d.kind == CheckKind::NoAssertions && d.message.contains("only_cfg_test")
+                }),
+                "{path}: cfg(test) is false in integration targets, so its assert is dead: {diags:?}"
+            );
+            assert!(
+                diags.iter().any(|d| {
+                    d.kind == CheckKind::TautologicalAssertion
+                        && d.message.contains("not_test_tautology")
+                }),
+                "{path}: cfg(not(test)) is active in integration targets: {diags:?}"
+            );
+            assert!(
+                !diags.iter().any(|d| {
+                    d.kind == CheckKind::TautologicalAssertion
+                        && d.message.contains("only_cfg_test")
+                }),
+                "{path}: dead cfg(test) assert must not be credited: {diags:?}"
+            );
+        }
+
+        let unit_diags = audit_rust_tests(UNIT_PATH, src);
+        assert!(
+            !unit_diags.iter().any(|d| {
+                d.kind == CheckKind::NoAssertions && d.message.contains("only_cfg_test")
+            }),
+            "unit target has cfg(test) active: {unit_diags:?}"
+        );
+        assert!(
+            unit_diags.iter().any(|d| {
+                d.kind == CheckKind::NoAssertions && d.message.contains("not_test_tautology")
+            }),
+            "unit target has cfg(not(test)) inactive: {unit_diags:?}"
+        );
+        assert!(
+            !unit_diags
+                .iter()
+                .any(|d| d.kind == CheckKind::TautologicalAssertion),
+            "unit target must not tautology-audit dead cfg(not(test)) assert: {unit_diags:?}"
+        );
+    }
+
+    #[test]
+    fn p2_1_raw_identifiers_normalize_in_test_auditor() {
+        let src = r#"
+#[test]
+fn raw_unwrap() {
+    let value: Option<u32> = Some(1);
+    value.r#unwrap();
+}
+#[test]
+fn raw_expect() {
+    let value: Option<u32> = Some(1);
+    value.r#expect("ok");
+}
+#[test]
+fn raw_parse_swallowed() {
+    let _ = "1".r#parse::<u32>();
+}
+"#;
+        let diags = audit_rust_tests(UNIT_PATH, src);
+        assert!(
+            !diags.iter().any(|d| {
+                d.kind == CheckKind::NoAssertions
+                    && (d.message.contains("raw_unwrap") || d.message.contains("raw_expect"))
+            }),
+            "raw r#unwrap/r#expect must count as checks: {diags:?}"
+        );
+        assert!(
+            diags.iter().any(|d| {
+                d.kind == CheckKind::SwallowedResult && d.message.contains("raw_parse_swallowed")
+            }),
+            "raw r#parse discarded result must be a swallowed call: {diags:?}"
         );
     }
 }

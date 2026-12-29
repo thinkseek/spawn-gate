@@ -599,8 +599,9 @@ fn r11_assert_trampoline_script(name: &str, script: &str) {
                 "Perl trampoline restores escaped environment keys: {script}"
             );
             assert!(
-                script.contains("length($prog) or POSIX::_exit(127)"),
-                "Perl trampoline exits 127 for an empty target program: {script}"
+                script.contains("length($prog)")
+                    && script.contains("SPAWN_TRAMPOLINE_EXEC_ERR=2\\n"),
+                "Perl trampoline emits the ENOENT sentinel and exits 127 for an empty target program: {script}"
             );
             assert!(
                 script.contains("exec { $prog } $prog, @ARGV"),
