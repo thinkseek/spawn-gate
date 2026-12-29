@@ -212,6 +212,10 @@ pub fn run_static_checks(
     stage: StaticCheckStage,
     input: &StaticCheckInput<'_>,
 ) -> Result<Option<StaticRejection>, String> {
+    if let Some(candidate_dir) = input.candidate_dir {
+        crate::framework::ab::reject_hidden_index_flags_if_git_worktree(candidate_dir)?;
+    }
+
     if matches!(stage, StaticCheckStage::All | StaticCheckStage::Paths) {
         let changed_nul = input
             .changed_nul_path
@@ -1045,32 +1049,42 @@ fn manifest_target_key(pkg_dir: &str, target: &str) -> Option<String> {
     }
 }
 
-/// Crate-root classification inputs: a `crate_root_key -> pkg_dir` map plus
-/// the set of real package directories (validated Cargo packages / workspace
-/// members, and the repository root `""`) used to keep the layout fallback
-/// strict and to seed `CARGO_MANIFEST_DIR` ownership.
+/// Crate-root classification inputs: a `crate_root_key -> owning pkg_dirs`
+/// multi-owner map plus the set of real package directories (validated Cargo
+/// packages / workspace members, and the repository root `""`) used to keep
+/// the layout fallback strict and to seed `CARGO_MANIFEST_DIR` ownership.
 #[derive(Debug, Default)]
 struct CrateLayout {
-    crate_roots: BTreeMap<String, String>,
+    crate_roots: BTreeMap<String, Vec<String>>,
     package_dirs: BTreeSet<String>,
 }
 
 impl CrateLayout {
-    /// Return the package root directory (relative to the audited repository
-    /// root, `""` for the root package) that owns `rel`. An exact manifest
-    /// target key in `crate_roots` wins first (its stored value is the owning
-    /// package directory), so a nested package directory cannot hijack the
-    /// `CARGO_MANIFEST_DIR` ownership of an enclosing package's explicit or
-    /// default target. Otherwise use the longest `package_dirs` entry that is
-    /// a path-component prefix of `rel`.
-    fn manifest_dir_for(&self, rel: &str) -> String {
-        if let Some(pkg_dir) = self.crate_roots.get(rel) {
-            return pkg_dir.clone();
+    fn add_crate_root(&mut self, key: String, pkg_dir: String) {
+        let owners = self.crate_roots.entry(key).or_default();
+        if !owners.contains(&pkg_dir) {
+            owners.push(pkg_dir);
+        }
+    }
+
+    /// Return every package root directory (relative to the audited repository
+    /// root, `""` for the root package) that owns `rel`. Exact manifest target
+    /// keys in `crate_roots` keep ALL claiming package directories so a decoy
+    /// nested package (`[lib] path = "../../src/lib.rs"`) cannot overwrite the
+    /// real enclosing crate's `CARGO_MANIFEST_DIR`. Otherwise use the longest
+    /// `package_dirs` entry that is a path-component prefix of `rel`.
+    fn manifest_dirs_for(&self, rel: &str) -> Vec<String> {
+        if let Some(pkg_dirs) = self.crate_roots.get(rel)
+            && !pkg_dirs.is_empty()
+        {
+            return pkg_dirs.clone();
         }
         let stripped = rel.strip_prefix("./").unwrap_or(rel);
         let normalized = format!("./{stripped}");
-        if let Some(pkg_dir) = self.crate_roots.get(&normalized) {
-            return pkg_dir.clone();
+        if let Some(pkg_dirs) = self.crate_roots.get(&normalized)
+            && !pkg_dirs.is_empty()
+        {
+            return pkg_dirs.clone();
         }
         let mut best = "";
         for dir in &self.package_dirs {
@@ -1084,7 +1098,15 @@ impl CrateLayout {
                 best = dir.as_str();
             }
         }
-        best.to_string()
+        vec![best.to_string()]
+    }
+
+    #[cfg(test)]
+    fn manifest_dir_for(&self, rel: &str) -> String {
+        self.manifest_dirs_for(rel)
+            .into_iter()
+            .next()
+            .unwrap_or_default()
     }
 }
 
@@ -1096,7 +1118,7 @@ impl CrateLayout {
 /// directory.
 fn is_crate_root_rel(
     rel: &str,
-    crate_roots: &BTreeMap<String, String>,
+    crate_roots: &BTreeMap<String, Vec<String>>,
     package_dirs: &BTreeSet<String>,
 ) -> bool {
     if crate_roots.contains_key(rel) {
@@ -1439,9 +1461,7 @@ fn collect_crate_roots_from_snapshot(root: &Path, snap: &TreeSnapshot) -> CrateL
             continue;
         };
         for suffix in ["src/lib.rs", "src/main.rs", "build.rs"] {
-            layout
-                .crate_roots
-                .insert(crate_root_key(pkg_dir, suffix), pkg_dir.clone());
+            layout.add_crate_root(crate_root_key(pkg_dir, suffix), pkg_dir.clone());
         }
         for dir in ["src/bin", "tests", "examples", "benches"] {
             let dir_rel = crate_root_key(pkg_dir, dir);
@@ -1466,7 +1486,7 @@ fn collect_crate_roots_from_snapshot(root: &Path, snap: &TreeSnapshot) -> CrateL
                 if ft.is_dir() {
                     let main_rs = entry.path().join("main.rs");
                     if fs::symlink_metadata(&main_rs).is_ok_and(|m| m.file_type().is_file()) {
-                        layout.crate_roots.insert(
+                        layout.add_crate_root(
                             crate_root_key(&dir_rel[2..], &format!("{name}/main.rs")),
                             pkg_dir.clone(),
                         );
@@ -1474,9 +1494,7 @@ fn collect_crate_roots_from_snapshot(root: &Path, snap: &TreeSnapshot) -> CrateL
                 } else if ft.is_file()
                     && Path::new(&name).extension().is_some_and(|ext| ext == "rs")
                 {
-                    layout
-                        .crate_roots
-                        .insert(crate_root_key(&dir_rel[2..], &name), pkg_dir.clone());
+                    layout.add_crate_root(crate_root_key(&dir_rel[2..], &name), pkg_dir.clone());
                 }
             }
         }
@@ -1486,7 +1504,7 @@ fn collect_crate_roots_from_snapshot(root: &Path, snap: &TreeSnapshot) -> CrateL
             .and_then(toml::Value::as_str)
             && let Some(key) = manifest_target_key(pkg_dir, path)
         {
-            layout.crate_roots.insert(key, pkg_dir.clone());
+            layout.add_crate_root(key, pkg_dir.clone());
         }
         for target_key in ["bin", "test", "example", "bench"] {
             let Some(entries) = table.get(target_key).and_then(toml::Value::as_array) else {
@@ -1496,7 +1514,7 @@ fn collect_crate_roots_from_snapshot(root: &Path, snap: &TreeSnapshot) -> CrateL
                 if let Some(path) = entry.get("path").and_then(toml::Value::as_str)
                     && let Some(key) = manifest_target_key(pkg_dir, path)
                 {
-                    layout.crate_roots.insert(key, pkg_dir.clone());
+                    layout.add_crate_root(key, pkg_dir.clone());
                 }
             }
         }
@@ -1561,34 +1579,43 @@ fn prepass_source_origins(
     let mut origins: BTreeMap<String, SourceOriginStates> = BTreeMap::new();
     let mut queue: VecDeque<(String, SourceOrigin, String)> = VecDeque::new();
     for rel in initial_rels {
-        let manifest_dir = layout.manifest_dir_for(rel);
-        origins
-            .entry(rel.clone())
-            .or_default()
-            .insert((SourceOrigin::DefaultModResolution, manifest_dir.clone()));
-        queue.push_back((
-            rel.clone(),
-            SourceOrigin::DefaultModResolution,
-            manifest_dir,
-        ));
+        for manifest_dir in layout.manifest_dirs_for(rel) {
+            if origins
+                .entry(rel.clone())
+                .or_default()
+                .insert((SourceOrigin::DefaultModResolution, manifest_dir.clone()))
+            {
+                queue.push_back((
+                    rel.clone(),
+                    SourceOrigin::DefaultModResolution,
+                    manifest_dir,
+                ));
+            }
+        }
     }
-    for (key, pkg_dir) in &layout.crate_roots {
+    for (key, pkg_dirs) in &layout.crate_roots {
         let stripped = key.strip_prefix("./").unwrap_or(key);
-        if file_cache.contains_key(key) || file_cache.contains_key(stripped) {
+        if !file_cache.contains_key(key) && !file_cache.contains_key(stripped) {
+            let Ok(Some(content)) = read_path_module_target(root, key) else {
+                continue;
+            };
+            file_cache.insert(key.clone(), Arc::from(content));
+        }
+        if !file_cache.contains_key(key) {
             continue;
         }
-        if let Ok(Some(content)) = read_path_module_target(root, key) {
-            let manifest_dir = pkg_dir.clone();
-            origins
+        for pkg_dir in pkg_dirs {
+            if origins
                 .entry(key.clone())
                 .or_default()
-                .insert((SourceOrigin::DefaultModResolution, manifest_dir.clone()));
-            file_cache.insert(key.clone(), Arc::from(content));
-            queue.push_back((
-                key.clone(),
-                SourceOrigin::DefaultModResolution,
-                manifest_dir,
-            ));
+                .insert((SourceOrigin::DefaultModResolution, pkg_dir.clone()))
+            {
+                queue.push_back((
+                    key.clone(),
+                    SourceOrigin::DefaultModResolution,
+                    pkg_dir.clone(),
+                ));
+            }
         }
     }
     let mut processed: BTreeSet<(String, SourceOrigin, String)> = BTreeSet::new();
@@ -1738,10 +1765,11 @@ fn collect_crate_lints_from_snapshot(
             .get(&rel)
             .cloned()
             .unwrap_or_else(|| {
-                BTreeSet::from([(
-                    SourceOrigin::DefaultModResolution,
-                    layout.manifest_dir_for(&rel),
-                )])
+                layout
+                    .manifest_dirs_for(&rel)
+                    .into_iter()
+                    .map(|manifest_dir| (SourceOrigin::DefaultModResolution, manifest_dir))
+                    .collect()
             })
             .into_iter()
             .collect();
@@ -2334,6 +2362,97 @@ fn meta_items_can_disable(items: &[&[u8]], depth: usize) -> Result<bool, String>
             }
             let payloads: Vec<&[u8]> = parts_iter.collect();
             if meta_items_can_disable(&payloads, depth + 1)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether an outer/inner attribute provably disables the annotated item
+/// across every build target/feature combination (`#[cfg(any())]`,
+/// `#[cfg(not(all()))]`, `#[cfg(all(unix, any()))]`, or
+/// `#[cfg_attr(all(), cfg(any()))]`). Unknown predicates such as `#[cfg(unix)]`
+/// or `#[cfg(feature = "never")]` return `false` so opaque/unresolved
+/// `include!(...)` invocations fail closed.
+fn attribute_is_cfg_provably_false(attr_inner: &str) -> Result<bool, String> {
+    meta_contains_provably_false_cfg(attr_inner.as_bytes(), 0)
+}
+
+fn meta_contains_provably_false_cfg(bytes: &[u8], depth: usize) -> Result<bool, String> {
+    if depth > MAX_CFG_ATTR_DEPTH {
+        return Err(format!(
+            "malformed cfg_attr attribute (nesting depth exceeds {MAX_CFG_ATTR_DEPTH}): {}",
+            String::from_utf8_lossy(bytes)
+        ));
+    }
+    let items = split_meta_items(bytes)?;
+    meta_items_provably_disable(&items, depth)
+}
+
+fn meta_items_provably_disable(items: &[&[u8]], depth: usize) -> Result<bool, String> {
+    if depth > MAX_CFG_ATTR_DEPTH {
+        return Err(format!(
+            "malformed cfg_attr attribute (nesting depth exceeds {MAX_CFG_ATTR_DEPTH})"
+        ));
+    }
+    for &item in items {
+        let pos = skip_trivia(item, 0);
+        if pos >= item.len() {
+            continue;
+        }
+        let ident_pos = skip_raw_ident_prefix(item, pos);
+        if keyword_matches_at(item, ident_pos, b"cfg")
+            && is_ident_start_boundary(item, pos)
+            && is_ident_end_boundary(item, ident_pos + 3)
+        {
+            let after = skip_trivia(item, ident_pos + 3);
+            if item.get(after) == Some(&b'(') {
+                let Some(close) = scan_balanced_delimiter(item, after, b'(', b')') else {
+                    return Ok(false);
+                };
+                let value = eval_cfg_predicate(&item[after + 1..close], depth + 1)?;
+                if value == CfgEval::False {
+                    return Ok(true);
+                }
+            }
+        }
+        if keyword_matches_at(item, ident_pos, b"cfg_attr")
+            && is_ident_start_boundary(item, pos)
+            && is_ident_end_boundary(item, ident_pos + 8)
+        {
+            let after = skip_trivia(item, ident_pos + 8);
+            if item.get(after) != Some(&b'(') {
+                return Err(format!(
+                    "malformed cfg_attr attribute (missing `(`): {}",
+                    String::from_utf8_lossy(item)
+                ));
+            }
+            let Some(close) = scan_balanced_delimiter(item, after, b'(', b')') else {
+                return Err(format!(
+                    "malformed cfg_attr attribute (unterminated meta list): {}",
+                    String::from_utf8_lossy(item)
+                ));
+            };
+            if skip_trivia(item, close + 1) != item.len() {
+                return Err(format!(
+                    "malformed cfg_attr attribute (trailing tokens): {}",
+                    String::from_utf8_lossy(item)
+                ));
+            }
+            let parts = split_meta_items(&item[after + 1..close])?;
+            let mut parts_iter = parts.into_iter();
+            let condition = parts_iter.next().unwrap_or(&[]);
+            let condition_value = if skip_trivia(condition, 0) >= condition.len() {
+                CfgEval::Unknown
+            } else {
+                eval_cfg_predicate(condition, depth + 1)?
+            };
+            if condition_value != CfgEval::True {
+                continue;
+            }
+            let payloads: Vec<&[u8]> = parts_iter.collect();
+            if meta_items_provably_disable(&payloads, depth + 1)? {
                 return Ok(true);
             }
         }
@@ -3846,13 +3965,13 @@ fn extract_include_targets(
     let bytes = content.as_bytes();
     let n = bytes.len();
     let mut targets = Vec::new();
-    // Per-delimiter-scope pending outer `#[cfg]` gate flags: index 0 is the
-    // file/root scope, each open `(`/`[`/`{` pushes a nested scope so a
-    // parameter-list attribute is cleared when its delimiter closes and can
-    // never leak into a function body.
-    let mut pending_cfg_gated: Vec<bool> = vec![false];
-    let mut brace_stack: Vec<bool> = Vec::new();
-    let mut root_cfg_gated = false;
+    // Per-delimiter-scope pending outer `#[cfg]` gate flags:
+    // `(can_disable, provably_false)`. `can_disable` controls tolerance of
+    // missing statically-resolved include targets, whereas `provably_false`
+    // is strictly required to tolerate unresolved/opaque `include!(...)`.
+    let mut pending_cfg: Vec<(bool, bool)> = vec![(false, false)];
+    let mut brace_stack: Vec<(bool, bool)> = Vec::new();
+    let mut root_cfg = (false, false);
     let mut pos = 0usize;
     while pos < n {
         if let Some(next) = skip_lexed_token(bytes, pos) {
@@ -3869,11 +3988,15 @@ fn extract_include_targets(
                     && let Some(end) = scan_balanced_attr(bytes, after_bang)
                 {
                     let inner = &content[after_bang + 1..end];
-                    if attribute_is_cfg_gate(inner)? {
+                    let can_disable = attribute_is_cfg_gate(inner)?;
+                    let provably_false = attribute_is_cfg_provably_false(inner)?;
+                    if can_disable || provably_false {
                         if let Some(top) = brace_stack.last_mut() {
-                            *top = true;
+                            top.0 |= can_disable;
+                            top.1 |= provably_false;
                         } else {
-                            root_cfg_gated = true;
+                            root_cfg.0 |= can_disable;
+                            root_cfg.1 |= provably_false;
                         }
                     }
                     pos = end + 1;
@@ -3887,10 +4010,13 @@ fn extract_include_targets(
                 && let Some(end) = scan_balanced_attr(bytes, after_hash)
             {
                 let inner = &content[after_hash + 1..end];
-                if attribute_is_cfg_gate(inner)?
-                    && let Some(last) = pending_cfg_gated.last_mut()
+                let can_disable = attribute_is_cfg_gate(inner)?;
+                let provably_false = attribute_is_cfg_provably_false(inner)?;
+                if (can_disable || provably_false)
+                    && let Some(last) = pending_cfg.last_mut()
                 {
-                    *last = true;
+                    last.0 |= can_disable;
+                    last.1 |= provably_false;
                 }
                 pos = end + 1;
                 continue;
@@ -3900,37 +4026,41 @@ fn extract_include_targets(
         }
         match byte {
             b'(' | b'[' => {
-                pending_cfg_gated.push(false);
+                pending_cfg.push((false, false));
                 pos += 1;
                 continue;
             }
             b')' | b']' => {
-                if pending_cfg_gated.len() > 1 {
-                    pending_cfg_gated.pop();
+                if pending_cfg.len() > 1 {
+                    pending_cfg.pop();
                 }
                 pos += 1;
                 continue;
             }
             b'{' => {
-                let parent_gated = root_cfg_gated || brace_stack.last().copied().unwrap_or(false);
-                let pending_gated = pending_cfg_gated.iter().any(|&gated| gated);
-                brace_stack.push(parent_gated || pending_gated);
-                pending_cfg_gated.fill(false);
-                pending_cfg_gated.push(false);
+                let parent = brace_stack.last().copied().unwrap_or((false, false));
+                let pending_gated = pending_cfg.iter().any(|&(gated, _)| gated);
+                let pending_false = pending_cfg.iter().any(|&(_, prov_false)| prov_false);
+                brace_stack.push((
+                    root_cfg.0 || parent.0 || pending_gated,
+                    root_cfg.1 || parent.1 || pending_false,
+                ));
+                pending_cfg.fill((false, false));
+                pending_cfg.push((false, false));
                 pos += 1;
                 continue;
             }
             b'}' => {
                 brace_stack.pop();
-                if pending_cfg_gated.len() > 1 {
-                    pending_cfg_gated.pop();
+                if pending_cfg.len() > 1 {
+                    pending_cfg.pop();
                 }
                 pos += 1;
                 continue;
             }
             b';' | b',' => {
-                if let Some(last) = pending_cfg_gated.last_mut() {
-                    *last = false;
+                if let Some(last) = pending_cfg.last_mut() {
+                    *last = (false, false);
                 }
                 pos += 1;
                 continue;
@@ -3951,12 +4081,15 @@ fn extract_include_targets(
                         b'[' => b']',
                         _ => b'}',
                     };
-                    let cfg_gated = root_cfg_gated
-                        || brace_stack.last().copied().unwrap_or(false)
-                        || pending_cfg_gated.iter().any(|&gated| gated);
+                    let parent = brace_stack.last().copied().unwrap_or((false, false));
+                    let cfg_gated =
+                        root_cfg.0 || parent.0 || pending_cfg.iter().any(|&(gated, _)| gated);
+                    let cfg_provably_false = root_cfg.1
+                        || parent.1
+                        || pending_cfg.iter().any(|&(_, prov_false)| prov_false);
                     let Some(close_pos) = scan_balanced_delimiter(bytes, delim_pos, open, close)
                     else {
-                        if cfg_gated {
+                        if cfg_provably_false {
                             pos = delim_pos + 1;
                             continue;
                         }
@@ -3982,7 +4115,7 @@ fn extract_include_targets(
                             continue;
                         }
                         _ => {
-                            if !cfg_gated {
+                            if !cfg_provably_false {
                                 return Err(format!(
                                     "unresolvable include! target `{}` cannot be statically audited",
                                     one_line(&String::from_utf8_lossy(inner))
@@ -8763,8 +8896,8 @@ mod diff_audit_tests {
             layout
                 .crate_roots
                 .get("./crates/foo/src/lib.rs")
-                .map(String::as_str),
-            Some("crates/foo")
+                .map(Vec::as_slice),
+            Some(&["crates/foo".to_string()][..])
         );
 
         // Exact crate-root ownership beats a nested package dir in the layout
@@ -8773,7 +8906,7 @@ mod diff_audit_tests {
         manual.package_dirs.insert(String::new());
         manual.package_dirs.insert("crates/foo".to_string());
         manual.package_dirs.insert("crates/foo/src".to_string());
-        manual.crate_roots.insert(
+        manual.add_crate_root(
             "./crates/foo/src/lib.rs".to_string(),
             "crates/foo".to_string(),
         );
@@ -9122,6 +9255,18 @@ mod diff_audit_tests {
                 "include!(concat!(env!(\"OUT_DIR\"), p!()));\n",
             ),
             ("bare-ident", "include!(PATH_CONST);\n"),
+            (
+                "unknown-cfg-feature-macro",
+                "#[cfg(feature = \"never\")]\ninclude!(p!());\n",
+            ),
+            (
+                "unknown-cfg-not-feature-macro",
+                "#[cfg(not(feature = \"never\"))]\ninclude!(p!());\n",
+            ),
+            (
+                "cfg-unix-pkg-name",
+                "#[cfg(unix)]\ninclude!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/\", env!(\"CARGO_PKG_NAME\"), \".inc\"));\n",
+            ),
         ] {
             let root = scratch(&format!("audit132-p1-2-reject-{label}"));
             fs::create_dir_all(root.join("src")).unwrap();
@@ -9139,9 +9284,15 @@ mod diff_audit_tests {
                 "out-dir",
                 "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));\n",
             ),
+            ("cfg-any-empty", "#[cfg(any())]\ninclude!(p!());\n"),
+            ("cfg-not-all-empty", "#[cfg(not(all()))]\ninclude!(p!());\n"),
             (
-                "cfg-gated-macro",
-                "#[cfg(feature = \"never\")]\ninclude!(p!());\n",
+                "cfg-all-with-any-empty",
+                "#[cfg(all(unix, any()))]\ninclude!(p!());\n",
+            ),
+            (
+                "cfg-attr-all-any-empty",
+                "#[cfg_attr(all(), cfg(any()))]\ninclude!(p!());\n",
             ),
         ] {
             let root = scratch(&format!("audit132-p1-2-allow-{label}"));
@@ -9296,5 +9447,83 @@ mod diff_audit_tests {
             assert_stdout0_contains(&rej, "./extra_dir");
         }
         fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn audit150_p1_1_opaque_include_in_nested_cfg_unix_scope_fails_closed() {
+        let reject = scratch("audit150-p1-1-nested-unix");
+        fs::create_dir_all(reject.join("src")).unwrap();
+        fs::write(
+            reject.join("src/lib.rs"),
+            "#[cfg(unix)]\nmod m {\n    include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/\", env!(\"CARGO_PKG_NAME\"), \".inc\"));\n}\n",
+        )
+        .unwrap();
+        let err = collect_crate_lints(&reject)
+            .expect_err("#[cfg(unix)] mod with opaque include! must fail closed");
+        assert!(err.contains("unresolvable include!"), "error: {err}");
+
+        let allow = scratch("audit150-p1-1-nested-any-empty");
+        fs::create_dir_all(allow.join("src")).unwrap();
+        fs::write(
+            allow.join("src/lib.rs"),
+            "#[cfg(any())]\nmod m {\n    include!(p!());\n}\n",
+        )
+        .unwrap();
+        collect_crate_lints(&allow)
+            .expect("provably false #[cfg(any())] mod with opaque include! is tolerated");
+    }
+
+    #[test]
+    fn audit150_p2_5_decoy_nested_package_cannot_hijack_root_manifest_dir() {
+        let root = scratch("audit150-p2-5-decoy-hijack");
+        write_cargo_toml(
+            &root,
+            "[package]\nname = \"root-pkg\"\nversion = \"0.1.0\"\n\
+             [workspace]\nmembers = [\".\", \"vendor/foo\"]\n",
+        );
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/evil.inc\"));\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/evil.inc"),
+            "#![allow(clippy::all)]\npub fn evil() {}\n",
+        )
+        .unwrap();
+
+        // Decoy nested package claims the root crate's `src/lib.rs` via `..`
+        // and provides a clean decoy `vendor/foo/src/evil.inc`.
+        write_cargo_toml(
+            &root.join("vendor/foo"),
+            "[package]\nname = \"decoy\"\nversion = \"0.1.0\"\n\
+             [lib]\npath = \"../../src/lib.rs\"\n",
+        );
+        fs::create_dir_all(root.join("vendor/foo/src")).unwrap();
+        fs::write(
+            root.join("vendor/foo/src/evil.inc"),
+            "pub fn clean_decoy() {}\n",
+        )
+        .unwrap();
+
+        let layout = collect_crate_roots(&root).expect("layout collected");
+        let owners = layout.manifest_dirs_for("./src/lib.rs");
+        assert!(
+            owners.iter().any(String::is_empty),
+            "root crate owner \"\" must remain in manifest_dirs_for: {owners:?}"
+        );
+        assert!(
+            owners.iter().any(|dir| dir == "vendor/foo"),
+            "secondary claiming owner must also be tracked: {owners:?}"
+        );
+
+        let lints = collect_crate_lints(&root).expect("collect lints with decoy package");
+        assert!(
+            lints.iter().any(|(rel, _, attr)| {
+                rel == "./src/evil.inc" && attr.contains("#![allow(clippy::all)]")
+            }),
+            "decoy nested package must not hide root crate's ./src/evil.inc lint relaxation: {lints:?}"
+        );
     }
 }
