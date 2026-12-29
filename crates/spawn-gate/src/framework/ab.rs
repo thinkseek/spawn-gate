@@ -1386,16 +1386,17 @@ type NormalizedLineCounts = BTreeMap<u64, usize>;
 /// the set of base keys it may match (its raw hash plus every canonical
 /// rendering produced by comment-wrapper peeling), so a single line can never
 /// be counted as a match for two different base lines. Singleton key sets are
-/// kept in `exact` for the greedy fast path; multi-key sets live in
-/// `key_sets`, and `by_key` indexes every accepted key back to its sets so
-/// `count_common_lines` only visits sets that touch a key present in the base
-/// blob (instead of scanning every distinct candidate line for each deleted
-/// blob).
+/// kept in `exact` for the greedy fast path; each distinct multi-key set is
+/// stored once in `key_sets` under a numeric ID, and `by_key` indexes every
+/// accepted key to those IDs so `count_common_lines` only visits sets that
+/// touch a key present in the base blob without cloning key vectors per key.
 #[derive(Debug, Default, Clone)]
 struct CandidateLineCounts {
     exact: BTreeMap<u64, usize>,
-    key_sets: BTreeMap<Vec<u64>, usize>,
-    by_key: BTreeMap<u64, BTreeSet<Vec<u64>>>,
+    key_sets: BTreeMap<u32, (Vec<u64>, usize)>,
+    key_set_ids: BTreeMap<Vec<u64>, u32>,
+    next_key_set_id: u32,
+    by_key: BTreeMap<u64, BTreeSet<u32>>,
     total: usize,
 }
 
@@ -1735,11 +1736,16 @@ fn strip_comment_wrapper_range(line: &str, start: usize, end: usize) -> Option<(
     Some((next_start, next_end))
 }
 
+/// Maximum comment-wrapper peel layers (and thus distinct payload renderings)
+/// inspected per candidate line. Bounds adversarial nesting to linear work per
+/// line instead of quadratic rescanning/peeling.
+const MAX_PEEL_LAYERS: usize = 32;
+
 /// Visit every canonical payload of one non-code line as outer comment
-/// wrappers are peeled. The slice-index loop is bounded by the line length
-/// (no fixed depth cap) and never early-returns on an inner `//` payload, so
-/// nested line/block/documentation wrappers still reach embedded code while
-/// each intermediate comment-only payload is also yielded for matching
+/// wrappers are peeled. Peeling is bounded to [`MAX_PEEL_LAYERS`] layers per
+/// line and never early-returns on an inner `//` payload, so nested
+/// line/block/documentation wrappers still reach embedded code while each
+/// intermediate comment-only payload is also yielded for matching
 /// comment-only base lines.
 fn for_each_comment_payload(trimmed: &str, mut visit: impl FnMut(&str)) {
     if let Some(code) = compact_similarity_code(trimmed) {
@@ -1751,7 +1757,11 @@ fn for_each_comment_payload(trimmed: &str, mut visit: impl FnMut(&str)) {
     let mut start = 0usize;
     let mut end = line.len();
     trim_comment_range(line, &mut start, &mut end);
-    while let Some((mut next_start, mut next_end)) = strip_comment_wrapper_range(line, start, end) {
+    let mut layers = 0usize;
+    while layers < MAX_PEEL_LAYERS
+        && let Some((mut next_start, mut next_end)) = strip_comment_wrapper_range(line, start, end)
+    {
+        layers += 1;
         trim_comment_range(line, &mut next_start, &mut next_end);
         if next_start >= next_end {
             break;
@@ -1779,11 +1789,10 @@ fn for_each_comment_payload(trimmed: &str, mut visit: impl FnMut(&str)) {
 fn candidate_similarity_canonical_hashes(trimmed: &str) -> Vec<u64> {
     let mut hashes = Vec::new();
     for_each_comment_payload(trimmed, |payload| {
-        let hash = fnv1a_64(payload.as_bytes());
-        if !hashes.contains(&hash) {
-            hashes.push(hash);
-        }
+        hashes.push(fnv1a_64(payload.as_bytes()));
     });
+    hashes.sort_unstable();
+    hashes.dedup();
     hashes
 }
 
@@ -1840,17 +1849,25 @@ fn accumulate_candidate_lines(bytes: &[u8], out: &mut CandidateLineCounts) -> us
         if trimmed.is_empty() {
             continue;
         }
-        let mut keys: BTreeSet<u64> = BTreeSet::new();
-        keys.insert(fnv1a_64(trimmed.as_bytes()));
+        let mut keys: Vec<u64> = Vec::new();
+        keys.push(fnv1a_64(trimmed.as_bytes()));
         keys.extend(candidate_similarity_canonical_hashes(trimmed));
-        let key_set: Vec<u64> = keys.into_iter().collect();
-        if key_set.len() == 1 {
-            *out.exact.entry(key_set[0]).or_default() += 1;
-        } else {
-            *out.key_sets.entry(key_set.clone()).or_default() += 1;
-            for &key in &key_set {
-                out.by_key.entry(key).or_default().insert(key_set.clone());
+        keys.sort_unstable();
+        keys.dedup();
+        if keys.len() == 1 {
+            *out.exact.entry(keys[0]).or_default() += 1;
+        } else if let Some(&id) = out.key_set_ids.get(&keys) {
+            if let Some((_, count)) = out.key_sets.get_mut(&id) {
+                *count += 1;
             }
+        } else {
+            let id = out.next_key_set_id;
+            out.next_key_set_id = out.next_key_set_id.wrapping_add(1);
+            for &key in &keys {
+                out.by_key.entry(key).or_default().insert(id);
+            }
+            out.key_set_ids.insert(keys.clone(), id);
+            out.key_sets.insert(id, (keys, 1));
         }
         out.total += 1;
         total += 1;
@@ -2167,27 +2184,30 @@ fn count_common_lines(base: &NormalizedLineCounts, candidate: &CandidateLineCoun
     }
     // Multi-key sets can only contribute when they touch a base key that still
     // has remaining capacity; collect them through the candidate hash index.
-    let mut flexible_keys: BTreeSet<Vec<u64>> = BTreeSet::new();
+    let mut flexible_ids: BTreeSet<u32> = BTreeSet::new();
     for (&key, &cap) in &remaining {
         if cap == 0 {
             continue;
         }
-        if let Some(sets) = candidate.by_key.get(&key) {
-            for set in sets {
-                flexible_keys.insert(set.clone());
-            }
+        if let Some(ids) = candidate.by_key.get(&key) {
+            flexible_ids.extend(ids.iter().copied());
         }
     }
-    if flexible_keys.is_empty() {
+    if flexible_ids.is_empty() {
         return common;
     }
-    let flexible: Vec<(Vec<u64>, usize)> = flexible_keys
-        .into_iter()
-        .filter_map(|set| candidate.key_sets.get(&set).map(|&count| (set, count)))
+    let flexible: Vec<(&[u64], usize)> = flexible_ids
+        .iter()
+        .filter_map(|id| {
+            candidate
+                .key_sets
+                .get(id)
+                .map(|(set, count)| (set.as_slice(), *count))
+        })
         .collect();
     let mut key_index: BTreeMap<u64, usize> = BTreeMap::new();
     for (set, _count) in &flexible {
-        for &key in set {
+        for &key in *set {
             if remaining.get(&key).is_some_and(|cap| *cap > 0) {
                 key_index.entry(key).or_insert(0);
             }
@@ -2215,7 +2235,7 @@ fn count_common_lines(base: &NormalizedLineCounts, candidate: &CandidateLineCoun
     for (idx, (set, count)) in flexible.iter().enumerate() {
         let item_node = item_base + idx;
         add_flow_edge(&mut graph, source, item_node, *count);
-        for &key in set {
+        for &key in *set {
             if let Some(&key_node) = key_index.get(&key) {
                 add_flow_edge(&mut graph, item_node, key_node, *count);
             }
@@ -4614,6 +4634,38 @@ mod tests {
             base_lines_covered(&commented_counts, commented_total, &wrapped_nested),
             "nested block/doc wrappers must match comment-only base lines"
         );
+    }
+
+    #[test]
+    fn audit117_move_similarity_peel_and_key_set_storage_are_bounded() {
+        let k = 4096usize;
+        let line = format!("{}x{}", "/*".repeat(k), "*/".repeat(k));
+        let start = std::time::Instant::now();
+        let cand = candidate_line_index(&line);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "deep nested comment peel must stay linear/bounded, took {elapsed:?}"
+        );
+        assert_eq!(cand.total, 1);
+        assert!(
+            cand.by_key.len() <= MAX_PEEL_LAYERS + 2,
+            "payload count must be bounded by MAX_PEEL_LAYERS: {}",
+            cand.by_key.len()
+        );
+        assert_eq!(cand.key_sets.len(), 1, "one distinct key set");
+        for (set, count) in cand.key_sets.values() {
+            assert!(*count == 1);
+            assert!(set.len() <= MAX_PEEL_LAYERS + 2);
+        }
+        for ids in cand.by_key.values() {
+            assert_eq!(ids.len(), 1, "by_key must index set IDs, not clone sets");
+        }
+        // Identical key sets are stored once and counted.
+        let repeated = candidate_line_index(&format!("{line}\n{line}\n"));
+        assert_eq!(repeated.total, 2);
+        assert_eq!(repeated.key_sets.len(), 1);
+        assert_eq!(repeated.key_sets.values().next().map(|(_, c)| *c), Some(2));
     }
 
     #[test]
