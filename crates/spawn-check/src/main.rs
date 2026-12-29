@@ -10,6 +10,8 @@ use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use syn::visit::{self, Visit};
+
 use spawn_check::{
     CheckKind, Diagnostic, ExplicitPathRole, LintAuditMode, MoveCheckReport, RawDiffRecord,
     Severity, TreeModeEntry, audit_cargo_manifest, audit_core_purity_ratcheted,
@@ -271,11 +273,11 @@ fn cmd_audit_lints(args: &[String]) -> ExitCode {
         let diags = if let Some(explicit) = mode {
             audit_rust_lints(path, &src, explicit)
         } else {
-            // SC-12: implicit mode recognizes bare `lib.rs`/`main.rs` crate
-            // roots AND `src/bin/<tool>.rs` / `src/bin/<tool>/main.rs` target
-            // roots anywhere beneath a `src/` directory, not just
-            // `/src/lib.rs` + `/src/main.rs`.
-            let is_root = audit_path_is_crate_root(path);
+            // SC-12 + Audit 86 P1-7: implicit mode resolves the nearest
+            // Cargo.toml `[lib].path` / `[[bin]].path` target roots first; only
+            // when no manifest exists does it fall back to the path heuristic
+            // (`lib.rs`/`main.rs`, `src/bin/<tool>.rs`, ...).
+            let is_root = audit_path_is_crate_root_resolved(path);
             audit_crate_lint_attrs(path, &src, is_root)
         };
         if print_diagnostics(&diags) {
@@ -429,6 +431,125 @@ fn path_attr_value(attrs: &[syn::Attribute]) -> Option<String> {
         }
     }
     None
+}
+
+/// Collect every `path = "..."` value nested inside `#[cfg_attr(..., ...)]`
+/// payloads (including nested `cfg_attr` compositions). Audit 86 P1-3: every
+/// possible cfg_attr path branch is modeled so a conditionally redirected
+/// module cannot hide a production file.
+fn cfg_attr_path_values(attrs: &[syn::Attribute]) -> Vec<String> {
+    let mut values = Vec::new();
+    for attr in attrs {
+        if !attr_path_is_named(attr.path(), "cfg_attr") {
+            continue;
+        }
+        if let syn::Meta::List(list) = &attr.meta
+            && let Ok(entries) = parse_cfg_meta_entries(&list.tokens)
+        {
+            for meta in entries.iter().skip(1) {
+                collect_cfg_attr_paths(meta, &mut values);
+            }
+        }
+    }
+    values
+}
+
+fn collect_cfg_attr_paths(meta: &syn::Meta, values: &mut Vec<String>) {
+    match meta {
+        syn::Meta::NameValue(nv) if meta_path_is_named(&nv.path, "path") => {
+            if let syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(lit),
+                ..
+            }) = &nv.value
+            {
+                values.push(lit.value());
+            }
+        }
+        syn::Meta::List(list) if meta_path_is_named(&list.path, "cfg_attr") => {
+            if let Ok(entries) = parse_cfg_meta_entries(&list.tokens) {
+                for inner in entries.iter().skip(1) {
+                    collect_cfg_attr_paths(inner, values);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Attributes attached to one `syn::Item` (for cfg-gating the include scan).
+fn audit_item_attrs(item: &syn::Item) -> &[syn::Attribute] {
+    match item {
+        syn::Item::Const(i) => &i.attrs,
+        syn::Item::Enum(i) => &i.attrs,
+        syn::Item::ExternCrate(i) => &i.attrs,
+        syn::Item::Fn(i) => &i.attrs,
+        syn::Item::ForeignMod(i) => &i.attrs,
+        syn::Item::Impl(i) => &i.attrs,
+        syn::Item::Macro(i) => &i.attrs,
+        syn::Item::Mod(i) => &i.attrs,
+        syn::Item::Static(i) => &i.attrs,
+        syn::Item::Struct(i) => &i.attrs,
+        syn::Item::Trait(i) => &i.attrs,
+        syn::Item::TraitAlias(i) => &i.attrs,
+        syn::Item::Type(i) => &i.attrs,
+        syn::Item::Union(i) => &i.attrs,
+        syn::Item::Use(i) => &i.attrs,
+        _ => &[],
+    }
+}
+
+fn audit_stmt_attrs(stmt: &syn::Stmt) -> &[syn::Attribute] {
+    match stmt {
+        syn::Stmt::Local(local) => &local.attrs,
+        syn::Stmt::Item(item) => audit_item_attrs(item),
+        syn::Stmt::Expr(expr, _) => audit_expr_attrs(expr),
+        syn::Stmt::Macro(mac) => &mac.attrs,
+    }
+}
+
+fn audit_expr_attrs(expr: &syn::Expr) -> &[syn::Attribute] {
+    match expr {
+        syn::Expr::Array(e) => &e.attrs,
+        syn::Expr::Assign(e) => &e.attrs,
+        syn::Expr::Async(e) => &e.attrs,
+        syn::Expr::Await(e) => &e.attrs,
+        syn::Expr::Binary(e) => &e.attrs,
+        syn::Expr::Block(e) => &e.attrs,
+        syn::Expr::Break(e) => &e.attrs,
+        syn::Expr::Call(e) => &e.attrs,
+        syn::Expr::Cast(e) => &e.attrs,
+        syn::Expr::Closure(e) => &e.attrs,
+        syn::Expr::Const(e) => &e.attrs,
+        syn::Expr::Continue(e) => &e.attrs,
+        syn::Expr::Field(e) => &e.attrs,
+        syn::Expr::ForLoop(e) => &e.attrs,
+        syn::Expr::Group(e) => &e.attrs,
+        syn::Expr::If(e) => &e.attrs,
+        syn::Expr::Index(e) => &e.attrs,
+        syn::Expr::Infer(e) => &e.attrs,
+        syn::Expr::Let(e) => &e.attrs,
+        syn::Expr::Lit(e) => &e.attrs,
+        syn::Expr::Loop(e) => &e.attrs,
+        syn::Expr::Macro(e) => &e.attrs,
+        syn::Expr::Match(e) => &e.attrs,
+        syn::Expr::MethodCall(e) => &e.attrs,
+        syn::Expr::Paren(e) => &e.attrs,
+        syn::Expr::Path(e) => &e.attrs,
+        syn::Expr::Range(e) => &e.attrs,
+        syn::Expr::RawAddr(e) => &e.attrs,
+        syn::Expr::Reference(e) => &e.attrs,
+        syn::Expr::Repeat(e) => &e.attrs,
+        syn::Expr::Return(e) => &e.attrs,
+        syn::Expr::Struct(e) => &e.attrs,
+        syn::Expr::Try(e) => &e.attrs,
+        syn::Expr::TryBlock(e) => &e.attrs,
+        syn::Expr::Tuple(e) => &e.attrs,
+        syn::Expr::Unary(e) => &e.attrs,
+        syn::Expr::Unsafe(e) => &e.attrs,
+        syn::Expr::While(e) => &e.attrs,
+        syn::Expr::Yield(e) => &e.attrs,
+        _ => &[],
+    }
 }
 
 /// Parse comma-separated `Meta` arms from a cfg predicate token stream
@@ -594,6 +715,75 @@ fn audit_path_is_crate_root(path: &str) -> bool {
     audit_is_src_target_root(&rel_slash)
 }
 
+/// Resolve whether `path` is a Cargo crate root using the nearest ancestor
+/// `Cargo.toml` `[lib].path` / `[[bin]].path` declarations (Audit 86 P1-7),
+/// falling back to [`audit_path_is_crate_root`] only when no manifest exists.
+fn audit_path_is_crate_root_resolved(path: &str) -> bool {
+    let abs = audit_abs_path(Path::new(path));
+    let Some(start_dir) = abs.parent() else {
+        return audit_path_is_crate_root(path);
+    };
+    let mut cursor = Some(start_dir);
+    let mut manifest_dir: Option<PathBuf> = None;
+    while let Some(dir) = cursor {
+        let manifest = dir.join("Cargo.toml");
+        if fs::symlink_metadata(&manifest).is_ok_and(|meta| meta.file_type().is_file()) {
+            manifest_dir = Some(dir.to_path_buf());
+            break;
+        }
+        cursor = dir.parent();
+    }
+    let Some(manifest_dir) = manifest_dir else {
+        return audit_path_is_crate_root(path);
+    };
+    let manifest_path = manifest_dir.join("Cargo.toml");
+    let Ok(toml_source) = fs::read_to_string(&manifest_path) else {
+        return audit_path_is_crate_root(path);
+    };
+    let Ok(value) = toml::from_str::<toml::Value>(&toml_source) else {
+        return audit_path_is_crate_root(path);
+    };
+    let Some(table) = value.as_table() else {
+        return audit_path_is_crate_root(path);
+    };
+    let key = audit_abs_key(&abs);
+    let mut explicit_roots: BTreeSet<String> = BTreeSet::new();
+    let mut has_explicit_lib_path = false;
+    if let Some(lib) = table.get("lib").and_then(toml::Value::as_table)
+        && let Some(rel) = lib.get("path").and_then(toml::Value::as_str)
+    {
+        has_explicit_lib_path = true;
+        explicit_roots.insert(audit_abs_key(&manifest_dir.join(rel)));
+    }
+    if let Some(bins) = table.get("bin").and_then(toml::Value::as_array) {
+        for bin in bins {
+            if let Some(rel) = bin
+                .as_table()
+                .and_then(|entry| entry.get("path"))
+                .and_then(toml::Value::as_str)
+            {
+                explicit_roots.insert(audit_abs_key(&manifest_dir.join(rel)));
+            }
+        }
+    }
+    if explicit_roots.contains(&key) {
+        return true;
+    }
+    if !audit_path_is_crate_root(path) {
+        return false;
+    }
+    if has_explicit_lib_path {
+        let manifest_key = audit_abs_key(&manifest_dir);
+        let rel = key
+            .strip_prefix(&format!("{manifest_key}/"))
+            .unwrap_or(&key);
+        if rel == "src/lib.rs" || rel == "lib.rs" {
+            return false;
+        }
+    }
+    true
+}
+
 /// Parent directory of a declaring file, falling back to `.` for a root-level
 /// path. Module resolution places a non-`mod.rs` declaring file's pathless
 /// children in its parent directory (R5 P1-4).
@@ -682,6 +872,8 @@ struct AuditDeclCtx {
     test_stack: bool,
     /// Audited source root containing this context.
     root_abs: PathBuf,
+    /// Physical source-file directory used to resolve `include!` paths.
+    include_base: PathBuf,
 }
 
 /// One resolved module edge in the R6 P2-4 `(file_key, force_parent)` state
@@ -701,102 +893,302 @@ struct AuditEdge {
     gated: bool,
     /// Force-parent mode for expanding the target file's outgoing edges.
     target_force: bool,
+    /// True for explicit `#[path]` / `cfg_attr(path)` / `include!` targets
+    /// (which must fail closed on out-of-root or non-regular targets).
+    explicit: bool,
 }
 
-/// Recursively enumerate module edges from one `syn::ItemMod`. Out-of-line
-/// declarations emit resolved candidate keys with their cumulative test gate
-/// and the target's force-parent mode; inline blocks recurse into their body
-/// with a virtual declaring file and the accumulated predicate (R5 P2-3).
+/// Extract a statically-known string path from an include macro argument token
+/// list: a single string literal or `concat!("a", "b", ...)` of literals.
+fn extract_include_tokens_path(tokens: proc_macro2::TokenStream) -> Option<String> {
+    let trees: Vec<proc_macro2::TokenTree> = tokens.into_iter().collect();
+    let mut trimmed = trees.as_slice();
+    while trimmed
+        .last()
+        .is_some_and(|tree| matches!(tree, proc_macro2::TokenTree::Punct(p) if p.as_char() == ','))
+    {
+        trimmed = &trimmed[..trimmed.len() - 1];
+    }
+    let first = trimmed.first()?;
+    match first {
+        proc_macro2::TokenTree::Literal(lit) => {
+            let stream =
+                proc_macro2::TokenStream::from(proc_macro2::TokenTree::Literal(lit.clone()));
+            syn::parse2::<syn::LitStr>(stream)
+                .ok()
+                .map(|lit| lit.value())
+        }
+        proc_macro2::TokenTree::Ident(ident) if normalize_ident(&ident.to_string()) == "concat" => {
+            let is_bang = matches!(
+                trimmed.get(1),
+                Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '!'
+            );
+            let Some(proc_macro2::TokenTree::Group(group)) = trimmed.get(2) else {
+                return None;
+            };
+            if !is_bang {
+                return None;
+            }
+            let mut out = String::new();
+            let inner: Vec<proc_macro2::TokenTree> = group.stream().into_iter().collect();
+            let mut start = 0usize;
+            for (idx, tree) in inner.iter().enumerate() {
+                let comma = matches!(tree, proc_macro2::TokenTree::Punct(p) if p.as_char() == ',');
+                if comma || idx + 1 == inner.len() {
+                    let end = if comma { idx } else { idx + 1 };
+                    let chunk: proc_macro2::TokenStream =
+                        inner[start..end].iter().cloned().collect();
+                    if !chunk.is_empty() {
+                        out.push_str(&extract_include_tokens_path(chunk)?);
+                    }
+                    start = idx + 1;
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// Extract the literal path argument of an `include!("...")` macro.
+fn include_macro_path(macro_item: &syn::Macro) -> Option<String> {
+    let last = macro_item.path.segments.last()?;
+    if normalize_ident(&last.ident.to_string()) != "include" {
+        return None;
+    }
+    extract_include_tokens_path(macro_item.tokens.clone())
+}
+
+/// Resolve a path relative to `base` and normalize it to an absolute slash key.
+fn audit_relative_target(parent: &Path, raw: &str) -> String {
+    let slash = raw.replace('\\', "/");
+    let candidate = Path::new(&slash);
+    if candidate.is_absolute() {
+        audit_abs_key(candidate)
+    } else {
+        audit_abs_key(&parent.join(candidate))
+    }
+}
+
+/// AST visitor that models every `mod` / `#[path]` / `cfg_attr(path)` /
+/// `include!` edge in one physical file, including nested and local
+/// `Item::Mod` blocks and macros inside function bodies (Audit 86 P1-3/P1-4).
+struct AuditEdgeVisitor<'a> {
+    declaring: PathBuf,
+    force_parent: bool,
+    root_abs: PathBuf,
+    include_base: PathBuf,
+    gate: bool,
+    edges: &'a mut Vec<AuditEdge>,
+}
+
+impl AuditEdgeVisitor<'_> {
+    fn current_ctx(&self) -> AuditDeclCtx {
+        AuditDeclCtx {
+            declaring: self.declaring.clone(),
+            force_parent: self.force_parent,
+            test_stack: self.gate,
+            root_abs: self.root_abs.clone(),
+            include_base: self.include_base.clone(),
+        }
+    }
+
+    fn push_include_edge(&mut self, raw_path: &str) {
+        let target = audit_relative_target(&self.include_base, raw_path);
+        self.edges.push(AuditEdge {
+            target,
+            gated: self.gate,
+            target_force: true,
+            explicit: true,
+        });
+    }
+
+    /// Recursively scan an opaque macro token stream for nested `include!`
+    /// invocations (`wrapper!(include!("evil.rs"))`, `cfg_if! { include!(..) }`).
+    fn scan_macro_tokens(&mut self, stream: &proc_macro2::TokenStream) {
+        let trees: Vec<proc_macro2::TokenTree> = stream.clone().into_iter().collect();
+        let mut i = 0usize;
+        while i < trees.len() {
+            if let proc_macro2::TokenTree::Group(group) = &trees[i] {
+                self.scan_macro_tokens(&group.stream());
+                i += 1;
+                continue;
+            }
+            if let proc_macro2::TokenTree::Ident(ident) = &trees[i] {
+                let mut last_name = normalize_ident(&ident.to_string());
+                let mut j = i;
+                loop {
+                    let is_colon = |tree: Option<&proc_macro2::TokenTree>| matches!(tree, Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == ':');
+                    if is_colon(trees.get(j + 1))
+                        && is_colon(trees.get(j + 2))
+                        && let Some(proc_macro2::TokenTree::Ident(next)) = trees.get(j + 3)
+                    {
+                        last_name = normalize_ident(&next.to_string());
+                        j += 3;
+                    } else {
+                        break;
+                    }
+                }
+                let is_bang = matches!(
+                    trees.get(j + 1),
+                    Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '!'
+                );
+                if last_name == "include"
+                    && is_bang
+                    && let Some(proc_macro2::TokenTree::Group(group)) = trees.get(j + 2)
+                    && let Some(path) = extract_include_tokens_path(group.stream())
+                {
+                    self.push_include_edge(&path);
+                }
+                i = j + 1;
+                continue;
+            }
+            i += 1;
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for AuditEdgeVisitor<'_> {
+    fn visit_item(&mut self, node: &'ast syn::Item) {
+        if let syn::Item::Mod(module) = node {
+            let ctx = self.current_ctx();
+            walk_audit_mod(module, &ctx, self.edges);
+            return;
+        }
+        let saved = self.gate;
+        if cfg_attrs_require_test(audit_item_attrs(node)) {
+            self.gate = true;
+        }
+        visit::visit_item(self, node);
+        self.gate = saved;
+    }
+
+    fn visit_stmt(&mut self, node: &'ast syn::Stmt) {
+        let saved = self.gate;
+        if cfg_attrs_require_test(audit_stmt_attrs(node)) {
+            self.gate = true;
+        }
+        visit::visit_stmt(self, node);
+        self.gate = saved;
+    }
+
+    fn visit_expr(&mut self, node: &'ast syn::Expr) {
+        let saved = self.gate;
+        if cfg_attrs_require_test(audit_expr_attrs(node)) {
+            self.gate = true;
+        }
+        visit::visit_expr(self, node);
+        self.gate = saved;
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        if let Some(path) = include_macro_path(node) {
+            self.push_include_edge(&path);
+        }
+        self.scan_macro_tokens(&node.tokens);
+        visit::visit_macro(self, node);
+    }
+}
+
+/// Recursively enumerate module/include edges from one `syn::ItemMod`.
+/// Out-of-line declarations emit resolved candidate keys for every direct
+/// `#[path]` and `cfg_attr(..., path = ...)` branch plus the conventional
+/// pathless candidates; inline blocks recurse into ALL body items (modules,
+/// functions, local modules, macros) with each possible declaring base.
 fn walk_audit_mod(module: &syn::ItemMod, ctx: &AuditDeclCtx, edges: &mut Vec<AuditEdge>) {
     let gate = ctx.test_stack || cfg_attrs_require_test(&module.attrs);
     let name = module.ident.to_string();
-    let path_attr = path_attr_value(&module.attrs);
+    let direct_path = path_attr_value(&module.attrs);
+    let cfg_paths = cfg_attr_path_values(&module.attrs);
+    let mut explicit_paths = Vec::new();
+    if let Some(direct) = &direct_path {
+        explicit_paths.push(direct.clone());
+    }
+    explicit_paths.extend(cfg_paths);
     match &module.content {
         None => {
-            let target_force = path_attr.is_some();
-            for candidate in resolve_audit_mod_candidates(
-                &ctx.declaring,
-                &name,
-                path_attr.as_deref(),
-                ctx.force_parent,
-                &ctx.root_abs,
-            ) {
-                edges.push(AuditEdge {
-                    target: candidate,
-                    gated: gate,
-                    target_force,
-                });
+            if !explicit_paths.is_empty() {
+                let parent = parent_dir_or_dot(&ctx.declaring);
+                for attr_path in &explicit_paths {
+                    edges.push(AuditEdge {
+                        target: audit_relative_target(&parent, attr_path),
+                        gated: gate,
+                        target_force: true,
+                        explicit: true,
+                    });
+                }
+            }
+            // A direct `#[path]` replaces default resolution; cfg_attr paths
+            // are conditional so the pathless default branch is also modeled
+            // as production-reachable.
+            if direct_path.is_none() {
+                for candidate in resolve_audit_mod_candidates(
+                    &ctx.declaring,
+                    &name,
+                    None,
+                    ctx.force_parent,
+                    &ctx.root_abs,
+                ) {
+                    edges.push(AuditEdge {
+                        target: candidate,
+                        gated: gate,
+                        target_force: false,
+                        explicit: false,
+                    });
+                }
             }
         }
         Some((_brace, items)) => {
-            // Virtual declaring file for this inline block's children,
-            // mirroring `move_check::inline_virtual_declaring`. Codex High
-            // R15 F5: a raw ident (`r#inner`) maps to the FS name `inner`.
             let fs_name = module_fs_name(&name);
             let default_base = if ctx.force_parent {
                 parent_dir_or_dot(&ctx.declaring).join(fs_name)
             } else {
                 audit_module_directory(&ctx.declaring, &ctx.root_abs).join(fs_name)
             };
-            let (child_declaring, child_force) = match path_attr {
-                Some(attr_path) => {
-                    let attr_slash = attr_path.replace('\\', "/");
-                    let attr = Path::new(&attr_slash);
-                    // Codex High R12 Finding 4: relative explicit paths may
-                    // contain lexical `..` segments (e.g.
-                    // `#[path = "../custom"] mod inner { ... }`); join them
-                    // with the declaring file's parent and lexically normalize
-                    // via `audit_abs_path`, exactly as
-                    // `resolve_audit_mod_candidates` does for out-of-line
-                    // edges. The old ParentDir rejection substituted the
-                    // conventional `src/<mod>/mod.rs` directory, so the
-                    // inline block's descendants were classified against the
-                    // wrong directory (a `src/inner/helper.rs` decoy could be
-                    // excluded while the real `custom/helper.rs` was missed).
-                    // Only absolute spellings fall back to the conventional
-                    // layout (the out-of-line resolver rejects them too).
-                    let safe = !attr.is_absolute();
-                    if safe {
-                        let parent = parent_dir_or_dot(&ctx.declaring);
-                        let joined = audit_abs_path(&parent.join(attr));
-                        // Codex High R14 P2-2: this is an INLINE module with a
-                        // body, so the `#[path]` spelling is the directory base
-                        // for its children EVEN when it ends in `.rs`. rustc
-                        // resolves `#[path = "fixtures.rs"] mod inner {
-                        // mod helper; }` to `fixtures.rs/helper.rs`; treating
-                        // `fixtures.rs` as an explicit file with force-parent
-                        // wrongly sent `helper` to `src/helper.rs`. The virtual
-                        // declaring file is therefore always
-                        // `<joined>/mod.rs` with `force_parent = false`.
-                        (joined.join("mod.rs"), false)
-                    } else {
-                        (default_base.join("mod.rs"), false)
-                    }
+            let parent = parent_dir_or_dot(&ctx.declaring);
+            let mut bases: Vec<PathBuf> = Vec::new();
+            for attr_path in &explicit_paths {
+                let attr_slash = attr_path.replace('\\', "/");
+                let attr = Path::new(&attr_slash);
+                let joined = if attr.is_absolute() {
+                    audit_abs_path(attr)
+                } else {
+                    audit_abs_path(&parent.join(attr))
+                };
+                if !bases.contains(&joined) {
+                    bases.push(joined);
                 }
-                None => (default_base.join("mod.rs"), false),
-            };
-            let child_ctx = AuditDeclCtx {
-                declaring: child_declaring,
-                force_parent: child_force,
-                test_stack: gate,
-                root_abs: ctx.root_abs.clone(),
-            };
-            for item in items {
-                if let syn::Item::Mod(child) = item {
-                    walk_audit_mod(child, &child_ctx, edges);
+            }
+            if direct_path.is_none() && !bases.contains(&default_base) {
+                bases.push(default_base);
+            }
+            for base in bases {
+                let child_ctx = AuditDeclCtx {
+                    declaring: base.join("mod.rs"),
+                    force_parent: false,
+                    test_stack: gate,
+                    root_abs: ctx.root_abs.clone(),
+                    include_base: ctx.include_base.clone(),
+                };
+                let mut visitor = AuditEdgeVisitor {
+                    declaring: child_ctx.declaring.clone(),
+                    force_parent: child_ctx.force_parent,
+                    root_abs: child_ctx.root_abs.clone(),
+                    include_base: child_ctx.include_base.clone(),
+                    gate,
+                    edges,
+                };
+                for item in items {
+                    visitor.visit_item(item);
                 }
             }
         }
     }
 }
 
-/// Enumerate the outgoing module edges of one physical file under a specific
-/// `force_parent` state (R6 P2-4). The state graph is keyed by
-/// `(absolute file key, force_parent)` because the same file reached through an
-/// explicit `#[path]` (parent-directory resolution) and through a pathless
-/// declaration (stem/`mod.rs` resolution) must expand its pathless children
-/// differently — e.g. `custom/loader.rs` via `#[path = "custom/loader.rs"]`
-/// resolves `mod shared;` to `custom/shared.rs`, not `custom/loader/shared.rs`.
+/// Enumerate the outgoing module/include edges of one physical file under a
+/// specific `force_parent` state (R6 P2-4). The state graph is keyed by
+/// `(absolute file key, force_parent)`.
 fn collect_audit_state_edges(
     key: &str,
     force_parent: bool,
@@ -811,17 +1203,18 @@ fn collect_audit_state_edges(
         .get(key)
         .cloned()
         .unwrap_or_else(|| parent_dir_or_dot(&declaring));
-    let ctx = AuditDeclCtx {
+    let include_base = parent_dir_or_dot(&declaring);
+    let mut edges = Vec::new();
+    let mut visitor = AuditEdgeVisitor {
         declaring,
         force_parent,
-        test_stack: false,
         root_abs,
+        include_base,
+        gate: false,
+        edges: &mut edges,
     };
-    let mut edges = Vec::new();
     for item in &file.items {
-        if let syn::Item::Mod(module) = item {
-            walk_audit_mod(module, &ctx, &mut edges);
-        }
+        visitor.visit_item(item);
     }
     edges
 }
@@ -1396,6 +1789,121 @@ fn drain_audit_test_queue(
     }
 }
 
+/// Effective root directories for containment checks: a file root covers its
+/// parent directory, a directory root covers itself.
+fn audit_root_dirs(roots: &[PathBuf]) -> Vec<PathBuf> {
+    roots
+        .iter()
+        .map(|root| {
+            let abs = audit_abs_path(root);
+            if abs.is_file() {
+                parent_dir_or_dot(&abs)
+            } else {
+                abs
+            }
+        })
+        .collect()
+}
+
+fn audit_root_for_key(key: &str, effective_roots: &[PathBuf]) -> PathBuf {
+    let declaring = PathBuf::from(key);
+    effective_roots
+        .iter()
+        .filter(|root| declaring.starts_with(root))
+        .max_by_key(|root| root.components().count())
+        .cloned()
+        .unwrap_or_else(|| parent_dir_or_dot(&declaring))
+}
+
+/// Augment `files` with every regular file reachable through explicit
+/// `#[path]` / `cfg_attr(path)` / `include!` targets regardless of extension,
+/// and fail closed when an explicit/include edge escapes the audited roots or
+/// resolves to a symlink / non-regular existing target (Audit 86 P1-3/P1-4).
+fn discover_audit_targets(files: &mut Vec<PathBuf>, roots: &[PathBuf]) -> Result<(), String> {
+    let root_dirs = audit_root_dirs(roots);
+    let root_abs: Vec<PathBuf> = roots.iter().map(|root| audit_abs_path(root)).collect();
+    let mut effective_roots: Vec<PathBuf> = Vec::new();
+    for root in &root_abs {
+        if root.is_file() {
+            effective_roots.push(parent_dir_or_dot(root));
+        } else {
+            effective_roots.push(root.clone());
+            effective_roots.push(root.join("src"));
+        }
+    }
+    let mut seen: BTreeSet<String> = files.iter().map(|path| audit_abs_key(path)).collect();
+    let mut parsed: BTreeMap<String, syn::File> = BTreeMap::new();
+    let mut idx = 0usize;
+    while idx < files.len() {
+        let path = files[idx].clone();
+        idx += 1;
+        let key = audit_abs_key(&path);
+        if parsed.contains_key(&key) {
+            continue;
+        }
+        let path_text = path.to_string_lossy();
+        let Ok(src) = read_regular_file_bounded(&path_text) else {
+            continue;
+        };
+        let Ok(file) = spawn_check::parse_rust_source(&path_text, &src) else {
+            continue;
+        };
+        parsed.insert(key.clone(), file);
+        let root = audit_root_for_key(&key, &effective_roots);
+        let mut root_for = BTreeMap::new();
+        root_for.insert(key.clone(), root);
+        for force in [false, true] {
+            let edges = collect_audit_state_edges(&key, force, &parsed, &root_for);
+            for edge in edges {
+                let target_path = Path::new(&edge.target);
+                let inside_root = root_dirs.iter().any(|dir| target_path.starts_with(dir));
+                if !inside_root {
+                    let kind = if edge.explicit {
+                        "explicit module/include target"
+                    } else {
+                        "module target"
+                    };
+                    return Err(format!(
+                        "{kind} `{}` from `{key}` escapes audited root",
+                        edge.target
+                    ));
+                }
+                match fs::symlink_metadata(target_path) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(format!(
+                            "stat explicit module/include target `{}`: {err}",
+                            edge.target
+                        ));
+                    }
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(format!(
+                                "symlink target `{}` is forbidden in audit-core input",
+                                edge.target
+                            ));
+                        }
+                        if !meta.file_type().is_file() {
+                            if edge.explicit {
+                                return Err(format!(
+                                    "explicit module/include target `{}` is not a regular file",
+                                    edge.target
+                                ));
+                            }
+                            continue;
+                        }
+                        if seen.insert(edge.target.clone()) {
+                            files.push(PathBuf::from(&edge.target));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    files.sort();
+    Ok(())
+}
+
 fn cmd_audit_core(args: &[String]) -> ExitCode {
     if args.is_empty() {
         eprintln!("missing <spawn-core-src-dir>...");
@@ -1410,6 +1918,10 @@ fn cmd_audit_core(args: &[String]) -> ExitCode {
         }
     }
     files.sort();
+    if let Err(err) = discover_audit_targets(&mut files, &roots) {
+        eprintln!("spawn-check audit-core: {}", escape_control_bytes(&err));
+        return ExitCode::from(2);
+    }
     let excluded = cfg_test_excluded_paths(&files, &roots);
     let mut failed = false;
     let mut baselined_total = 0usize;
@@ -4201,6 +4713,7 @@ mod r15_main_tests {
             force_parent: false,
             test_stack: false,
             root_abs: src_root.clone(),
+            include_base: src_root.clone(),
         };
         let mut edges = Vec::new();
         walk_audit_mod(module, &ctx, &mut edges);

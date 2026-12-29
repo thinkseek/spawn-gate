@@ -429,6 +429,27 @@ struct ProducedFuture<'ast> {
 }
 
 impl<'ast> Visit<'ast> for BodyInspector<'_, 'ast> {
+    fn visit_stmt(&mut self, node: &'ast Stmt) {
+        if attrs_provably_inactive_in_test(stmt_attrs(node)) {
+            return;
+        }
+        visit::visit_stmt(self, node);
+    }
+
+    fn visit_item(&mut self, node: &'ast syn::Item) {
+        if attrs_provably_inactive_in_test(item_attrs(node)) {
+            return;
+        }
+        visit::visit_item(self, node);
+    }
+
+    fn visit_expr(&mut self, node: &'ast Expr) {
+        if attrs_provably_inactive_in_test(expr_attrs(node)) {
+            return;
+        }
+        visit::visit_expr(self, node);
+    }
+
     fn visit_item_fn(&mut self, _node: &'ast ItemFn) {
         // Codex High R3 P2-7: a nested `fn` item is a separate definition
         // that is not executed by the enclosing test; assertions inside it
@@ -534,7 +555,7 @@ impl<'ast> Visit<'ast> for BodyInspector<'_, 'ast> {
             .path
             .segments
             .last()
-            .map(|seg| seg.ident.to_string())
+            .map(|seg| normalized_ident(&seg.ident))
             .unwrap_or_default();
         let start = mac.path.span().start();
         let line = start.line;
@@ -1030,6 +1051,201 @@ impl<'ast> BodyInspector<'_, 'ast> {
     }
 }
 
+/// Attributes attached to one statement node.
+fn stmt_attrs(stmt: &Stmt) -> &[Attribute] {
+    match stmt {
+        Stmt::Local(local) => &local.attrs,
+        Stmt::Item(item) => item_attrs(item),
+        Stmt::Expr(expr, _) => expr_attrs(expr),
+        Stmt::Macro(mac) => &mac.attrs,
+    }
+}
+
+/// Attributes attached to one item node.
+fn item_attrs(item: &syn::Item) -> &[Attribute] {
+    match item {
+        syn::Item::Const(i) => &i.attrs,
+        syn::Item::Enum(i) => &i.attrs,
+        syn::Item::ExternCrate(i) => &i.attrs,
+        syn::Item::Fn(i) => &i.attrs,
+        syn::Item::ForeignMod(i) => &i.attrs,
+        syn::Item::Impl(i) => &i.attrs,
+        syn::Item::Macro(i) => &i.attrs,
+        syn::Item::Mod(i) => &i.attrs,
+        syn::Item::Static(i) => &i.attrs,
+        syn::Item::Struct(i) => &i.attrs,
+        syn::Item::Trait(i) => &i.attrs,
+        syn::Item::TraitAlias(i) => &i.attrs,
+        syn::Item::Type(i) => &i.attrs,
+        syn::Item::Union(i) => &i.attrs,
+        syn::Item::Use(i) => &i.attrs,
+        _ => &[],
+    }
+}
+
+/// Attributes attached to one expression node.
+fn expr_attrs(expr: &Expr) -> &[Attribute] {
+    match expr {
+        Expr::Array(e) => &e.attrs,
+        Expr::Assign(e) => &e.attrs,
+        Expr::Async(e) => &e.attrs,
+        Expr::Await(e) => &e.attrs,
+        Expr::Binary(e) => &e.attrs,
+        Expr::Block(e) => &e.attrs,
+        Expr::Break(e) => &e.attrs,
+        Expr::Call(e) => &e.attrs,
+        Expr::Cast(e) => &e.attrs,
+        Expr::Closure(e) => &e.attrs,
+        Expr::Const(e) => &e.attrs,
+        Expr::Continue(e) => &e.attrs,
+        Expr::Field(e) => &e.attrs,
+        Expr::ForLoop(e) => &e.attrs,
+        Expr::Group(e) => &e.attrs,
+        Expr::If(e) => &e.attrs,
+        Expr::Index(e) => &e.attrs,
+        Expr::Infer(e) => &e.attrs,
+        Expr::Let(e) => &e.attrs,
+        Expr::Lit(e) => &e.attrs,
+        Expr::Loop(e) => &e.attrs,
+        Expr::Macro(e) => &e.attrs,
+        Expr::Match(e) => &e.attrs,
+        Expr::MethodCall(e) => &e.attrs,
+        Expr::Paren(e) => &e.attrs,
+        Expr::Path(e) => &e.attrs,
+        Expr::Range(e) => &e.attrs,
+        Expr::RawAddr(e) => &e.attrs,
+        Expr::Reference(e) => &e.attrs,
+        Expr::Repeat(e) => &e.attrs,
+        Expr::Return(e) => &e.attrs,
+        Expr::Struct(e) => &e.attrs,
+        Expr::Try(e) => &e.attrs,
+        Expr::TryBlock(e) => &e.attrs,
+        Expr::Tuple(e) => &e.attrs,
+        Expr::Unary(e) => &e.attrs,
+        Expr::Unsafe(e) => &e.attrs,
+        Expr::While(e) => &e.attrs,
+        Expr::Yield(e) => &e.attrs,
+        _ => &[],
+    }
+}
+
+/// Three-valued evaluation of a raw `cfg` predicate token stream under the
+/// test configuration (`test = true`). `cfg(any())` and `cfg(false)` are
+/// provably false; `cfg(not(test))` is provably false; unknown keys yield
+/// `None` (conservatively active).
+fn eval_test_cfg_tokens(tokens: &TokenStream) -> Option<bool> {
+    let expr = syn::parse2::<Expr>(tokens.clone()).ok()?;
+    eval_test_cfg_expr(&expr)
+}
+
+fn eval_test_cfg_expr(expr: &Expr) -> Option<bool> {
+    match expr {
+        Expr::Lit(ExprLit {
+            lit: Lit::Bool(b), ..
+        }) => Some(b.value),
+        Expr::Paren(paren) => eval_test_cfg_expr(&paren.expr),
+        Expr::Group(group) => eval_test_cfg_expr(&group.expr),
+        Expr::Unary(unary) if matches!(unary.op, UnOp::Not(_)) => {
+            eval_test_cfg_expr(&unary.expr).map(|value| !value)
+        }
+        Expr::Path(path) => {
+            let ident = path.path.segments.last()?.ident.to_string();
+            match ident.as_str() {
+                "test" | "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            }
+        }
+        Expr::Call(call) => {
+            let Expr::Path(callee_path) = &*call.func else {
+                return None;
+            };
+            let name = callee_path.path.segments.last()?.ident.to_string();
+            let args: Vec<&Expr> = call.args.iter().collect();
+            match name.as_str() {
+                "not" if args.len() == 1 => eval_test_cfg_expr(args[0]).map(|value| !value),
+                "all" => {
+                    let mut all_known_true = true;
+                    for arg in args {
+                        match eval_test_cfg_expr(arg) {
+                            Some(false) => return Some(false),
+                            Some(true) => {}
+                            None => all_known_true = false,
+                        }
+                    }
+                    if all_known_true { Some(true) } else { None }
+                }
+                "any" => {
+                    let mut all_known_false = true;
+                    for arg in args {
+                        match eval_test_cfg_expr(arg) {
+                            Some(true) => return Some(true),
+                            Some(false) => {}
+                            None => all_known_false = false,
+                        }
+                    }
+                    if all_known_false { Some(false) } else { None }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether one nested `cfg_attr` payload meta is provably inactive in tests.
+fn meta_provably_inactive_in_test(meta: &Meta) -> bool {
+    let Meta::List(list) = meta else {
+        return false;
+    };
+    let name = list
+        .path
+        .segments
+        .last()
+        .map(|seg| normalized_ident(&seg.ident))
+        .unwrap_or_default();
+    match name.as_str() {
+        "cfg" => eval_test_cfg_tokens(&list.tokens) == Some(false),
+        "cfg_attr" => {
+            let Ok(entries) = parse_meta_entries(&list.tokens) else {
+                return false;
+            };
+            let Some((pred, payloads)) = entries.split_first() else {
+                return false;
+            };
+            eval_test_cfg_tokens(&pred.to_token_stream()) == Some(true)
+                && payloads.iter().any(meta_provably_inactive_in_test)
+        }
+        _ => false,
+    }
+}
+
+/// Whether any `#[cfg(...)]` / `#[cfg_attr(..., ...)]` attribute on a node is
+/// provably inactive when `test = true`. Provably-inactive nodes (for example
+/// `#[cfg(any())]`, `#[cfg(false)]`, `#[cfg(not(test))]`) never execute in a
+/// test and must not contribute assertion counts.
+fn attrs_provably_inactive_in_test(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if path_is_named(attr.path(), "cfg") {
+            matches!(&attr.meta, Meta::List(list) if eval_test_cfg_tokens(&list.tokens) == Some(false))
+        } else if path_is_named(attr.path(), "cfg_attr") {
+            let Meta::List(list) = &attr.meta else {
+                return false;
+            };
+            let Ok(entries) = parse_meta_entries(&list.tokens) else {
+                return false;
+            };
+            let Some((pred, payloads)) = entries.split_first() else {
+                return false;
+            };
+            eval_test_cfg_tokens(&pred.to_token_stream()) == Some(true)
+                && payloads.iter().any(meta_provably_inactive_in_test)
+        } else {
+            false
+        }
+    })
+}
+
 fn suspicious_swallowed_expr(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Call(call) => {
@@ -1067,7 +1283,7 @@ fn suspicious_swallowed_expr(expr: &Expr) -> Option<String> {
             .path
             .segments
             .last()
-            .map(|seg| format!("{}!", seg.ident)),
+            .map(|seg| format!("{}!", normalized_ident(&seg.ident))),
         _ => None,
     }
 }
@@ -1355,7 +1571,7 @@ fn is_counted_check_macro(expr: &Expr) -> bool {
         .path
         .segments
         .last()
-        .map(|segment| segment.ident.to_string())
+        .map(|segment| normalized_ident(&segment.ident))
     else {
         return false;
     };
@@ -1913,6 +2129,95 @@ mod audit47_test_attr_tests {
         assert!(
             !panicking.iter().any(|d| d.kind == CheckKind::NoAssertions),
             "raw #[r#should_panic] must suppress NoAssertions: {panicking:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod audit86_tests_audit_tests {
+    use super::*;
+
+    #[test]
+    fn p1_8_dead_cfg_assertions_are_not_counted() {
+        let src = r"
+#[test]
+fn dead_any_stmt() {
+    #[cfg(any())]
+    assert!(true);
+}
+#[test]
+fn dead_false_stmt() {
+    #[cfg(false)]
+    assert!(true);
+}
+#[test]
+fn dead_not_test_stmt() {
+    #[cfg(not(test))]
+    assert!(true);
+}
+#[test]
+fn dead_any_block() {
+    #[cfg(any())]
+    {
+        assert!(true);
+    }
+}
+#[test]
+fn live_assert() {
+    assert_eq!(compute(), 1);
+}
+";
+        let diags = audit_rust_tests("tests/audit86.rs", src);
+        let tautologies: Vec<_> = diags
+            .iter()
+            .filter(|d| d.kind == CheckKind::TautologicalAssertion)
+            .collect();
+        assert!(
+            tautologies.is_empty(),
+            "dead cfg assertions must not be classified as tautological: {tautologies:?}"
+        );
+        let no_assertions: Vec<_> = diags
+            .iter()
+            .filter(|d| d.kind == CheckKind::NoAssertions)
+            .collect();
+        assert_eq!(
+            no_assertions.len(),
+            4,
+            "each dead-cfg test executes no assertions: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn p2_2_raw_assert_macro_is_counted_and_audited() {
+        let src = r"
+#[test]
+fn raw_tautology() {
+    r#assert!(true);
+}
+#[test]
+fn raw_eq_tautology() {
+    r#assert_eq!(1, 1);
+}
+#[test]
+fn raw_counted() {
+    r#assert!(compute());
+}
+";
+        let diags = audit_rust_tests("tests/audit86_raw.rs", src);
+        let tautologies: Vec<_> = diags
+            .iter()
+            .filter(|d| d.kind == CheckKind::TautologicalAssertion)
+            .collect();
+        assert_eq!(
+            tautologies.len(),
+            2,
+            "raw assert/assert_eq tautologies must be flagged: {diags:?}"
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|d| d.kind == CheckKind::NoAssertions && d.message.contains("raw_counted")),
+            "raw assertion macros count as meaningful checks: {diags:?}"
         );
     }
 }

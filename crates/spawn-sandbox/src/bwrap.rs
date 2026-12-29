@@ -3159,6 +3159,16 @@ fn parse_systemd_major_version(stdout: &[u8]) -> Option<u32> {
     major_str.parse::<u32>().ok()
 }
 
+/// Parse the sentinel stderr line emitted by the trusted fd-guard trampoline
+/// when `exec` of the target program fails, returning the POSIX errno.
+fn parse_trampoline_exec_errno(stderr: &[u8]) -> Option<i32> {
+    let text = String::from_utf8_lossy(stderr);
+    text.lines().rev().find_map(|line| {
+        line.strip_prefix("SPAWN_TRAMPOLINE_EXEC_ERR=")
+            .and_then(|value| value.trim().parse::<i32>().ok())
+    })
+}
+
 /// Uncached version probe with the bounded transient-spawn retry.
 ///
 /// A completed child yields [`SystemdProbeOutcome::Authoritative`] with the
@@ -3172,11 +3182,30 @@ fn probe_systemd_major_version_uncached(
     const MAX_ATTEMPTS: u32 = 8;
     let mut attempt = 0u32;
     loop {
-        let spawn_result = std::process::Command::new(program)
-            .arg("--version")
-            .env_clear()
-            .envs(plan_env.iter())
-            .output();
+        // Audit 86 P2-5: route the probe through the same trusted fd-guard
+        // trampoline as launches so inherited non-stdio FDs > 2 are not leaked
+        // to the spawned launcher. A trampoline exec failure reports errno via
+        // a sentinel stderr line so spawn-error semantics (missing/ETXTBSY)
+        // remain distinguishable from an authoritative nonzero probe exit.
+        let spawn_result = match crate::backend::build_fd_guarded_command(
+            program,
+            &[OsString::from("--version")],
+            plan_env,
+        ) {
+            Ok(mut command) => {
+                let output = command.output();
+                match output {
+                    Ok(output) if output.status.code() == Some(127) => {
+                        match parse_trampoline_exec_errno(&output.stderr) {
+                            Some(errno) => Err(std::io::Error::from_raw_os_error(errno)),
+                            None => Ok(output),
+                        }
+                    }
+                    other => other,
+                }
+            }
+            Err(err) => Err(std::io::Error::other(err.to_string())),
+        };
         match spawn_result {
             Ok(output) => {
                 // A completed process (any exit status) is authoritative: do

@@ -18,7 +18,7 @@ pub mod profile;
 
 pub use backend::{
     AuditedDir, AuditedSourceKind, ExecutionPlan, PinnedMount, PinnedMountKind, PreparedLaunch,
-    SandboxBackend, SandboxError, verify_pinned_mounts_list,
+    SandboxBackend, SandboxError, build_fd_guarded_command, verify_pinned_mounts_list,
 };
 pub use bwrap::{BwrapBackend, emit_mount_args, emit_mount_args_os};
 pub use isolation::{

@@ -30,7 +30,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -109,6 +109,20 @@ printf 'SPAWN_GATE_STAGE_STARTED=%s\n' "$spawn_gate_token" >&2
 exec "$@"
 "#;
 
+/// Pre-exec shim variant for workspace-relative or writable-workspace targets
+/// (Audit 86 P2-4). The trusted marker is emitted BEFORE checking/exec'ing the
+/// target, so candidate deletion or chmod of a workspace script stays an
+/// ordinary guest failure instead of a `CannotJudge` host fault.
+const STAGE_START_PREEXEC_SHIM_UNTRUSTED: &str = r#"set -u
+spawn_gate_token=$1
+shift 1
+if [ "$#" -eq 0 ]; then
+    exit 127
+fi
+printf 'SPAWN_GATE_STAGE_STARTED=%s\n' "$spawn_gate_token" >&2
+exec "$@"
+"#;
+
 /// Generate a fresh unguessable token for one sandboxed stage attempt.
 fn generate_stage_start_token() -> String {
     let seq = STAGE_START_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -123,18 +137,73 @@ fn generate_stage_start_token() -> String {
 }
 
 /// Wrap the stage argv in the trusted pre-exec marker shim.
+#[cfg(test)]
 fn prepend_stage_start_shim(argv: &[String], token: &str) -> Vec<String> {
+    prepend_stage_start_shim_with_trust(argv, token, true)
+}
+
+/// Wrap `argv` in the pre-exec marker shim with an explicit target trust mode.
+/// Trusted host paths use the pre-marker executable check (so a missing host
+/// binary classifies as `host_fault`); untrusted workspace-relative/writable
+/// paths emit the marker first so candidate tampering remains a guest fail.
+fn prepend_stage_start_shim_with_trust(
+    argv: &[String],
+    token: &str,
+    trusted_target: bool,
+) -> Vec<String> {
     if argv.is_empty() {
         return Vec::new();
     }
+    let script = if trusted_target {
+        STAGE_START_PREEXEC_SHIM
+    } else {
+        STAGE_START_PREEXEC_SHIM_UNTRUSTED
+    };
     let mut wrapped = Vec::with_capacity(argv.len() + 5);
     wrapped.push("sh".to_string());
     wrapped.push("-c".to_string());
-    wrapped.push(STAGE_START_PREEXEC_SHIM.to_string());
+    wrapped.push(script.to_string());
     wrapped.push("spawn-gate-preexec".to_string());
     wrapped.push(token.to_string());
     wrapped.extend(argv.iter().cloned());
     wrapped
+}
+
+/// Lexically normalize a path (drop `.`, pop `..`) without filesystem IO.
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+/// Whether `argv0` is a host-trusted absolute path outside the writable
+/// workspace bind rooted at `work_dir` (Audit 86 P2-4). Relative and
+/// workspace-internal paths are candidate-writable and therefore untrusted.
+fn stage_target_is_host_trusted(argv0: &str, work_dir: &Path) -> bool {
+    let target = Path::new(argv0);
+    if !target.is_absolute() {
+        return false;
+    }
+    let target_norm = lexical_normalize_path(target);
+    let work_norm = lexical_normalize_path(work_dir);
+    if target_norm.starts_with(&work_norm) {
+        return false;
+    }
+    if let (Ok(target_canon), Ok(work_canon)) =
+        (fs::canonicalize(target), fs::canonicalize(work_dir))
+        && target_canon.starts_with(&work_canon)
+    {
+        return false;
+    }
+    true
 }
 
 /// Whether captured stderr carries the exact per-attempt start marker line.
@@ -629,11 +698,6 @@ impl PluginRegistry {
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&LoadedPlugin> {
         self.plugins.get(name)
-    }
-
-    /// All loaded plugins in name order.
-    pub fn plugins(&self) -> impl Iterator<Item = &LoadedPlugin> {
-        self.plugins.values()
     }
 
     /// Combined snapshot fingerprint of every loaded plugin.
@@ -1694,7 +1758,7 @@ impl SubprocessStageExecutor {
                         let status = child.wait().ok();
                         break status;
                     }
-                    thread::sleep(Duration::from_millis(5));
+                    thread::sleep(Duration::from_millis(1));
                 }
                 Err(err) => {
                     kill_child_process_group(&mut child);
@@ -1714,7 +1778,7 @@ impl SubprocessStageExecutor {
                         let status = child.wait().ok();
                         break status;
                     }
-                    thread::sleep(Duration::from_millis(5));
+                    thread::sleep(Duration::from_millis(1));
                 }
                 Err(err) => {
                     let _ = child.kill();
@@ -1740,7 +1804,7 @@ impl SubprocessStageExecutor {
                 };
             let settle_deadline = Instant::now() + LEADER_EXIT_SETTLE_GRACE;
             while !drains_finished(&out_drain, &err_drain) && Instant::now() < settle_deadline {
-                thread::sleep(Duration::from_millis(5));
+                thread::sleep(Duration::from_millis(1));
             }
             #[cfg(unix)]
             {
@@ -1754,9 +1818,9 @@ impl SubprocessStageExecutor {
                         .map_err(|err| StageExecError::Spawn(format!("wait failed: {err}")))?,
                 );
             }
-            // On non-Unix the leader was already reaped by `try_wait`; do not
-            // signal its (possibly recycled) PID/pgid again.
         }
+        // On non-Unix the leader was already reaped by `try_wait`; do not
+        // signal its (possibly recycled) PID/pgid again.
 
         // Bound the drain joins: reader threads end on pipe EOF, which the
         // process-group kill normally guarantees. If a pipe stays open
@@ -1830,35 +1894,42 @@ impl SubprocessStageExecutor {
             verify_sealed_ref(reference)
                 .map_err(|err| StageExecError::Integrity(err.to_string()))?;
         }
-        let mut command = Command::new(&request.argv[0]);
-        command.args(&request.argv[1..]);
+        // GT-6: scrub inherited operator environment. Only a minimal
+        // non-secret allowlist (PATH/HOME/TMPDIR/LC_ALL) is forwarded, then
+        // the stage's explicit request.env overrides/attempt markers win.
+        // Audit 86 P2-5: route the direct child through the trusted fd-guard
+        // trampoline so inherited non-stdio FDs > 2 are closed before exec.
+        let mut env_map: BTreeMap<String, OsString> = BTreeMap::new();
+        let path_value = std::env::var_os("PATH")
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| OsString::from("/usr/local/bin:/usr/bin:/bin"));
+        env_map.insert("PATH".to_string(), path_value);
+        let home = std::env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| request.work_dir.clone().into_os_string());
+        env_map.insert("HOME".to_string(), home);
+        let tmpdir = std::env::var_os("TMPDIR")
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| std::env::temp_dir().into_os_string());
+        env_map.insert("TMPDIR".to_string(), tmpdir);
+        let lc_all = std::env::var_os("LC_ALL")
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| OsString::from("C"));
+        env_map.insert("LC_ALL".to_string(), lc_all);
+        for (key, value) in &request.env {
+            env_map.insert(key.clone(), OsString::from(value));
+        }
+        let argv_tail: Vec<OsString> = request.argv[1..].iter().map(OsString::from).collect();
+        let mut command = spawn_sandbox::build_fd_guarded_command(
+            Path::new(&request.argv[0]),
+            &argv_tail,
+            &env_map,
+        )
+        .map_err(|err| StageExecError::Spawn(err.to_string()))?;
         command.current_dir(&request.work_dir);
         command.stdin(Stdio::null());
         command.stdout(Stdio::piped());
         command.stderr(Stdio::piped());
-        // GT-6: scrub inherited operator environment. Only a minimal
-        // non-secret allowlist (PATH/HOME/TMPDIR/LC_ALL) is forwarded, then
-        // the stage's explicit request.env overrides/attempt markers win.
-        command.env_clear();
-        let path_value = std::env::var_os("PATH")
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| OsString::from("/usr/local/bin:/usr/bin:/bin"));
-        command.env("PATH", path_value);
-        let home = std::env::var_os("HOME")
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| request.work_dir.clone().into_os_string());
-        command.env("HOME", home);
-        let tmpdir = std::env::var_os("TMPDIR")
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| std::env::temp_dir().into_os_string());
-        command.env("TMPDIR", tmpdir);
-        let lc_all = std::env::var_os("LC_ALL")
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| OsString::from("C"));
-        command.env("LC_ALL", lc_all);
-        for (key, value) in &request.env {
-            command.env(key, value);
-        }
         // Put the child in its own process group (pgid == child pid) so a
         // timeout or leader-exit cleanup can kill the whole descendant tree
         // with one kill(-pgid, SIGKILL); the safe std API requires no unsafe.
@@ -1902,7 +1973,12 @@ impl SubprocessStageExecutor {
         // the marker's absence (a host-side fact), never from guest stderr
         // text that the candidate could forge.
         let stage_start_token = generate_stage_start_token();
-        let wrapped_argv = prepend_stage_start_shim(&request.argv, &stage_start_token);
+        let trusted_target = request
+            .argv
+            .first()
+            .is_some_and(|argv0| stage_target_is_host_trusted(argv0, &request.work_dir));
+        let wrapped_argv =
+            prepend_stage_start_shim_with_trust(&request.argv, &stage_start_token, trusted_target);
         // The scenario profile supplies the FHS read-only binds, runtime
         // shields, home shield, and the work-tree read/write bind. We use the
         // per-stage work directory as the profile tree and append the sealed
@@ -1965,14 +2041,15 @@ impl SubprocessStageExecutor {
         let plan = backend
             .plan(&profile)
             .map_err(|err| StageExecError::SandboxPlan(err.to_string()))?;
-        // Build the launch command through the sandbox crate's own planner
-        // (native argv + cleaned env, mask-pin verification) so we can apply
-        // `process_group(0)` to the bwrap leader as well (P1-9); the gate
-        // profiles carry no mask pins, so this is the exact command
-        // `prepare_launch().spawn()` would run.
-        let mut command = plan
-            .build_command()
+        // Audit 86 P2-5: prepare_launch routes the bwrap leader through the
+        // trusted Perl/Python fd-guard trampoline (closing inherited non-stdio
+        // FDs > 2 before bwrap exec) while still applying pin verification and
+        // cleaned env. Apply stdio and process_group(0) to the prepared
+        // command before spawning (P1-9).
+        let mut prepared = plan
+            .prepare_launch()
             .map_err(|err| StageExecError::SandboxPlan(err.to_string()))?;
+        let command = prepared.command_mut();
         command.stdin(Stdio::null());
         command.stdout(Stdio::piped());
         command.stderr(Stdio::piped());
@@ -3214,5 +3291,100 @@ mod audit47_plugin_tests {
         }
         drop(vault);
         let _ = fs::remove_dir_all(&ws);
+    }
+}
+
+#[cfg(test)]
+mod audit86_plugin_tests {
+    use super::*;
+
+    fn result_with(exit_code: i32, stderr: &str) -> StageExecResult {
+        StageExecResult {
+            exit_code,
+            stdout: String::new(),
+            stderr: stderr.to_string(),
+            duration_ms: 1,
+            timed_out: false,
+            truncated: false,
+            host_fault: false,
+        }
+    }
+
+    #[test]
+    fn p2_4_workspace_target_missing_is_guest_failure_not_host_fault() {
+        let token = generate_stage_start_token();
+        let dir = std::env::temp_dir().join(format!(
+            "sg-a86-p24-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let script = dir.join("stage.sh");
+        fs::write(&script, b"#!/bin/sh\nexit 0\n").expect("write script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod script");
+        }
+        let argv = vec![script.display().to_string()];
+
+        assert!(
+            !stage_target_is_host_trusted(&argv[0], &dir),
+            "workspace-internal absolute target must be untrusted"
+        );
+        assert!(
+            !stage_target_is_host_trusted("scripts/run.sh", &dir),
+            "relative target must be untrusted"
+        );
+        assert!(
+            stage_target_is_host_trusted("/bin/echo", &dir),
+            "host absolute path outside workspace is trusted"
+        );
+
+        // Candidate deletes the script before execution: the untrusted shim
+        // emits the marker and the exec fails as a normal guest failure.
+        fs::remove_file(&script).expect("delete script");
+        let wrapped = prepend_stage_start_shim_with_trust(&argv, &token, false);
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&wrapped[2])
+            .args(&wrapped[3..])
+            .output()
+            .expect("run untrusted shim");
+        assert_eq!(output.status.code(), Some(127));
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let mut result = result_with(127, &stderr);
+        apply_sandbox_wrapper_classification(&mut result, &token);
+        assert!(
+            !result.host_fault,
+            "deleted workspace target must be a guest failure, not host_fault: {stderr:?}"
+        );
+        assert!(
+            !result.stderr.contains(STAGE_START_MARKER_PREFIX),
+            "marker must be stripped from captured stderr: {:?}",
+            result.stderr
+        );
+
+        // Trusted missing host executable still fails closed as host_fault.
+        let missing = vec!["/definitely/not/a/real/host-binary-a86".to_string()];
+        let wrapped_trusted = prepend_stage_start_shim_with_trust(&missing, &token, true);
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&wrapped_trusted[2])
+            .args(&wrapped_trusted[3..])
+            .output()
+            .expect("run trusted shim");
+        assert_eq!(output.status.code(), Some(127));
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let mut result = result_with(127, &stderr);
+        apply_sandbox_wrapper_classification(&mut result, &token);
+        assert!(
+            result.host_fault,
+            "missing trusted host path stays host_fault"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

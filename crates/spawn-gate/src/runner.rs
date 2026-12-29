@@ -73,6 +73,26 @@ pub struct StartupAck {
     reader: Option<JoinHandle<()>>,
 }
 
+/// Resolve the fixed trusted absolute `mkfifo` binary (Audit 86 P2-3).
+///
+/// The inherited process `PATH` is never consulted: only the fixed system
+/// locations `/usr/bin/mkfifo` and `/bin/mkfifo` qualify, and the candidate
+/// must be a regular file with an execute bit.
+#[cfg(unix)]
+fn resolve_trusted_mkfifo() -> Result<PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
+    for candidate in ["/usr/bin/mkfifo", "/bin/mkfifo"] {
+        let path = PathBuf::from(candidate);
+        if let Ok(metadata) = std::fs::metadata(&path)
+            && metadata.is_file()
+            && metadata.permissions().mode() & 0o111 != 0
+        {
+            return Ok(path);
+        }
+    }
+    Err("trusted mkfifo binary not found at /usr/bin/mkfifo or /bin/mkfifo".to_string())
+}
+
 impl StartupAck {
     /// Create the private ack directory, FIFO, token and reader thread.
     ///
@@ -183,7 +203,8 @@ impl StartupAck {
             armed: true,
         };
         let fifo = dir.join("ack.fifo");
-        let mkfifo = Command::new("mkfifo")
+        let mkfifo_program = resolve_trusted_mkfifo()?;
+        let mkfifo = Command::new(&mkfifo_program)
             .arg(&fifo)
             .status()
             .map_err(|err| format!("run mkfifo for {}: {err}", fifo.display()))?;
@@ -2393,4 +2414,78 @@ fn host_fault_outcome(
         exit_code: EXIT_HOST_FAULT,
         log_lines,
     })
+}
+
+#[cfg(test)]
+mod audit86_runner_tests {
+    use super::*;
+
+    #[test]
+    fn audit86_p2_3_mkfifo_ignores_decoy_path() {
+        if std::env::var_os("SPAWN_GATE_MKFIFO_CHILD").is_some() {
+            #[cfg(unix)]
+            use std::os::unix::fs::FileTypeExt;
+            let ack = StartupAck::start().expect("StartupAck uses trusted mkfifo");
+            let metadata = std::fs::symlink_metadata(ack.fifo_path()).expect("ack fifo stat");
+            assert!(metadata.file_type().is_fifo(), "ack path must be a FIFO");
+            let marker = std::env::var_os("SPAWN_GATE_MKFIFO_MARKER").expect("marker env");
+            assert!(
+                !Path::new(&marker).exists(),
+                "decoy mkfifo on PATH must never be executed"
+            );
+            return;
+        }
+        let trusted = resolve_trusted_mkfifo().expect("host provides trusted mkfifo");
+        assert!(trusted.is_absolute(), "mkfifo path must be absolute");
+        assert!(
+            trusted == Path::new("/usr/bin/mkfifo") || trusted == Path::new("/bin/mkfifo"),
+            "unexpected mkfifo candidate {}",
+            trusted.display()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!(
+                "sg-a86-mkfifo-decoy-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+            std::fs::create_dir_all(&dir).expect("create decoy dir");
+            let marker = dir.join("decoy-ran");
+            let decoy = dir.join("mkfifo");
+            std::fs::write(
+                &decoy,
+                format!("#!/bin/sh\n: > '{}'\nexit 99\n", marker.display()),
+            )
+            .expect("write decoy");
+            std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod decoy");
+            let exe = std::env::current_exe().expect("current test binary");
+            let output = Command::new(&exe)
+                .args([
+                    "--exact",
+                    "audit86_runner_tests::audit86_p2_3_mkfifo_ignores_decoy_path",
+                    "--nocapture",
+                ])
+                .env("SPAWN_GATE_MKFIFO_CHILD", "1")
+                .env("SPAWN_GATE_MKFIFO_MARKER", &marker)
+                .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+                .output()
+                .expect("spawn child test");
+            assert!(
+                output.status.success(),
+                "child ack with decoy PATH failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                !marker.exists(),
+                "decoy mkfifo at the head of PATH must not be executed"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }

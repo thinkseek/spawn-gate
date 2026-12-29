@@ -153,6 +153,29 @@ fn check_lib_proc_macro(table: &TomlTable, path: &str, diagnostics: &mut Vec<Dia
             ));
         }
     }
+    // Codex Audit 86 P1-6: Cargo also authorizes build-time proc-macro
+    // execution through `[lib] crate-type = ["proc-macro"]` (and the legacy
+    // underscore spelling `proc_macro`). Inspect both hyphenated and
+    // underscore key spellings, in section/dotted/inline TOML forms.
+    for key in ["crate-type", "crate_type"] {
+        let Some(types) = lib.get(key).and_then(TomlValue::as_array) else {
+            continue;
+        };
+        if types
+            .iter()
+            .filter_map(TomlValue::as_str)
+            .any(|crate_type| crate_type == "proc-macro" || crate_type == "proc_macro")
+        {
+            diagnostics.push(Diagnostic::new(
+                path,
+                1,
+                1,
+                Severity::Error,
+                CheckKind::BuildTimeConfig,
+                format!("Cargo.toml defines a `[lib] {key}` entry for a proc-macro library target"),
+            ));
+        }
+    }
 }
 
 /// Inspect the `[lints]` table: only `workspace = true` is permitted.
@@ -527,6 +550,33 @@ impl LintAttrInspector<'_> {
 #[cfg(test)]
 mod audit47_lint_tests {
     use super::*;
+
+    #[test]
+    fn audit86_p1_6_proc_macro_crate_type_is_rejected() {
+        for (key, value) in [
+            ("crate-type", "proc-macro"),
+            ("crate-type", "proc_macro"),
+            ("crate_type", "proc-macro"),
+        ] {
+            let manifest = format!(
+                "[package]\nname = \"x\"\nversion = \"0.1.0\"\n\n[lib]\n{key} = [\"{value}\"]\n"
+            );
+            let diags = audit_cargo_manifest("crates/x/Cargo.toml", &manifest, false);
+            assert!(
+                diags
+                    .iter()
+                    .any(|d| d.kind == CheckKind::BuildTimeConfig
+                        && d.message.contains("proc-macro")),
+                "{key} = [\"{value}\"] must be rejected: {diags:?}"
+            );
+        }
+        let ordinary = "[package]\nname = \"x\"\nversion = \"0.1.0\"\n\n[lib]\ncrate-type = [\"lib\", \"rlib\"]\n";
+        let diags = audit_cargo_manifest("crates/x/Cargo.toml", ordinary, false);
+        assert!(
+            !diags.iter().any(|d| d.kind == CheckKind::BuildTimeConfig),
+            "ordinary crate-type must stay clean: {diags:?}"
+        );
+    }
 
     #[test]
     fn sc4_raw_identifier_lint_attributes_are_flagged() {

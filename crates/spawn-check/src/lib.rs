@@ -63,6 +63,20 @@ pub(crate) fn span_byte_range(source: &str, span: Span) -> Option<(usize, usize)
 /// clean [`CheckKind::ParseError`] diagnostic.
 pub(crate) const MAX_PARSE_DELIMITER_DEPTH: usize = 128;
 
+/// Maximum angle-bracket/generic nesting depth accepted before parsing.
+///
+/// `syn` recurses through nested generic arguments (`Vec<Vec<...>>`), so this
+/// bound prevents generic-type stack overflow before `syn::parse_file`.
+pub(crate) const MAX_PARSE_ANGLE_DEPTH: usize = 128;
+
+/// Maximum consecutive unary prefix operators (`!`, `-`, `*`, `&`) accepted
+/// before parsing. Each prefix builds another recursive expression node.
+pub(crate) const MAX_PARSE_UNARY_DEPTH: usize = 128;
+
+/// Maximum `else if` chain depth accepted before parsing. Each `else if`
+/// nests another condition expression in the parsed AST.
+pub(crate) const MAX_PARSE_ELSE_IF_DEPTH: usize = 128;
+
 /// 1-based line and 1-based column of `byte_idx` in `source`.
 fn line_col_at_byte(source: &str, byte_idx: usize) -> (usize, usize) {
     let before = &source[..byte_idx.min(source.len())];
@@ -71,19 +85,99 @@ fn line_col_at_byte(source: &str, byte_idx: usize) -> (usize, usize) {
     (line, column)
 }
 
-/// Linear byte-scan delimiter-nesting guard (Audit 67 P1-6).
-///
-/// Tracks `()[]{}` nesting outside line/block comments (nested), ordinary and
-/// byte/C strings, character literals, and raw strings (`r"..."`, `r#"..."#`,
-/// `br#"..."#`, `cr#"..."#`). Returns the 1-based `(line, column)` of the
-/// delimiter whose depth first exceeds [`MAX_PARSE_DELIMITER_DEPTH`].
+/// Parse limit whose counter exceeded its bound.
+const LIMIT_DELIMITER: &str = "delimiter nesting";
+const LIMIT_ANGLE: &str = "angle-bracket nesting";
+const LIMIT_UNARY: &str = "unary prefix operator nesting";
+const LIMIT_ELSE_IF: &str = "else-if chain nesting";
+
+fn limit_for_reason(reason: &str) -> usize {
+    match reason {
+        LIMIT_ANGLE => MAX_PARSE_ANGLE_DEPTH,
+        LIMIT_UNARY => MAX_PARSE_UNARY_DEPTH,
+        LIMIT_ELSE_IF => MAX_PARSE_ELSE_IF_DEPTH,
+        _ => MAX_PARSE_DELIMITER_DEPTH,
+    }
+}
+
+#[derive(Default)]
+struct PreParseGuardState {
+    angle_depth: usize,
+    unary_run: usize,
+    prev_unary: bool,
+    brace_depth: usize,
+    square_depth: usize,
+    pending_else: bool,
+    else_if_depth: usize,
+    else_if_base: usize,
+}
+
+impl PreParseGuardState {
+    fn clear_pending_else(&mut self) {
+        self.prev_unary = false;
+        if self.pending_else {
+            self.pending_else = false;
+            self.else_if_depth = 0;
+        }
+    }
+
+    fn ident(&mut self, word: &str, pos: usize) -> Option<(usize, &'static str)> {
+        if word == "if" {
+            self.prev_unary = false;
+            if self.pending_else {
+                self.pending_else = false;
+                if self.else_if_depth == 0 {
+                    self.else_if_base = self.brace_depth;
+                }
+                self.else_if_depth += 1;
+                if self.else_if_depth > MAX_PARSE_ELSE_IF_DEPTH {
+                    return Some((pos, LIMIT_ELSE_IF));
+                }
+            } else if self.else_if_depth > 0 && self.brace_depth <= self.else_if_base {
+                self.else_if_depth = 0;
+            }
+            return None;
+        }
+        self.prev_unary = false;
+        if word == "else" {
+            self.pending_else = true;
+        } else if self.pending_else {
+            self.pending_else = false;
+            self.else_if_depth = 0;
+        }
+        None
+    }
+
+    fn unary_operator(&mut self, pos: usize) -> Option<(usize, &'static str)> {
+        if self.pending_else {
+            self.pending_else = false;
+            self.else_if_depth = 0;
+        }
+        if self.prev_unary {
+            self.unary_run += 1;
+        } else {
+            self.prev_unary = true;
+            self.unary_run = 1;
+        }
+        (self.unary_run > MAX_PARSE_UNARY_DEPTH).then_some((pos, LIMIT_UNARY))
+    }
+}
+
+/// Linear pre-parse scan for recursion-amplifying source shapes: delimiter,
+/// angle-bracket/generic, consecutive unary-prefix, and `else if` chain depth.
+/// Returns `(byte_offset, reason)` of the first construct exceeding its bound.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn delimiter_nesting_exceeded(source: &str) -> Option<(usize, usize)> {
+fn scan_preparse_limits(source: &str) -> Option<(usize, &'static str)> {
     let bytes = source.as_bytes();
     let mut i = 0usize;
     let mut depth = 0usize;
+    let mut state = PreParseGuardState::default();
     while i < bytes.len() {
         let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
         // Line comment.
         if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
             i += 2;
@@ -141,6 +235,7 @@ pub(crate) fn delimiter_nesting_exceeded(source: &str) -> Option<(usize, usize)>
                     }
                     j += 1;
                 }
+                state.clear_pending_else();
                 i = j;
                 continue;
             }
@@ -150,6 +245,7 @@ pub(crate) fn delimiter_nesting_exceeded(source: &str) -> Option<(usize, usize)>
         }
         // Ordinary (and byte/C) string literal.
         if b == b'"' {
+            state.clear_pending_else();
             i += 1;
             while i < bytes.len() {
                 if bytes[i] == b'\\' {
@@ -166,6 +262,7 @@ pub(crate) fn delimiter_nesting_exceeded(source: &str) -> Option<(usize, usize)>
         }
         // Character literal vs lifetime (`'a` / `'static` / `'_`).
         if b == b'\'' {
+            state.clear_pending_else();
             if i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
                 let mut j = i + 1;
                 j += 1; // backslash
@@ -201,34 +298,135 @@ pub(crate) fn delimiter_nesting_exceeded(source: &str) -> Option<(usize, usize)>
             }
             continue;
         }
+        // Identifier / keyword token.
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &source[start..i];
+            if let Some(violation) = state.ident(word, start) {
+                return Some(violation);
+            }
+            continue;
+        }
+        if b.is_ascii_digit() {
+            state.clear_pending_else();
+            i += 1;
+            continue;
+        }
+        let pos = i;
         match b {
             b'(' | b'[' | b'{' => {
+                state.clear_pending_else();
                 depth += 1;
                 if depth > MAX_PARSE_DELIMITER_DEPTH {
-                    return Some(line_col_at_byte(source, i));
+                    return Some((pos, LIMIT_DELIMITER));
+                }
+                match b {
+                    b'[' => state.square_depth += 1,
+                    b'{' => {
+                        state.brace_depth += 1;
+                        state.angle_depth = 0;
+                    }
+                    _ => {}
                 }
                 i += 1;
             }
             b')' | b']' | b'}' => {
+                state.clear_pending_else();
                 depth = depth.saturating_sub(1);
+                match b {
+                    b']' => state.square_depth = state.square_depth.saturating_sub(1),
+                    b'}' => {
+                        state.brace_depth = state.brace_depth.saturating_sub(1);
+                        state.angle_depth = 0;
+                        if state.else_if_depth > 0 && state.brace_depth < state.else_if_base {
+                            state.else_if_depth = 0;
+                        }
+                    }
+                    _ => {}
+                }
                 i += 1;
             }
-            _ => i += 1,
+            b';' => {
+                state.clear_pending_else();
+                if state.square_depth == 0 {
+                    state.angle_depth = 0;
+                }
+                if state.brace_depth <= state.else_if_base {
+                    state.else_if_depth = 0;
+                }
+                i += 1;
+            }
+            b'<' => {
+                state.clear_pending_else();
+                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
+                    // Comparison `<=`, not a generic opener.
+                } else {
+                    state.angle_depth += 1;
+                    if state.angle_depth > MAX_PARSE_ANGLE_DEPTH {
+                        return Some((pos, LIMIT_ANGLE));
+                    }
+                }
+                i += 1;
+            }
+            b'>' => {
+                state.clear_pending_else();
+                let arrow = i > 0 && (bytes[i - 1] == b'-' || bytes[i - 1] == b'=');
+                let comparison = i + 1 < bytes.len() && bytes[i + 1] == b'=';
+                if !arrow && !comparison {
+                    state.angle_depth = state.angle_depth.saturating_sub(1);
+                }
+                i += 1;
+            }
+            b'!' | b'-' | b'*' | b'&' => {
+                if let Some(violation) = state.unary_operator(pos) {
+                    return Some(violation);
+                }
+                i += 1;
+            }
+            _ => {
+                state.clear_pending_else();
+                i += 1;
+            }
         }
     }
     None
 }
 
-/// Parse a Rust source file after the delimiter-nesting guard, returning a
+/// Linear byte-scan delimiter/angle/unary/else-if nesting guard (Audit 67
+/// P1-6, Audit 86 P1-5). Returns the 1-based `(line, column)` of the first
+/// construct exceeding its bound.
+pub(crate) fn preparse_limit_exceeded(source: &str) -> Option<(usize, usize, &'static str)> {
+    scan_preparse_limits(source).map(|(offset, reason)| {
+        let (line, column) = line_col_at_byte(source, offset);
+        (line, column, reason)
+    })
+}
+
+/// Linear byte-scan delimiter-nesting guard (Audit 67 P1-6).
+///
+/// Tracks `()[]{}` nesting outside line/block comments (nested), ordinary and
+/// byte/C strings, character literals, and raw strings (`r"..."`, `r#"..."#`,
+/// `br#"..."#`, `cr#"..."#`). Returns the 1-based `(line, column)` of the
+/// delimiter whose depth first exceeds [`MAX_PARSE_DELIMITER_DEPTH`].
+#[allow(dead_code)]
+pub(crate) fn delimiter_nesting_exceeded(source: &str) -> Option<(usize, usize)> {
+    preparse_limit_exceeded(source)
+        .and_then(|(line, column, reason)| (reason == LIMIT_DELIMITER).then_some((line, column)))
+}
+
+/// Parse a Rust source file after the pre-parse nesting guard, returning a
 /// [`CheckKind::ParseError`] diagnostic on rejection or a `syn` parse failure.
 ///
-/// The delimiter guard is a linear byte scan that rejects `()[]{}` nesting
-/// deeper than [`MAX_PARSE_DELIMITER_DEPTH`] before `syn::parse_file` runs, so
-/// adversarial deeply nested sources fail closed instead of aborting with a
-/// stack overflow.
+/// The guard is a linear byte scan that rejects deeply nested `()[]{}`,
+/// angle-bracket generics, consecutive unary prefix operators, and `else if`
+/// chains before `syn::parse_file` runs, so adversarial sources fail closed
+/// instead of aborting with a stack overflow.
 #[doc(hidden)]
 pub fn parse_rust_source(path: &str, source: &str) -> Result<syn::File, Diagnostic> {
-    if let Some((line, column)) = delimiter_nesting_exceeded(source) {
+    if let Some((line, column, reason)) = preparse_limit_exceeded(source) {
         return Err(Diagnostic::new(
             path,
             line,
@@ -236,7 +434,8 @@ pub fn parse_rust_source(path: &str, source: &str) -> Result<syn::File, Diagnost
             Severity::Error,
             CheckKind::ParseError,
             format!(
-                "failed to parse Rust file: delimiter nesting exceeds limit {MAX_PARSE_DELIMITER_DEPTH}"
+                "failed to parse Rust file: {reason} exceeds limit {}",
+                limit_for_reason(reason)
             ),
         ));
     }
