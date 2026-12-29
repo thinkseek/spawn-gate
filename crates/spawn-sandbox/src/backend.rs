@@ -376,9 +376,12 @@ enum TrampolineKind {
 /// (Audit 86 P2-5). On the normal Linux path it avoids loading POSIX/Fcntl
 /// (keeps launch overhead near native) and closes every inherited fd > 2 via
 /// Perl's built-in `open`/`close` fd-handle binding; when neither `/proc/self/fd`
-/// nor `/dev/fd` is available it falls back to `POSIX::sysconf(_SC_OPEN_MAX)`
-/// and fails closed with exit 126. It then restores escaped env keys and
-/// execs the target.
+/// nor `/dev/fd` is available it first tries Linux `close_range(2)` (syscall
+/// 436) to close every descriptor above the kept window in O(1), then falls
+/// back to closing every fd up to the real `POSIX::sysconf(_SC_OPEN_MAX)`
+/// soft limit (Audit 135 P1-8: no 65536 cap that would leak higher fds) and
+/// fails closed with exit 126 when no bound is available. It then restores
+/// escaped env keys and execs the target.
 #[cfg(unix)]
 const PERL_FD_GUARD_SCRIPT: &str = r#"# Legacy unauthenticated sentinel SPAWN_TRAMPOLINE_EXEC_ERR=2\n is rejected unless token-authenticated.
 my $spawn_token = pop @ARGV;
@@ -406,19 +409,21 @@ if (opendir(my $spawn_dh, "/proc/self/fd")) {
     }
     closedir($spawn_dh);
 } else {
-    my $spawn_max;
-    eval { require POSIX; $spawn_max = POSIX::sysconf(POSIX::_SC_OPEN_MAX()); };
-    defined($spawn_max) && $spawn_max > 2 or do {
-        print STDERR "SPAWN_TRAMPOLINE_FD_ERR=$spawn_token:no_fd_source\n";
-        exit 126;
-    };
-    my $spawn_cap = 65536;
-    $spawn_max = $spawn_cap if $spawn_max > $spawn_cap;
-    for (my $fd = 3; $fd < $spawn_max; $fd++) {
-        next if $fd >= 3 && $fd < 3 + $spawn_k;
-        if (open(my $spawn_rw, "+<&=$fd")) { close($spawn_rw); }
-        elsif (open(my $spawn_ro, "<&=$fd")) { close($spawn_ro); }
-        elsif (open(my $spawn_wo, ">&=$fd")) { close($spawn_wo); }
+    my $spawn_closed = 0;
+    if ($^O eq 'linux') {
+        eval { $spawn_closed = 1 if syscall(436, 3 + $spawn_k, 0xFFFFFFFF, 0) == 0; };
+    }
+    if (!$spawn_closed) {
+        my $spawn_max;
+        eval { require POSIX; $spawn_max = POSIX::sysconf(POSIX::_SC_OPEN_MAX()); };
+        defined($spawn_max) && $spawn_max > 2 or do {
+            print STDERR "SPAWN_TRAMPOLINE_FD_ERR=$spawn_token:no_fd_source\n";
+            exit 126;
+        };
+        for (my $fd = 3; $fd < $spawn_max; $fd++) {
+            next if $fd >= 3 && $fd < 3 + $spawn_k;
+            POSIX::close($fd);
+        }
     }
 }
 if (length($esc_prefix)) {
@@ -496,14 +501,18 @@ if (opendir(my $spawn_dh, "/proc/self/fd")) {
     }
     closedir($spawn_dh);
 } else {
-    my $spawn_max;
-    eval { $spawn_max = POSIX::sysconf(POSIX::_SC_OPEN_MAX()); };
-    defined($spawn_max) && $spawn_max > 2 or do { print STDERR "SPAWN_TRAMPOLINE_FD_ERR=$spawn_token:no_fd_source\n"; POSIX::_exit(126); };
-    my $spawn_cap = 65536;
-    $spawn_max = $spawn_cap if $spawn_max > $spawn_cap;
-    for (my $fd = 3; $fd < $spawn_max; $fd++) {
-        next if $fd < 3 + $k;
-        POSIX::close($fd);
+    my $spawn_closed = 0;
+    if ($^O eq 'linux') {
+        eval { $spawn_closed = 1 if syscall(436, 3 + $k, 0xFFFFFFFF, 0) == 0; };
+    }
+    if (!$spawn_closed) {
+        my $spawn_max;
+        eval { $spawn_max = POSIX::sysconf(POSIX::_SC_OPEN_MAX()); };
+        defined($spawn_max) && $spawn_max > 2 or do { print STDERR "SPAWN_TRAMPOLINE_FD_ERR=$spawn_token:no_fd_source\n"; POSIX::_exit(126); };
+        for (my $fd = 3; $fd < $spawn_max; $fd++) {
+            next if $fd < 3 + $k;
+            POSIX::close($fd);
+        }
     }
 }
 if (length($esc_prefix)) {
@@ -583,31 +592,41 @@ for fd in range(3, 3 + k):
 
 keep_fds = set(range(3, 3 + k))
 close_candidates = None
-spawn_max = 0
 try:
     close_candidates = [int(name) for name in os.listdir("/proc/self/fd") if name.isdigit()]
 except OSError:
     try:
         close_candidates = [int(name) for name in os.listdir("/dev/fd") if name.isdigit()]
     except OSError:
+        pass
+if close_candidates is None:
+    closed = False
+    if sys.platform.startswith("linux"):
+        try:
+            import ctypes
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.syscall.restype = ctypes.c_long
+            if libc.syscall(ctypes.c_long(436), ctypes.c_uint(3 + k), ctypes.c_uint(0xFFFFFFFF), ctypes.c_uint(0)) == 0:
+                closed = True
+        except Exception:
+            closed = False
+    if not closed:
         try:
             import resource
             soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-            if soft <= 2:
-                spawn_fd_fail()
-            spawn_max = soft
-            spawn_cap = 65536
-            if spawn_max > spawn_cap:
-                spawn_max = spawn_cap
         except (ImportError, OSError, ValueError):
             spawn_fd_fail()
-if close_candidates is None:
-    for fd in range(3, spawn_max):
-        if fd > 2 and fd not in keep_fds:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        if soft == resource.RLIM_INFINITY or soft <= 0:
+            soft = 1048576
+        if soft <= 2:
+            spawn_fd_fail()
+        spawn_max = soft
+        for fd in range(3, spawn_max):
+            if fd > 2 and fd not in keep_fds:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 else:
     for fd in close_candidates:
         if fd > 2 and fd not in keep_fds:
@@ -2086,11 +2105,6 @@ impl FdGuardedCommand {
     /// Consume the wrapper and return the underlying [`std::process::Command`].
     pub fn into_command(self) -> std::process::Command {
         self.command
-    }
-
-    /// Borrow the underlying command.
-    pub fn command_mut(&mut self) -> &mut std::process::Command {
-        &mut self.command
     }
 
     /// The per-launch sentinel authentication token, or `None` when the
@@ -4852,22 +4866,163 @@ mod audit86_backend_tests {
     fn audit116_p2_3_scripts_use_bounded_c_style_fd_loops_and_token_sentinels() {
         assert!(PERL_FD_GUARD_SCRIPT.contains("my $spawn_token = pop @ARGV;"));
         assert!(PERL_FD_GUARD_SCRIPT.contains("for (my $fd = 3; $fd < $spawn_max; $fd++)"));
-        assert!(PERL_FD_GUARD_SCRIPT.contains("$spawn_cap = 65536"));
+        assert!(PERL_FD_GUARD_SCRIPT.contains("syscall(436, 3 + $spawn_k, 0xFFFFFFFF, 0)"));
+        assert!(!PERL_FD_GUARD_SCRIPT.contains("$spawn_cap"));
+        assert!(PERL_FD_GUARD_SCRIPT.contains("POSIX::close($fd)"));
         assert!(!PERL_FD_GUARD_SCRIPT.contains("3 .. $spawn_max"));
         assert!(PERL_FD_GUARD_SCRIPT.contains("SPAWN_TRAMPOLINE_FD_ERR=$spawn_token:no_fd_source"));
         assert!(
             PERL_FD_GUARD_SCRIPT.contains("SPAWN_TRAMPOLINE_EXEC_ERR=$spawn_token:$spawn_errno")
         );
         assert!(PERL_TRAMPOLINE_SCRIPT.contains("for (my $fd = 3; $fd < $spawn_max; $fd++)"));
-        assert!(PERL_TRAMPOLINE_SCRIPT.contains("$spawn_cap = 65536"));
+        assert!(PERL_TRAMPOLINE_SCRIPT.contains("syscall(436, 3 + $k, 0xFFFFFFFF, 0)"));
+        assert!(!PERL_TRAMPOLINE_SCRIPT.contains("$spawn_cap"));
         assert!(!PERL_TRAMPOLINE_SCRIPT.contains("3 .. $spawn_max"));
         assert!(
             PERL_TRAMPOLINE_SCRIPT.contains("SPAWN_TRAMPOLINE_FD_ERR=$spawn_token:no_fd_source")
         );
         assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("token = sys.argv.pop()"));
-        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("spawn_cap = 65536"));
+        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("ctypes.c_long(436)"));
+        assert!(!PYTHON_TRAMPOLINE_SCRIPT.contains("spawn_cap"));
+        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("spawn_max = soft"));
         assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("range(3, spawn_max)"));
         assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("SPAWN_TRAMPOLINE_FD_ERR=%s:no_fd_source"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn audit135_p1_8_no_proc_fallback_closes_fds_above_65536() {
+        const HIGH_FD: u32 = 65_600;
+        const LAUNCHER: &str = r#"import os, resource, sys
+target = int(sys.argv[1])
+soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+want = target + 64
+if hard != resource.RLIM_INFINITY and hard < want:
+    want = hard
+if want <= target:
+    sys.stderr.write("NOFILE_HARD_TOO_LOW\n")
+    sys.exit(86)
+resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+fd = os.open("/etc/hostname", os.O_RDONLY)
+os.dup2(fd, target, inheritable=True)
+os.close(fd)
+os.execvp(sys.argv[2], sys.argv[2:])
+"#;
+        let executable = |path: &Path| {
+            std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
+        };
+        let Some(python) = ["/usr/bin/python3", "/bin/python3"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|path| executable(path))
+        else {
+            eprintln!("AUDIT135_P1_8_SKIP: no executable python3 launcher");
+            return;
+        };
+        // Opening an fd >= 65537 requires a hard RLIMIT_NOFILE above HIGH_FD;
+        // CI containers may cap the hard limit at 65536, where the scenario
+        // cannot exist at all. Skip cleanly there (the production scripts
+        // still honor whatever real limit the host exposes).
+        let hard_nofile = rustix::process::getrlimit(rustix::process::Resource::Nofile).maximum;
+        if hard_nofile.is_some_and(|maximum| maximum <= u64::from(HIGH_FD)) {
+            eprintln!(
+                "AUDIT135_P1_8_SKIP: hard RLIMIT_NOFILE {hard_nofile:?} cannot address fd {HIGH_FD}"
+            );
+            return;
+        }
+        let strip_proc = |script: &str| {
+            script
+                .replace("/proc/self/fd", "/nonexistent-audit135/proc/self/fd")
+                .replace("/dev/fd", "/nonexistent-audit135/dev/fd")
+        };
+        let run = |interp: &Path, args: &[String]| {
+            std::process::Command::new(&python)
+                .arg("-c")
+                .arg(LAUNCHER)
+                .arg(HIGH_FD.to_string())
+                .arg(interp)
+                .args(args)
+                .output()
+                .expect("run high-fd fallback launcher")
+        };
+        let check = |label: &str, output: std::process::Output, expect_keep: bool| {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "{label} must succeed: stdout={stdout:?} stderr={stderr:?}"
+            );
+            assert!(
+                stdout.contains("HIGH_ABSENT") && !stdout.contains("HIGH_PRESENT"),
+                "{label}: inherited fd {HIGH_FD} leaked: stdout={stdout:?} stderr={stderr:?}"
+            );
+            if expect_keep {
+                assert!(
+                    stdout.contains("KEEP_PRESENT") && !stdout.contains("KEEP_ABSENT"),
+                    "{label}: kept mask fd 3 must stay open: stdout={stdout:?} stderr={stderr:?}"
+                );
+            }
+        };
+        let high_probe = format!(
+            "if [ -e /proc/self/fd/{HIGH_FD} ]; then echo HIGH_PRESENT; else echo HIGH_ABSENT; fi"
+        );
+        let keep_probe = format!(
+            "{high_probe}; if [ -e /proc/self/fd/3 ]; then echo KEEP_PRESENT; else echo KEEP_ABSENT; fi"
+        );
+        if let Some(perl) = ["/usr/bin/perl", "/bin/perl"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|path| executable(path))
+        {
+            let guard_args = vec![
+                "-e".to_string(),
+                strip_proc(PERL_FD_GUARD_SCRIPT),
+                String::new(),
+                "0".to_string(),
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                high_probe.clone(),
+                TOKEN.to_string(),
+            ];
+            check(
+                "Perl fd-guard no-/proc fallback",
+                run(&perl, &guard_args),
+                false,
+            );
+            let trampoline_args = vec![
+                "-e".to_string(),
+                strip_proc(PERL_TRAMPOLINE_SCRIPT),
+                String::new(),
+                "1".to_string(),
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                keep_probe.clone(),
+                TOKEN.to_string(),
+            ];
+            check(
+                "Perl trampoline no-/proc fallback",
+                run(&perl, &trampoline_args),
+                true,
+            );
+        }
+        let python_args = vec![
+            "-I".to_string(),
+            "-S".to_string(),
+            "-c".to_string(),
+            strip_proc(PYTHON_TRAMPOLINE_SCRIPT),
+            String::new(),
+            "1".to_string(),
+            "0".to_string(),
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            keep_probe,
+            TOKEN.to_string(),
+        ];
+        check(
+            "Python trampoline no-/proc fallback",
+            run(&python, &python_args),
+            true,
+        );
     }
 
     #[test]
