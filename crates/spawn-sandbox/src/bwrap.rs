@@ -1230,6 +1230,10 @@ struct DirBind {
     idx: usize,
     src: PathBuf,
     dst: PathBuf,
+    /// Normalized destinations of `Tmpfs` mounts emitted BEFORE this bind,
+    /// captured in the same single pass that collects the bind (Audit 141
+    /// P0-3: replaces a per-bind rescan of the preceding mount list).
+    shield_roots: Vec<PathBuf>,
 }
 
 /// Whether `path` is `/etc` or a component-wise descendant of `/etc`
@@ -1335,7 +1339,14 @@ fn enforce_socket_mask(profile: &SandboxProfile) -> Result<Vec<AuditedDir>, Sand
     }
 
     let mut dir_binds = Vec::new();
+    let mut earlier_shields: Vec<PathBuf> = Vec::new();
     for (idx, mount) in profile.mounts.iter().enumerate() {
+        if let MountSpec::Tmpfs { dst, .. } = mount {
+            if let Ok(normalized) = normalize_abs_path(dst) {
+                earlier_shields.push(normalized);
+            }
+            continue;
+        }
         let (MountSpec::RoBind { src, dst }
         | MountSpec::RoBindTry { src, dst }
         | MountSpec::RwBind { src, dst }) = mount
@@ -1346,6 +1357,7 @@ fn enforce_socket_mask(profile: &SandboxProfile) -> Result<Vec<AuditedDir>, Sand
             idx,
             src: normalize_abs_path(src)?,
             dst: normalize_abs_path(dst)?,
+            shield_roots: earlier_shields.clone(),
         });
     }
 
@@ -1453,19 +1465,6 @@ fn fhs_canonical_same_path_exempt(mount: &MountSpec, src_norm: &Path, dst_norm: 
             .any(|root| src_norm == Path::new(root))
 }
 
-/// Normalized destinations of all `Tmpfs` mounts emitted BEFORE `bind_idx`.
-/// These order-aware shield roots are stored on the audited record so the
-/// launch credential re-scan rebuilds the same protected-root set (R5 P1-4).
-fn earlier_tmpfs_shield_roots(profile: &SandboxProfile, bind_idx: usize) -> Vec<PathBuf> {
-    profile.mounts[..bind_idx]
-        .iter()
-        .filter_map(|earlier| match earlier {
-            MountSpec::Tmpfs { dst, .. } => normalize_abs_path(dst).ok(),
-            _ => None,
-        })
-        .collect()
-}
-
 /// Classify and audit one generic bind, adjudicate every socket found in its
 /// tree under THIS bind's destination, and return the rich [`AuditedDir`]
 /// record for every non-exempt bind (Codex R5 P1-4; R6 P1-3/P1-4/P1-5).
@@ -1490,7 +1489,7 @@ fn audit_one_generic_bind(
         .mounts
         .get(bind.idx)
         .is_some_and(|mount| fhs_canonical_same_path_exempt(mount, &bind.src, &bind.dst));
-    let shield_roots = earlier_tmpfs_shield_roots(profile, bind.idx);
+    let shield_roots = bind.shield_roots.clone();
     // Codex R6 P1-5: the `.cargo/bin` carve-out belongs to read-only
     // toolchain binds only; a writable RwBind record always carries false.
     let allow_cargo_exception = matches!(
@@ -2371,7 +2370,14 @@ fn audit_gate_mount_sources(profile: &SandboxProfile) -> Result<(), SandboxError
         return Ok(());
     }
     let host_home = crate::profile::gate_profile_host_home(profile);
-    for (idx, mount) in profile.mounts.iter().enumerate() {
+    let mut shields: Vec<PathBuf> = Vec::new();
+    for mount in &profile.mounts {
+        if let MountSpec::Tmpfs { dst, .. } = mount {
+            if let Ok(normalized) = normalize_abs_path(dst) {
+                shields.push(normalized);
+            }
+            continue;
+        }
         let (MountSpec::RoBind { src, dst }
         | MountSpec::RoBindTry { src, dst }
         | MountSpec::RwBind { src, dst }) = mount
@@ -2383,13 +2389,6 @@ fn audit_gate_mount_sources(profile: &SandboxProfile) -> Result<(), SandboxError
         if fhs_canonical_same_path_exempt(mount, &src_norm, &dst_norm) {
             continue;
         }
-        let shields: Vec<PathBuf> = profile.mounts[..idx]
-            .iter()
-            .filter_map(|earlier| match earlier {
-                MountSpec::Tmpfs { dst, .. } => normalize_abs_path(dst).ok(),
-                _ => None,
-            })
-            .collect();
         // Codex R6 P1-5: the `.cargo/bin` carve-out is available to
         // read-only binds only; a writable RwBind is audited with the strict
         // cargo policy even if its source spelling mentions `.cargo`.
@@ -2461,14 +2460,36 @@ pub(crate) enum AncestorEnter {
     CycleSkip,
 }
 
+/// Lazy Linux mount-id slot for one active directory frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MountIdSlot {
+    /// Not probed yet; the probe runs only on an identity collision.
+    Unresolved,
+    /// Resolved verdict (the inner `None` means no mount-id source existed).
+    Resolved(Option<u64>),
+}
+
+/// One active directory frame: its path (used for lazy Linux mount-id
+/// resolution on an identity collision) and the cached mount-id verdict.
+#[derive(Debug)]
+struct ActiveAncestorFrame {
+    path: PathBuf,
+    /// Lazy mount-id slot (Audit 141 P0-3).
+    mount_id: MountIdSlot,
+}
+
 /// DFS active-ancestor tracker shared by the socket walk
 /// ([`audit_tree_sockets`]) and the credential-tree walk
-/// (`profile::scan_tree_for_secret_entries`); Codex R8 P1-1.
+/// (`profile::scan_tree_for_secret_entries`); Codex R8 P1-1, Audit 141 P0-3.
 ///
-/// The map is keyed by `(st_dev, st_ino)`; each key holds the stack of mount
-/// ids (`Option<u64>`) of the currently-active ancestor directories that share
-/// that `(dev, ino)`. A `None` mount id means the kernel mount identity could
-/// not be obtained (`linux_directory_mount_id` returned `None`).
+/// The map is keyed by `(st_dev, st_ino)`; each key holds the stack of
+/// currently-active ancestor frames sharing that `(dev, ino)`. Mount ids are
+/// resolved lazily: [`Self::enter_path`] records only `(dev, ino, path)` for a
+/// fresh identity and invokes [`linux_directory_mount_id`] only when the
+/// identity collides with an active ancestor, so ordinary directory trees pay
+/// no `statx(MNT_ID)` / `/proc/self/fdinfo` probe per subdirectory while
+/// bind-mount loop detection is unchanged. A `None` mount id means the kernel
+/// mount identity could not be obtained.
 ///
 /// Adjudication on Enter for a repeated `(dev, ino)`:
 /// * current `Some(m)` and an active frame already holds `Some(m)` ->
@@ -2485,7 +2506,7 @@ pub(crate) enum AncestorEnter {
 /// cycle breaking is preserved without a Linux mount-id source.
 #[derive(Debug, Default)]
 pub(crate) struct ActiveAncestorDirs {
-    active: BTreeMap<(u64, u64), Vec<Option<u64>>>,
+    active: BTreeMap<(u64, u64), Vec<ActiveAncestorFrame>>,
 }
 
 impl ActiveAncestorDirs {
@@ -2497,31 +2518,83 @@ impl ActiveAncestorDirs {
     }
 
     /// Record entering a directory with kernel identity `(mnt_id, dev, ino)`.
+    ///
+    /// Callers that already hold the mount id (for example the credential
+    /// walk in `profile.rs`) keep this eager entry point; socket walkers use
+    /// [`Self::enter_path`] to resolve mount ids lazily.
     pub(crate) fn enter(
         &mut self,
         mnt_id: Option<u64>,
         dev: u64,
         ino: u64,
     ) -> Result<AncestorEnter, SandboxError> {
+        self.enter_frame(PathBuf::new(), MountIdSlot::Resolved(mnt_id), dev, ino)
+    }
+
+    /// Record entering the directory at `path` with identity `(dev, ino)`,
+    /// resolving its Linux mount id lazily only on a repeated identity.
+    pub(crate) fn enter_path(
+        &mut self,
+        path: &Path,
+        dev: u64,
+        ino: u64,
+    ) -> Result<AncestorEnter, SandboxError> {
+        self.enter_frame(path.to_path_buf(), MountIdSlot::Unresolved, dev, ino)
+    }
+
+    fn enter_frame(
+        &mut self,
+        path: PathBuf,
+        resolved_mnt_id: MountIdSlot,
+        dev: u64,
+        ino: u64,
+    ) -> Result<AncestorEnter, SandboxError> {
         let key = (dev, ino);
         let Some(stack) = self.active.get_mut(&key) else {
-            // First active directory with this (dev, ino).
-            self.active.insert(key, vec![mnt_id]);
+            // First active directory with this (dev, ino): no mount-id probe.
+            self.active.insert(
+                key,
+                vec![ActiveAncestorFrame {
+                    path,
+                    mount_id: resolved_mnt_id,
+                }],
+            );
             return Ok(AncestorEnter::Proceed);
         };
+        // Repeated (dev, ino): resolve the current and every active frame's
+        // mount id lazily now, caching the active frames' verdicts.
+        let mnt_id = match resolved_mnt_id {
+            MountIdSlot::Resolved(mnt_id) => mnt_id,
+            MountIdSlot::Unresolved => linux_directory_mount_id(&path),
+        };
+        for frame in stack.iter_mut() {
+            if matches!(frame.mount_id, MountIdSlot::Unresolved) {
+                frame.mount_id = MountIdSlot::Resolved(linux_directory_mount_id(&frame.path));
+            }
+        }
+        let active_ids: Vec<Option<u64>> = stack
+            .iter()
+            .map(|frame| match frame.mount_id {
+                MountIdSlot::Resolved(mnt_id) => mnt_id,
+                MountIdSlot::Unresolved => None,
+            })
+            .collect();
         if let Some(m) = mnt_id {
-            if stack.contains(&Some(m)) {
+            if active_ids.contains(&Some(m)) {
                 // A frame with the SAME mount id is already an active
                 // ancestor: a proven same-mount cycle.
                 return Ok(AncestorEnter::CycleSkip);
             }
-            if stack
+            if active_ids
                 .iter()
                 .all(|active| matches!(active, Some(prev) if *prev != m))
             {
                 // Every active frame is a KNOWN, DISTINCT mount id: this is a
                 // distinct bind mount sharing (dev, ino), not a cycle.
-                stack.push(Some(m));
+                stack.push(ActiveAncestorFrame {
+                    path,
+                    mount_id: MountIdSlot::Resolved(Some(m)),
+                });
                 return Ok(AncestorEnter::Proceed);
             }
         }
@@ -2629,9 +2702,9 @@ fn audit_tree_sockets(
                         crate::profile::MAX_AUDIT_TREE_DEPTH
                     )));
                 }
-                let identity = audit_directory_identity(&current)?;
-                if let Some((mnt_id, dev, ino)) = identity {
-                    match active.enter(mnt_id, dev, ino)? {
+                let identity = audit_directory_identity_lazy(&current)?;
+                if let Some((dev, ino)) = identity {
+                    match active.enter_path(&current, dev, ino)? {
                         AncestorEnter::Proceed => {
                             stack.push(SocketWalkEvent::Exit { dev, ino });
                         }
@@ -2666,8 +2739,55 @@ fn audit_tree_sockets(
     Ok(found)
 }
 
+/// `statx(STATX_MNT_ID)` support has not been probed yet.
+#[cfg(target_os = "linux")]
+const STATX_MNT_ID_UNKNOWN: u8 = 0;
+/// Cached verdict: `statx(STATX_MNT_ID)` reports `stx_mnt_id`.
+#[cfg(target_os = "linux")]
+const STATX_MNT_ID_SUPPORTED: u8 = 1;
+/// Cached verdict: kernel ignores or rejects `STATX_MNT_ID`; skip the probe.
+#[cfg(target_os = "linux")]
+const STATX_MNT_ID_UNSUPPORTED: u8 = 2;
+#[cfg(target_os = "linux")]
+static STATX_MNT_ID_SUPPORT: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(STATX_MNT_ID_UNKNOWN);
+
+/// Probe `statx(STATX_MNT_ID)` for `path`, caching kernel support so a kernel
+/// without `STATX_MNT_ID` (Linux 5.4) only attempts it once process-wide.
+#[cfg(target_os = "linux")]
+fn statx_directory_mount_id(path: &Path) -> Option<u64> {
+    use std::sync::atomic::Ordering;
+    if STATX_MNT_ID_SUPPORT.load(Ordering::Relaxed) == STATX_MNT_ID_UNSUPPORTED {
+        return None;
+    }
+    match rustix::fs::statx(
+        rustix::fs::CWD,
+        path,
+        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        rustix::fs::StatxFlags::BASIC_STATS | rustix::fs::StatxFlags::MNT_ID,
+    ) {
+        Ok(stx) => {
+            if stx.stx_mask & rustix::fs::StatxFlags::MNT_ID.bits() != 0 {
+                STATX_MNT_ID_SUPPORT.store(STATX_MNT_ID_SUPPORTED, Ordering::Relaxed);
+                Some(stx.stx_mnt_id)
+            } else {
+                // The kernel accepted statx but ignored the unknown MNT_ID
+                // request (for example 5.4): stop probing per directory.
+                STATX_MNT_ID_SUPPORT.store(STATX_MNT_ID_UNSUPPORTED, Ordering::Relaxed);
+                None
+            }
+        }
+        Err(rustix::io::Errno::NOSYS | rustix::io::Errno::INVAL) => {
+            STATX_MNT_ID_SUPPORT.store(STATX_MNT_ID_UNSUPPORTED, Ordering::Relaxed);
+            None
+        }
+        Err(_) => None,
+    }
+}
+
 /// Read the Linux mount ID of the mount that backs `path` (Codex R7 P1-2;
-/// R8 P1-1 makes absence explicit).
+/// R8 P1-1 makes absence explicit; Audit 141 P0-3 caches `STATX_MNT_ID`
+/// support so Linux 5.4 does not pay a failing `statx` probe per directory).
 ///
 /// The preferred path is `statx(STATX_MNT_ID)` (kernel >= 5.8); when the
 /// kernel/`statx` mask does not report the mount id (for example kernel
@@ -2675,19 +2795,13 @@ fn audit_tree_sockets(
 /// `O_PATH|O_NOFOLLOW` open and parse `mnt_id:` from `/proc/self/fdinfo/<fd>`.
 /// The fallback uses only safe rustix wrappers (the crate forbids `unsafe`).
 /// Returns `Some(id)` when EITHER source yields a mount id; returns `None`
-/// when neither does. Callers (`ActiveAncestorDirs`) fail closed on a
-/// repeated `(dev, ino)` whose mount identity is unknown rather than
-/// collapsing distinct bind mounts onto a synthetic `0`.
+/// when neither does. Callers (`ActiveAncestorDirs`) resolve this lazily only
+/// on a repeated `(dev, ino)` and fail closed when the mount identity is
+/// unknown rather than collapsing distinct bind mounts onto a synthetic `0`.
 #[cfg(target_os = "linux")]
 pub(crate) fn linux_directory_mount_id(path: &Path) -> Option<u64> {
-    if let Ok(stx) = rustix::fs::statx(
-        rustix::fs::CWD,
-        path,
-        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
-        rustix::fs::StatxFlags::BASIC_STATS | rustix::fs::StatxFlags::MNT_ID,
-    ) && stx.stx_mask & rustix::fs::StatxFlags::MNT_ID.bits() != 0
-    {
-        return Some(stx.stx_mnt_id);
+    if let Some(mount_id) = statx_directory_mount_id(path) {
+        return Some(mount_id);
     }
     if let Ok(fd) = rustix::fs::open(
         path,
@@ -2717,21 +2831,17 @@ pub(crate) fn linux_directory_mount_id(_path: &Path) -> Option<u64> {
     Some(0)
 }
 
-/// Stat a walked directory and return its kernel identity triple
-/// `(mnt_id, st_dev, st_ino)` (Codex R7 P1-2; R8 P1-1 `mnt_id` is
-/// `Option<u64>`).
+/// Stat a walked directory and return its `(st_dev, st_ino)` identity
+/// WITHOUT resolving the Linux mount id (Audit 141 P0-3).
 ///
-/// The mount id distinguishes bind mounts that share the same `(dev, ino)`
-/// (an ancestor bind of a directory onto its own descendant, or a sibling
-/// bind of one tree). `mnt_id` is `None` on Linux when neither `statx` nor
-/// `/proc/self/fdinfo` yields one; the shared active-ancestor tracker then
-/// fails closed if that identity repeats among active ancestors. Returns
-/// `None` for the whole identity when the path is missing, is not a directory,
-/// or the platform has no kernel identity tracking (non-Unix); the caller then
-/// walks the directory without active-cycle tracking.
-pub(crate) fn audit_directory_identity(
+/// [`ActiveAncestorDirs::enter_path`] resolves the mount id lazily only when
+/// this identity collides with an active ancestor, so ordinary directory
+/// trees avoid the per-subdirectory `statx(MNT_ID)` / `/proc/self/fdinfo`
+/// probe entirely. Returns `None` when the path is missing, is not a
+/// directory, or the platform has no kernel identity tracking (non-Unix).
+pub(crate) fn audit_directory_identity_lazy(
     current: &Path,
-) -> Result<Option<(Option<u64>, u64, u64)>, SandboxError> {
+) -> Result<Option<(u64, u64)>, SandboxError> {
     match std::fs::symlink_metadata(current) {
         Ok(metadata) => {
             if !metadata.file_type().is_dir() {
@@ -2740,8 +2850,7 @@ pub(crate) fn audit_directory_identity(
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                let mount_id = linux_directory_mount_id(current);
-                Ok(Some((mount_id, metadata.dev(), metadata.ino())))
+                Ok(Some((metadata.dev(), metadata.ino())))
             }
             #[cfg(not(unix))]
             {
@@ -2754,6 +2863,32 @@ pub(crate) fn audit_directory_identity(
             path: current.to_string_lossy().into_owned(),
             reason: format!("cannot stat audited directory for sockets: {error}"),
         }),
+    }
+}
+
+/// Stat a walked directory and return its kernel identity triple
+/// `(mnt_id, st_dev, st_ino)` (Codex R7 P1-2; R8 P1-1 `mnt_id` is
+/// `Option<u64>`).
+///
+/// The mount id distinguishes bind mounts that share the same `(dev, ino)`
+/// (an ancestor bind of a directory onto its own descendant, or a sibling
+/// bind of one tree). `mnt_id` is `None` on Linux when neither `statx` nor
+/// `/proc/self/fdinfo` yields one; the shared active-ancestor tracker then
+/// fails closed if that identity repeats among active ancestors. Returns
+/// `None` for the whole identity when the path is missing, is not a directory,
+/// or the platform has no kernel identity tracking (non-Unix); the caller then
+/// walks the directory without active-cycle tracking.
+///
+/// This eager form is kept for the credential walk in `profile.rs`;
+/// callers that can defer the mount-id probe should pair
+/// [`audit_directory_identity_lazy`] with
+/// [`ActiveAncestorDirs::enter_path`].
+pub(crate) fn audit_directory_identity(
+    current: &Path,
+) -> Result<Option<(Option<u64>, u64, u64)>, SandboxError> {
+    match audit_directory_identity_lazy(current)? {
+        Some((dev, ino)) => Ok(Some((linux_directory_mount_id(current), dev, ino))),
+        None => Ok(None),
     }
 }
 
@@ -3903,6 +4038,75 @@ mod r4_bwrap_audit_tests {
             "fresh None-mount frame",
         );
         r4_assert_enter_unavailable(&mut tracker, Some(55), 3, 4);
+    }
+
+    #[test]
+    fn audit141_p0_3_lazy_enter_path_resolves_mount_id_only_on_collision() {
+        use std::os::unix::fs::MetadataExt;
+
+        // Audit 141 P0-3: a fresh identity records only (dev, ino, path) and
+        // defers the Linux mount-id probe; the first repeated identity
+        // resolves it lazily and still detects the same-mount ancestor cycle
+        // exactly like the eager tracker did.
+        let root = m_slim_support::unique_scratch_dir("a141", "lazy");
+        let _guard = R4RemoveDirGuard { path: root.clone() };
+        fs::create_dir_all(&root).expect("create lazy scratch root");
+        let meta = fs::symlink_metadata(&root).expect("lstat scratch root");
+        let (dev, ino) = (meta.dev(), meta.ino());
+
+        let mut tracker = ActiveAncestorDirs::new();
+        assert_eq!(
+            tracker
+                .enter_path(&root, dev, ino)
+                .expect("first lazy enter"),
+            AncestorEnter::Proceed
+        );
+        assert!(
+            tracker
+                .active
+                .get(&(dev, ino))
+                .expect("active frame")
+                .iter()
+                .all(|frame| matches!(frame.mount_id, super::MountIdSlot::Unresolved)),
+            "fresh enter_path must defer linux_directory_mount_id"
+        );
+
+        assert_eq!(
+            tracker
+                .enter_path(&root, dev, ino)
+                .expect("colliding lazy enter"),
+            AncestorEnter::CycleSkip
+        );
+        let resolved = tracker
+            .active
+            .get(&(dev, ino))
+            .expect("active frame")
+            .first()
+            .expect("frame")
+            .mount_id;
+        let super::MountIdSlot::Resolved(resolved) = resolved else {
+            panic!("mount id must resolve on collision");
+        };
+        assert_eq!(resolved, super::linux_directory_mount_id(&root));
+
+        let child = root.join("child");
+        fs::create_dir(&child).expect("create child dir");
+        let child_meta = fs::symlink_metadata(&child).expect("lstat child");
+        assert_eq!(
+            tracker
+                .enter_path(&child, child_meta.dev(), child_meta.ino())
+                .expect("child enter"),
+            AncestorEnter::Proceed
+        );
+        tracker.exit(child_meta.dev(), child_meta.ino());
+        tracker.exit(dev, ino);
+        assert_eq!(
+            tracker
+                .enter_path(&root, dev, ino)
+                .expect("re-enter after exit"),
+            AncestorEnter::Proceed
+        );
+        tracker.exit(dev, ino);
     }
 
     #[test]
