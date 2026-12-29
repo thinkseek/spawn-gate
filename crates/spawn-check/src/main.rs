@@ -730,14 +730,34 @@ fn audit_path_is_crate_root(path: &str) -> bool {
 /// manifests and manifest read/parse failures fail closed with `Err` so the
 /// CLI exits 2 instead of silently falling back to the path heuristic. Only
 /// when NO ancestor manifest with `[package]` exists does the heuristic apply.
+#[allow(clippy::too_many_lines)]
 fn audit_path_is_crate_root_resolved(path: &str) -> Result<bool, String> {
     let abs = audit_abs_path(Path::new(path));
     let Some(start_dir) = abs.parent() else {
         return Ok(audit_path_is_crate_root(path));
     };
+    // Audit 116 P1-5: a `Cargo.toml` lying inside the audited file's `src/`
+    // tree is a nested fake manifest (e.g. `pkg/src/Cargo.toml` attempting to
+    // redirect `[lib].path` away from `src/lib.rs`); never accept it as the
+    // crate manifest.
+    let src_root: Option<PathBuf> = {
+        let mut prefix = PathBuf::new();
+        let mut last_src = None;
+        for component in abs.components() {
+            prefix.push(component.as_os_str());
+            if matches!(component, Component::Normal(name) if name == "src") {
+                last_src = Some(prefix.clone());
+            }
+        }
+        last_src
+    };
     let mut cursor = Some(start_dir);
     let mut manifest: Option<(PathBuf, toml::map::Map<String, toml::Value>)> = None;
     while let Some(dir) = cursor {
+        if src_root.as_ref().is_some_and(|root| dir.starts_with(root)) {
+            cursor = dir.parent();
+            continue;
+        }
         let manifest_path = dir.join("Cargo.toml");
         match fs::symlink_metadata(&manifest_path) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -790,13 +810,27 @@ fn audit_path_is_crate_root_resolved(path: &str) -> Result<bool, String> {
         return Ok(audit_path_is_crate_root(path));
     };
     let key = audit_abs_key(&abs);
+    let manifest_abs = audit_abs_path(&manifest_dir);
     let mut explicit_roots: BTreeSet<String> = BTreeSet::new();
     let mut has_explicit_lib_path = false;
+    // Audit 116 P1-5: every explicit `[lib].path` / `[[bin]].path` must
+    // resolve within the package root; an escaping/absolute path fails closed.
+    let resolve_explicit_root = |rel: &str| -> Result<String, String> {
+        let candidate = audit_abs_path(&manifest_dir.join(rel));
+        if !candidate.starts_with(&manifest_abs) || candidate == manifest_abs {
+            return Err(format!(
+                "manifest `{}` target path `{rel}` escapes package root `{}`",
+                manifest_dir.join("Cargo.toml").display(),
+                manifest_dir.display()
+            ));
+        }
+        Ok(audit_abs_key(&candidate))
+    };
     if let Some(lib) = table.get("lib").and_then(toml::Value::as_table)
         && let Some(rel) = lib.get("path").and_then(toml::Value::as_str)
     {
         has_explicit_lib_path = true;
-        explicit_roots.insert(audit_abs_key(&manifest_dir.join(rel)));
+        explicit_roots.insert(resolve_explicit_root(rel)?);
     }
     if let Some(bins) = table.get("bin").and_then(toml::Value::as_array) {
         for bin in bins {
@@ -805,7 +839,7 @@ fn audit_path_is_crate_root_resolved(path: &str) -> Result<bool, String> {
                 .and_then(|entry| entry.get("path"))
                 .and_then(toml::Value::as_str)
             {
-                explicit_roots.insert(audit_abs_key(&manifest_dir.join(rel)));
+                explicit_roots.insert(resolve_explicit_root(rel)?);
             }
         }
     }
@@ -1016,6 +1050,27 @@ fn token_literal_string(tree: &proc_macro2::TokenTree) -> Option<String> {
         .map(|lit| lit.value())
 }
 
+/// Whether a token tree is the given punctuation character.
+fn token_is_punct(tree: &proc_macro2::TokenTree, expected: char) -> bool {
+    matches!(tree, proc_macro2::TokenTree::Punct(punct) if punct.as_char() == expected)
+}
+
+/// Split a token slice on top-level commas (commas inside groups stay intact).
+fn split_token_chunks(trees: &[proc_macro2::TokenTree]) -> Vec<&[proc_macro2::TokenTree]> {
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    for (idx, tree) in trees.iter().enumerate() {
+        if token_is_punct(tree, ',') {
+            chunks.push(&trees[start..idx]);
+            start = idx + 1;
+        }
+    }
+    if start < trees.len() {
+        chunks.push(&trees[start..]);
+    }
+    chunks
+}
+
 /// Resolve a path relative to `base` and normalize it to an absolute slash key.
 fn audit_relative_target(parent: &Path, raw: &str) -> String {
     let slash = raw.replace('\\', "/");
@@ -1085,10 +1140,78 @@ impl AuditEdgeVisitor<'_> {
         });
     }
 
+    /// Scan one attribute meta chunk (`path = ...` or nested `cfg_attr(...)`).
+    /// Audit 116 P1-4: only tokens in attribute context are modeled as
+    /// `#[path]`; a non-literal value fails closed (unresolved), while
+    /// ordinary macro payloads such as `some_macro! { path = "config.toml" }`
+    /// are ignored.
+    fn scan_attribute_entry(&mut self, trees: &[proc_macro2::TokenTree]) {
+        let Some(proc_macro2::TokenTree::Ident(first)) = trees.first() else {
+            return;
+        };
+        let name = normalize_ident(&first.to_string());
+        if name == "path" {
+            if matches!(
+                trees.get(1),
+                Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '='
+            ) {
+                if let Some(value) = trees.get(2).and_then(token_literal_string) {
+                    self.push_macro_path_edge(&value);
+                } else {
+                    let line = first.span().start().line;
+                    self.push_unresolved(format!(
+                        "path attribute at line {line} has an unresolved target expression"
+                    ));
+                }
+            }
+            return;
+        }
+        if name == "cfg_attr"
+            && let Some(proc_macro2::TokenTree::Group(group)) = trees.get(1)
+        {
+            let inner: Vec<proc_macro2::TokenTree> = group.stream().into_iter().collect();
+            for chunk in split_token_chunks(&inner).into_iter().skip(1) {
+                if !chunk.is_empty() {
+                    self.scan_attribute_entry(chunk);
+                }
+            }
+        }
+    }
+
+    /// Scan only the RHS token sequences following `=>` in a `macro_rules!`
+    /// definition (Audit 116 P1-4: LHS matcher patterns are not Rust items
+    /// and must not be modeled as module/include edges).
+    fn scan_macro_rules_rhs(&mut self, stream: &proc_macro2::TokenStream) {
+        let tokens: Vec<proc_macro2::TokenTree> = stream.clone().into_iter().collect();
+        let mut idx = 0usize;
+        while idx < tokens.len() {
+            if idx + 1 < tokens.len()
+                && token_is_punct(&tokens[idx], '=')
+                && token_is_punct(&tokens[idx + 1], '>')
+            {
+                let start = idx + 2;
+                let mut end = tokens.len();
+                let mut cursor = start;
+                while cursor < tokens.len() {
+                    if token_is_punct(&tokens[cursor], ';') {
+                        end = cursor;
+                        break;
+                    }
+                    cursor += 1;
+                }
+                let rhs: proc_macro2::TokenStream = tokens[start..end].iter().cloned().collect();
+                self.scan_macro_tokens(&rhs);
+                idx = if end < tokens.len() { end + 1 } else { end };
+                continue;
+            }
+            idx += 1;
+        }
+    }
+
     /// Recursively scan an opaque macro token stream for nested `include!`
     /// invocations (`wrapper!(include!("evil.rs"))`, `cfg_if! { include!(..) }`)
-    /// and `#[path = "..."]` / `cfg_attr(..., path = "...")` attribute tokens.
-    /// Audit 101 P1-5/P1-6: unresolved include targets fail closed.
+    /// and attribute-context `#[path = "..."]` / `cfg_attr(..., path = "...")`
+    /// tokens. Audit 101 P1-5/P1-6: unresolved include targets fail closed.
     fn scan_macro_tokens(&mut self, stream: &proc_macro2::TokenStream) {
         let trees: Vec<proc_macro2::TokenTree> = stream.clone().into_iter().collect();
         let mut i = 0usize;
@@ -1098,20 +1221,48 @@ impl AuditEdgeVisitor<'_> {
                 i += 1;
                 continue;
             }
+            if token_is_punct(&trees[i], '#') {
+                let mut j = i + 1;
+                if matches!(
+                    trees.get(j),
+                    Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '!'
+                ) {
+                    j += 1;
+                }
+                if let Some(proc_macro2::TokenTree::Group(group)) = trees.get(j)
+                    && group.delimiter() == proc_macro2::Delimiter::Bracket
+                {
+                    let inner: Vec<proc_macro2::TokenTree> = group.stream().into_iter().collect();
+                    for chunk in split_token_chunks(&inner) {
+                        if !chunk.is_empty() {
+                            self.scan_attribute_entry(chunk);
+                        }
+                    }
+                    i = j + 1;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
             if let proc_macro2::TokenTree::Ident(ident) = &trees[i] {
                 let raw_ident = normalize_ident(&ident.to_string());
-                // Audit 101 P1-6: `path = "..."` inside opaque macro tokens
-                // (including `#[path = ...]` / `cfg_attr(..., path = ...)`).
-                if raw_ident == "path"
+                // Audit 116 P1-4: nested `macro_rules! name { ... }` token
+                // definitions scan only their RHS expansion sequences.
+                if raw_ident == "macro_rules"
                     && matches!(
                         trees.get(i + 1),
-                        Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '='
+                        Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '!'
                     )
-                    && let Some(value) = trees.get(i + 2).and_then(token_literal_string)
                 {
-                    self.push_macro_path_edge(&value);
-                    i += 3;
-                    continue;
+                    let mut j = i + 2;
+                    if matches!(trees.get(j), Some(proc_macro2::TokenTree::Ident(_))) {
+                        j += 1;
+                    }
+                    if let Some(proc_macro2::TokenTree::Group(group)) = trees.get(j) {
+                        self.scan_macro_rules_rhs(&group.stream());
+                        i = j + 1;
+                        continue;
+                    }
                 }
                 let mut last_name = raw_ident;
                 let mut j = i;
@@ -1165,6 +1316,16 @@ impl<'ast> Visit<'ast> for AuditEdgeVisitor<'_> {
         let saved = self.gate;
         if cfg_attrs_require_test(audit_item_attrs(node)) {
             self.gate = true;
+        }
+        if let syn::Item::Macro(macro_item) = node
+            && macro_item.ident.is_some()
+        {
+            // Audit 116 P1-4: `macro_rules!` definitions are scanned only on
+            // their RHS token sequences after `=>`; LHS matchers are patterns,
+            // not expandable module/include edges.
+            self.scan_macro_rules_rhs(&macro_item.mac.tokens);
+            self.gate = saved;
+            return;
         }
         visit::visit_item(self, node);
         self.gate = saved;
@@ -2021,6 +2182,11 @@ fn discover_audit_targets(files: &mut Vec<PathBuf>, roots: &[PathBuf]) -> Result
             let edges = collect_audit_state_edges(&key, force, &parsed, &root_for);
             for edge in edges {
                 if let Some(detail) = &edge.unresolved {
+                    if edge.gated {
+                        // Audit 116 P1-4: provably #[cfg(test)]-gated edges
+                        // are excluded from the production audit tree.
+                        continue;
+                    }
                     return Err(format!(
                         "unresolved explicit include/path target in `{key}`: {detail}"
                     ));

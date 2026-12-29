@@ -3159,14 +3159,26 @@ fn parse_systemd_major_version(stdout: &[u8]) -> Option<u32> {
     major_str.parse::<u32>().ok()
 }
 
-/// Parse the sentinel stderr line emitted by the trusted fd-guard trampoline
-/// when `exec` of the target program fails, returning the POSIX errno.
-fn parse_trampoline_exec_errno(stderr: &[u8]) -> Option<i32> {
+/// Parse the authenticated sentinel stderr line emitted by the trusted
+/// fd-guard trampoline when `exec` of the target program fails, returning the
+/// POSIX errno only when the per-launch token matches and errno > 0
+/// (Audit 116 P1-7).
+fn parse_trampoline_exec_errno(stderr: &[u8], token: &str) -> Option<i32> {
+    let prefix = format!("SPAWN_TRAMPOLINE_EXEC_ERR={token}:");
     let text = String::from_utf8_lossy(stderr);
     text.lines().rev().find_map(|line| {
-        line.strip_prefix("SPAWN_TRAMPOLINE_EXEC_ERR=")
-            .and_then(|value| value.trim().parse::<i32>().ok())
+        let value = line.trim_end_matches(['\n', '\r']).strip_prefix(&prefix)?;
+        let errno = value.trim().parse::<i32>().ok()?;
+        (errno > 0).then_some(errno)
     })
+}
+
+/// Whether stderr carries the authenticated `FD_ERR` sentinel for `token`.
+fn has_trampoline_fd_err(stderr: &[u8], token: &str) -> bool {
+    let needle = format!("SPAWN_TRAMPOLINE_FD_ERR={token}:no_fd_source");
+    let text = String::from_utf8_lossy(stderr);
+    text.lines()
+        .any(|line| line.trim_end_matches(['\n', '\r']) == needle)
 }
 
 /// Uncached version probe with the bounded transient-spawn retry.
@@ -3192,16 +3204,27 @@ fn probe_systemd_major_version_uncached(
             &[OsString::from("--version")],
             plan_env,
         ) {
-            Ok(mut command) => {
+            Ok(guarded) => {
+                let trampoline_token = guarded.trampoline_token().map(str::to_owned);
+                let mut command = guarded.into_command();
                 let output = command.output();
                 match output {
-                    Ok(output) if output.status.code() == Some(127) => {
-                        match parse_trampoline_exec_errno(&output.stderr) {
-                            Some(errno) => Err(std::io::Error::from_raw_os_error(errno)),
-                            None => Ok(output),
-                        }
+                    Ok(output) => {
+                        let sentinel = trampoline_token.as_deref().and_then(|token| {
+                            match output.status.code() {
+                                Some(127) => parse_trampoline_exec_errno(&output.stderr, token)
+                                    .map(|errno| Err(std::io::Error::from_raw_os_error(errno))),
+                                Some(126) if has_trampoline_fd_err(&output.stderr, token) => {
+                                    Some(Err(std::io::Error::other(
+                                        "fd-guard trampoline failed to prepare descriptor state",
+                                    )))
+                                }
+                                _ => None,
+                            }
+                        });
+                        sentinel.unwrap_or(Ok(output))
                     }
-                    other => other,
+                    Err(err) => Err(err),
                 }
             }
             Err(err) => Err(std::io::Error::other(err.to_string())),
@@ -5508,49 +5531,92 @@ mod r5_p1_5_exemption_predicate_tests {
 #[cfg(all(test, unix))]
 mod audit101_bwrap_probe_tests {
     use super::m_slim_support;
-    use super::{parse_trampoline_exec_errno, probe_systemd_major_version};
+    use super::{has_trampoline_fd_err, parse_trampoline_exec_errno, probe_systemd_major_version};
     use std::collections::BTreeMap;
     use std::fs;
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn p1_10_parse_trampoline_exec_errno_sentinel() {
         assert_eq!(
-            parse_trampoline_exec_errno(b"prefix\nSPAWN_TRAMPOLINE_EXEC_ERR=2\n"),
+            parse_trampoline_exec_errno(b"prefix\nSPAWN_TRAMPOLINE_EXEC_ERR=tok:2\n", "tok"),
             Some(2)
         );
         assert_eq!(
-            parse_trampoline_exec_errno(b"SPAWN_TRAMPOLINE_EXEC_ERR=13\n"),
+            parse_trampoline_exec_errno(b"SPAWN_TRAMPOLINE_EXEC_ERR=tok:13\n", "tok"),
             Some(13)
         );
-        assert_eq!(parse_trampoline_exec_errno(b"plain error\n"), None);
+        assert_eq!(parse_trampoline_exec_errno(b"plain error\n", "tok"), None);
+        // Unauthenticated/wrong-token/zero-errno lines are rejected.
+        assert_eq!(
+            parse_trampoline_exec_errno(b"SPAWN_TRAMPOLINE_EXEC_ERR=2\n", "tok"),
+            None
+        );
+        assert_eq!(
+            parse_trampoline_exec_errno(b"SPAWN_TRAMPOLINE_EXEC_ERR=other:2\n", "tok"),
+            None
+        );
+        assert_eq!(
+            parse_trampoline_exec_errno(b"SPAWN_TRAMPOLINE_EXEC_ERR=tok:0\n", "tok"),
+            None
+        );
+        assert!(has_trampoline_fd_err(
+            b"SPAWN_TRAMPOLINE_FD_ERR=tok:no_fd_source\n",
+            "tok"
+        ));
+        assert!(!has_trampoline_fd_err(
+            b"SPAWN_TRAMPOLINE_FD_ERR=other:no_fd_source\n",
+            "tok"
+        ));
     }
 
     #[test]
-    fn p1_10_enoent_sentinel_probe_is_transient_and_uncached() {
+    fn p1_10_authenticated_enoent_sentinel_probe_is_transient_and_uncached() {
+        // Force the real fd-guard trampoline by holding an inherited fd > 2;
+        // a missing absolute program makes the trampoline emit its
+        // token-authenticated ENOENT sentinel on exit 127.
+        let fd = fs::File::open("/etc/hostname").expect("open fixture file");
+        let inherited = rustix::io::dup(&fd).expect("dup inherited fd");
+        assert!(inherited.as_raw_fd() > 2);
         let root = m_slim_support::unique_scratch_dir("a101", "enobt");
+        let missing = root.join("missing-systemd-run");
+        let env = BTreeMap::new();
+        assert_eq!(
+            probe_systemd_major_version(&missing, &env),
+            None,
+            "authenticated ENOENT sentinel must be transient (None)"
+        );
+        m_slim_support::assert_cache_has_no_path(
+            &missing,
+            "ENOENT sentinel must not insert a cached Authoritative(None)",
+        );
+        drop(inherited);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p1_7_forged_guest_sentinel_is_not_treated_as_trampoline_failure() {
+        let fd = fs::File::open("/etc/hostname").expect("open fixture file");
+        let inherited = rustix::io::dup(&fd).expect("dup inherited fd");
+        assert!(inherited.as_raw_fd() > 2);
+        let root = m_slim_support::unique_scratch_dir("a101", "forged");
         let stub = root.join("systemd-run");
         fs::write(
             &stub,
-            "#!/bin/sh\nprintf 'SPAWN_TRAMPOLINE_EXEC_ERR=2\\n' >&2\nexit 127\n",
+            "#!/bin/sh\nprintf 'SPAWN_TRAMPOLINE_EXEC_ERR=2\n' >&2\nexit 0\n",
         )
-        .expect("write sentinel stub");
+        .expect("write forged-sentinel stub");
         fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).expect("chmod stub");
         let env = BTreeMap::new();
-        assert_eq!(
-            probe_systemd_major_version(&stub, &env),
-            None,
-            "ENOENT sentinel must be transient (None), not authoritative cacheable output"
-        );
-        m_slim_support::assert_cache_has_no_path(
+        // Exit 0 guest output is authoritative (not a transient spawn error).
+        assert_eq!(probe_systemd_major_version(&stub, &env), None);
+        m_slim_support::assert_cache_verdict(
             &stub,
-            "ENOENT sentinel must not insert a cached Authoritative(None)",
+            None,
+            "forged guest sentinel with exit 0 must be cached authoritative output",
         );
-        let canonical = fs::canonicalize(&stub).expect("canonical stub");
-        m_slim_support::assert_cache_has_no_path(
-            &canonical,
-            "canonical ENOENT sentinel path must also stay uncached",
-        );
+        drop(inherited);
         let _ = fs::remove_dir_all(&root);
     }
 }

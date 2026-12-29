@@ -73,6 +73,7 @@ pub fn audit_core_purity(path: &str, source: &str) -> Vec<Diagnostic> {
         clock_locals: BTreeMap::new(),
         clock_fns: BTreeMap::new(),
         clock_methods: BTreeMap::new(),
+        assoc_return_types: BTreeMap::new(),
         clock_fields: BTreeMap::new(),
         local_types: BTreeMap::new(),
         return_type_names: BTreeMap::new(),
@@ -373,6 +374,43 @@ pub fn audit_core_purity_ratcheted(path: &str, source: &str) -> (Vec<Diagnostic>
     (live, suppressed)
 }
 
+/// One inline module gathered for the order-independent export precollector
+/// (Audit 116 P1-2).
+struct InlineModuleRef<'ast> {
+    key: String,
+    path: Vec<String>,
+    items: &'ast [syn::Item],
+}
+
+/// Recursively gather every inline module under `items` in post-order (nested
+/// modules before their parents) with full `crate`-rooted paths.
+fn collect_inline_modules<'ast>(
+    items: &[&'ast syn::Item],
+    parent_path: &[String],
+    out: &mut Vec<InlineModuleRef<'ast>>,
+) {
+    for item in items {
+        let syn::Item::Mod(module) = item else {
+            continue;
+        };
+        if has_cfg_test(&module.attrs) {
+            continue;
+        }
+        let mut child_path = parent_path.to_vec();
+        child_path.push(ident_name(&module.ident));
+        let Some((_, content)) = &module.content else {
+            continue;
+        };
+        let child_items: Vec<&'ast syn::Item> = content.iter().collect();
+        collect_inline_modules(&child_items, &child_path, out);
+        out.push(InlineModuleRef {
+            key: child_path.join("::"),
+            path: child_path,
+            items: content.as_slice(),
+        });
+    }
+}
+
 struct PurityVisitor<'a> {
     path: &'a str,
     diagnostics: Vec<Diagnostic>,
@@ -420,6 +458,11 @@ struct PurityVisitor<'a> {
     /// `(receiver type name, method name)` so an unrelated type with a
     /// same-named method cannot be misclassified (Audit 101 P2-2).
     clock_methods: BTreeMap<(String, String), &'static str>,
+    /// Associated functions and methods of `impl`/`trait` blocks whose return
+    /// type is a simple type name, keyed by `(TypeName, fn_name)`. The value
+    /// may be `"Self"`, resolved against the receiver type at lookup time.
+    /// Enables `Type::assoc().method()` receiver inference (Audit 116 P1-1).
+    assoc_return_types: BTreeMap<(String, String), String>,
     /// Clock-typed fields of structs in scope, keyed by `(struct name, field
     /// name)` (Audit 101 P2-2).
     clock_fields: BTreeMap<String, BTreeMap<String, &'static str>>,
@@ -433,14 +476,6 @@ struct PurityVisitor<'a> {
 
 impl<'ast> Visit<'ast> for PurityVisitor<'_> {
     fn visit_file(&mut self, node: &'ast syn::File) {
-        // Audit 67 P2-2: pre-collect inline module exports before prescanning
-        // the file scope so `use m::s;` resolves even when `mod m` is declared
-        // later in source order.
-        for item in &node.items {
-            if let syn::Item::Mod(module) = item {
-                self.precollect_module_exports(module);
-            }
-        }
         // R4 P2-4: build the file-scope alias map order-independently before
         // any expression path is resolved, so a chained `use s::fs as myfs;`
         // may precede `use std as s;`. Import diagnostics are emitted later in
@@ -454,6 +489,10 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
             })
             .collect();
         let items: Vec<&'ast syn::Item> = node.items.iter().collect();
+        // Audit 67 P2-2 + Audit 116 P1-2: pre-collect inline module exports to
+        // a fixed point BEFORE prescanning the root scope so cross-module
+        // re-exports resolve regardless of declaration order or nesting.
+        self.precollect_inline_modules(&items);
         self.prescan_scope(&uses, &items);
         self.prescan_clock_fns(&items);
         visit::visit_file(self, node);
@@ -473,6 +512,7 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
         let parent_aliases = std::mem::take(&mut self.aliases);
         let parent_clock_fns = std::mem::take(&mut self.clock_fns);
         let parent_clock_methods = std::mem::take(&mut self.clock_methods);
+        let parent_assoc_return_types = std::mem::take(&mut self.assoc_return_types);
         let parent_clock_fields = std::mem::take(&mut self.clock_fields);
         let parent_local_types = std::mem::take(&mut self.local_types);
         let parent_return_types = std::mem::take(&mut self.return_type_names);
@@ -491,7 +531,9 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
             self.prescan_scope(&uses, &item_refs);
             self.prescan_clock_fns(&item_refs);
             let exports = self.collect_module_exports(items);
-            if !exports.is_empty() {
+            if exports.is_empty() {
+                self.module_exports.remove(&module_key);
+            } else {
                 self.module_exports.insert(module_key, exports);
             }
         }
@@ -501,6 +543,7 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
         self.aliases = parent_aliases;
         self.clock_fns = parent_clock_fns;
         self.clock_methods = parent_clock_methods;
+        self.assoc_return_types = parent_assoc_return_types;
         self.clock_fields = parent_clock_fields;
         self.local_types = parent_local_types;
         self.return_type_names = parent_return_types;
@@ -615,16 +658,9 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
         let parent_local_types = self.local_types.clone();
         let parent_clock_fns = self.clock_fns.clone();
         let parent_clock_methods = self.clock_methods.clone();
+        let parent_assoc_return_types = self.assoc_return_types.clone();
         let parent_clock_fields = self.clock_fields.clone();
         let parent_return_types = self.return_type_names.clone();
-        // Audit 101 P1-4: pre-collect direct block-local inline module exports
-        // before prescanning the block's `use` items so `use m::*;` resolves
-        // regardless of whether `mod m { ... }` appears before or after it.
-        for stmt in &node.stmts {
-            if let Stmt::Item(syn::Item::Mod(module)) = stmt {
-                self.precollect_module_exports(module);
-            }
-        }
         let uses: Vec<&'ast ItemUse> = node
             .stmts
             .iter()
@@ -641,6 +677,10 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
                 _ => None,
             })
             .collect();
+        // Audit 101 P1-4 + Audit 116 P1-2: pre-collect block-local inline
+        // module exports (including nested modules) to a fixed point before
+        // prescanning the block's `use` items.
+        self.precollect_inline_modules(&direct_items);
         self.prescan_scope(&uses, &direct_items);
         self.prescan_clock_fns(&direct_items);
         for stmt in &node.stmts {
@@ -656,6 +696,7 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
         self.local_types = parent_local_types;
         self.clock_fns = parent_clock_fns;
         self.clock_methods = parent_clock_methods;
+        self.assoc_return_types = parent_assoc_return_types;
         self.clock_fields = parent_clock_fields;
         self.return_type_names = parent_return_types;
     }
@@ -924,12 +965,46 @@ impl PurityVisitor<'_> {
         }
     }
 
+    /// Record one associated function/method signature under `(type_name,
+    /// method_name)`: the simple return type name (possibly `Self`) for
+    /// receiver inference and the clock classification when the return type
+    /// resolves to `SystemTime`/`Instant` (Audit 116 P1-1).
+    fn record_assoc_signature(&mut self, type_name: &str, sig: &syn::Signature) {
+        let fn_name = ident_name(&sig.ident);
+        if let syn::ReturnType::Type(_, ty) = &sig.output {
+            if let Some(clock) = self.type_clock(ty) {
+                self.clock_methods
+                    .insert((type_name.to_string(), fn_name.clone()), clock);
+            } else {
+                self.clock_methods
+                    .remove(&(type_name.to_string(), fn_name.clone()));
+            }
+            if let Some(return_name) = type_name_of(ty) {
+                self.assoc_return_types
+                    .insert((type_name.to_string(), fn_name), return_name);
+            } else {
+                self.assoc_return_types
+                    .remove(&(type_name.to_string(), fn_name));
+            }
+        } else {
+            self.clock_methods
+                .remove(&(type_name.to_string(), fn_name.clone()));
+            self.assoc_return_types
+                .remove(&(type_name.to_string(), fn_name));
+        }
+    }
+
     /// Prescan function and method return types in one scope so helper calls
     /// returning `SystemTime` / `Instant` (or aliases) participate in
     /// `.elapsed()` receiver classification (Audit 86 P1-9). Audit 101 P2-2:
     /// skip `#[cfg(test)]`/provably-inactive items, key methods by receiver
-    /// type, and record struct field clock types.
+    /// type, and record struct field clock types. Audit 116 P1-1: record
+    /// associated function return types for `impl`/`trait` items and
+    /// propagate trait default methods onto `impl Trait for Type` receivers.
+    #[allow(clippy::too_many_lines)]
     fn prescan_clock_fns(&mut self, items: &[&syn::Item]) {
+        // Pass 1: free functions, structs, traits, and nested inline modules
+        // (traits must be known before impl blocks propagate their methods).
         for item in items {
             match item {
                 syn::Item::Fn(func) => {
@@ -946,24 +1021,6 @@ impl PurityVisitor<'_> {
                         }
                     }
                 }
-                syn::Item::Impl(impl_item) => {
-                    if !use_attrs_may_be_active_in_production(&impl_item.attrs) {
-                        continue;
-                    }
-                    let Some(impl_type) = type_name_of(&impl_item.self_ty) else {
-                        continue;
-                    };
-                    for impl_entry in &impl_item.items {
-                        if let syn::ImplItem::Fn(method) = impl_entry
-                            && use_attrs_may_be_active_in_production(&method.attrs)
-                            && let syn::ReturnType::Type(_, ty) = &method.sig.output
-                            && let Some(clock) = self.type_clock(ty)
-                        {
-                            self.clock_methods
-                                .insert((impl_type.clone(), ident_name(&method.sig.ident)), clock);
-                        }
-                    }
-                }
                 syn::Item::Trait(trait_item) => {
                     if !use_attrs_may_be_active_in_production(&trait_item.attrs) {
                         continue;
@@ -972,11 +1029,8 @@ impl PurityVisitor<'_> {
                     for trait_entry in &trait_item.items {
                         if let syn::TraitItem::Fn(method) = trait_entry
                             && use_attrs_may_be_active_in_production(&method.attrs)
-                            && let syn::ReturnType::Type(_, ty) = &method.sig.output
-                            && let Some(clock) = self.type_clock(ty)
                         {
-                            self.clock_methods
-                                .insert((trait_name.clone(), ident_name(&method.sig.ident)), clock);
+                            self.record_assoc_signature(&trait_name, &method.sig);
                         }
                     }
                 }
@@ -1016,16 +1070,70 @@ impl PurityVisitor<'_> {
                         // enclosing scope's clock tables.
                         let saved_clocks = std::mem::take(&mut self.clock_fns);
                         let saved_methods = std::mem::take(&mut self.clock_methods);
+                        let saved_assoc = std::mem::take(&mut self.assoc_return_types);
                         let saved_fields = std::mem::take(&mut self.clock_fields);
                         let saved_return_types = std::mem::take(&mut self.return_type_names);
                         self.prescan_clock_fns(&content.iter().collect::<Vec<_>>());
                         self.clock_fns = saved_clocks;
                         self.clock_methods = saved_methods;
+                        self.assoc_return_types = saved_assoc;
                         self.clock_fields = saved_fields;
                         self.return_type_names = saved_return_types;
                     }
                 }
                 _ => {}
+            }
+        }
+        // Pass 2: impl blocks (traits are all known now). Explicit impl
+        // methods shadow trait defaults; omitted default methods are copied
+        // onto the concrete impl type so receiver method calls resolve.
+        for item in items {
+            let syn::Item::Impl(impl_item) = item else {
+                continue;
+            };
+            if !use_attrs_may_be_active_in_production(&impl_item.attrs) {
+                continue;
+            }
+            let Some(impl_type) = type_name_of(&impl_item.self_ty) else {
+                continue;
+            };
+            let mut explicit: BTreeSet<String> = BTreeSet::new();
+            for impl_entry in &impl_item.items {
+                if let syn::ImplItem::Fn(method) = impl_entry
+                    && use_attrs_may_be_active_in_production(&method.attrs)
+                {
+                    explicit.insert(ident_name(&method.sig.ident));
+                    self.record_assoc_signature(&impl_type, &method.sig);
+                }
+            }
+            if let Some((trait_path, _)) = &impl_item.trait_
+                && let Some(trait_segment) = trait_path.segments.last()
+            {
+                let trait_name = ident_name(&trait_segment.ident);
+                let clock_entries: Vec<(String, &'static str)> = self
+                    .clock_methods
+                    .iter()
+                    .filter(|((ty, _), _)| ty == &trait_name)
+                    .map(|((_, method), clock)| (method.clone(), *clock))
+                    .collect();
+                for (method, clock) in clock_entries {
+                    if !explicit.contains(&method) {
+                        self.clock_methods
+                            .insert((impl_type.clone(), method), clock);
+                    }
+                }
+                let assoc_entries: Vec<(String, String)> = self
+                    .assoc_return_types
+                    .iter()
+                    .filter(|((ty, _), _)| ty == &trait_name)
+                    .map(|((_, method), return_type)| (method.clone(), return_type.clone()))
+                    .collect();
+                for (method, return_type) in assoc_entries {
+                    if !explicit.contains(&method) {
+                        self.assoc_return_types
+                            .insert((impl_type.clone(), method), return_type);
+                    }
+                }
             }
         }
     }
@@ -1317,7 +1425,6 @@ impl PurityVisitor<'_> {
         if tokens.len() >= 2 && is_double_colon(&tokens[0], &tokens[1]) {
             idx = 2;
         }
-        let mut parsed_path = false;
         loop {
             if idx >= tokens.len() {
                 break;
@@ -1326,7 +1433,6 @@ impl PurityVisitor<'_> {
                 TokenTree::Ident(ident) => {
                     let raw = ident.to_string();
                     segments.push(normalize_ident(&raw));
-                    parsed_path = true;
                     idx += 1;
                     if idx + 1 < tokens.len() && is_double_colon(&tokens[idx], &tokens[idx + 1]) {
                         idx += 2;
@@ -1349,9 +1455,9 @@ impl PurityVisitor<'_> {
                 _ => break,
             }
         }
-        if !parsed_path && segments.is_empty() {
-            return;
-        }
+        // Audit 116 P1-3: a root-group `use { ... }` / `use ::{ ... }` has an
+        // empty `segments` prefix at the group token; recurse with the empty
+        // prefix instead of returning early.
         match tokens.get(idx) {
             Some(TokenTree::Ident(ident)) if *ident == "as" => match tokens.get(idx + 1) {
                 Some(TokenTree::Ident(alias)) => {
@@ -1616,43 +1722,73 @@ impl PurityVisitor<'_> {
         }
     }
 
-    /// Pre-collect the exported aliases of one inline module into
-    /// `module_exports` without disturbing the enclosing scope's alias map
-    /// (Audit 67 P2-2). Audit 101 P1-2: exports are keyed by the full resolved
-    /// module path (`crate::a::m`), with `self`/`super`/`crate` resolution
-    /// relative to the enclosing module scope.
-    fn precollect_module_exports(&mut self, node: &ItemMod) {
-        if has_cfg_test(&node.attrs) {
+    /// Pre-collect the exported aliases of every inline module reachable from
+    /// `items` into `module_exports` without disturbing the enclosing scope's
+    /// alias map (Audit 67 P2-2; Audit 101 P1-2; Audit 116 P1-2).
+    ///
+    /// All inline modules are gathered with their full resolved module paths;
+    /// nested modules are processed before their parents in each pass, and the
+    /// collection is iterated to a bounded fixed point so reverse-order
+    /// cross-module `pub use` chains and nested `outer`/`inner` re-exports
+    /// converge. Empty exports remove any stale entry; non-convergence fails
+    /// closed with a diagnostic.
+    fn precollect_inline_modules<'ast>(&mut self, items: &[&'ast syn::Item]) {
+        let mut modules: Vec<InlineModuleRef<'ast>> = Vec::new();
+        collect_inline_modules(items, &self.module_path, &mut modules);
+        if modules.is_empty() {
             return;
         }
-        let mut child_path = self.module_path.clone();
-        child_path.push(ident_name(&node.ident));
-        let module_key = child_path.join("::");
-        if let Some((_, items)) = &node.content {
-            let saved_aliases = std::mem::take(&mut self.aliases);
-            let saved_path = std::mem::replace(&mut self.module_path, child_path);
-            let uses: Vec<&ItemUse> = items
-                .iter()
-                .filter_map(|item| match item {
-                    syn::Item::Use(use_item) => Some(use_item),
-                    _ => None,
-                })
-                .collect();
-            let item_refs: Vec<&syn::Item> = items.iter().collect();
-            self.prescan_scope(&uses, &item_refs);
-            let exports = self.collect_module_exports(items);
-            if exports.is_empty() {
-                self.module_exports.remove(&module_key);
-            } else {
-                self.module_exports.insert(module_key, exports);
-            }
-            for item in items {
-                if let syn::Item::Mod(inner) = item {
-                    self.precollect_module_exports(inner);
+        let total_items: usize = modules.iter().map(|module| module.items.len() + 1).sum();
+        let max_rounds = (total_items + modules.len() + 2).max(33);
+        let mut converged = false;
+        for _ in 0..max_rounds {
+            let snapshot = self.module_exports.clone();
+            for module in &modules {
+                let saved_aliases = std::mem::take(&mut self.aliases);
+                let saved_path = std::mem::replace(&mut self.module_path, module.path.clone());
+                let uses: Vec<&'ast ItemUse> = module
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        syn::Item::Use(use_item) => Some(use_item),
+                        _ => None,
+                    })
+                    .collect();
+                let item_refs: Vec<&'ast syn::Item> = module.items.iter().collect();
+                self.prescan_scope(&uses, &item_refs);
+                let exports = self.collect_module_exports(module.items);
+                self.module_path = saved_path;
+                self.aliases = saved_aliases;
+                if exports.is_empty() {
+                    self.module_exports.remove(&module.key);
+                } else {
+                    self.module_exports.insert(module.key.clone(), exports);
                 }
             }
-            self.module_path = saved_path;
-            self.aliases = saved_aliases;
+            if self.module_exports == snapshot {
+                converged = true;
+                break;
+            }
+        }
+        if !converged {
+            let (line, column) = modules
+                .first()
+                .and_then(|module| module.items.first())
+                .map_or((0, 0), |item| {
+                    let start = item.span().start();
+                    (start.line, start.column + 1)
+                });
+            self.diagnostics.push(Diagnostic::new(
+                self.path,
+                line,
+                column,
+                Severity::Error,
+                CheckKind::ImpureCoreIo,
+                format!(
+                    "disallowed host IO/clock module export resolution did not converge within \
+                     {max_rounds} rounds in pure core module"
+                ),
+            ));
         }
     }
 
@@ -2380,6 +2516,24 @@ impl PurityVisitor<'_> {
         }
     }
 
+    /// Resolve an associated function/method return type stored under
+    /// `(type_name, method_name)`. A stored `"Self"` maps to `receiver_type`.
+    fn resolve_assoc_return(
+        &self,
+        type_name: &str,
+        receiver_type: &str,
+        method: &str,
+    ) -> Option<String> {
+        let return_type = self
+            .assoc_return_types
+            .get(&(type_name.to_string(), method.to_string()))?;
+        if return_type == "Self" {
+            Some(receiver_type.to_string())
+        } else {
+            Some(return_type.clone())
+        }
+    }
+
     /// Infer the receiver type name of an expression for typed field/method
     /// resolution (variables, struct literals, constructors, wrappers).
     fn expr_type_name(&self, expr: &Expr) -> Option<String> {
@@ -2411,11 +2565,28 @@ impl PurityVisitor<'_> {
                 let Expr::Path(path) = &*call.func else {
                     return None;
                 };
-                if path.qself.is_some() {
+                let last = ident_name(&path.path.segments.last()?.ident);
+                if let Some(qself) = &path.qself {
+                    let qtype = type_name_of(&qself.ty);
+                    if let Some(qtype) = &qtype
+                        && let Some(return_type) = self.resolve_assoc_return(qtype, qtype, &last)
+                    {
+                        return Some(return_type);
+                    }
+                    if path.path.segments.len() >= 2 {
+                        let trait_segment =
+                            ident_name(&path.path.segments[path.path.segments.len() - 2].ident);
+                        let fallback = qtype.as_deref().unwrap_or(&trait_segment);
+                        if let Some(return_type) =
+                            self.resolve_assoc_return(&trait_segment, fallback, &last)
+                        {
+                            return Some(return_type);
+                        }
+                    }
                     return None;
                 }
                 if path.path.segments.len() == 1 {
-                    let name = ident_name(&path.path.segments.last()?.ident);
+                    let name = last;
                     if self.clock_fields.contains_key(&name) {
                         return Some(name);
                     }
@@ -2425,11 +2596,18 @@ impl PurityVisitor<'_> {
                     if let Some(clock) = self.clock_fns.get(&name) {
                         return Some((*clock).to_string());
                     }
-                } else {
-                    let first = ident_name(&path.path.segments.first()?.ident);
-                    if self.clock_fields.contains_key(&first) {
-                        return Some(first);
-                    }
+                    return None;
+                }
+                let type_segment =
+                    ident_name(&path.path.segments[path.path.segments.len() - 2].ident);
+                if let Some(return_type) =
+                    self.resolve_assoc_return(&type_segment, &type_segment, &last)
+                {
+                    return Some(return_type);
+                }
+                let first = ident_name(&path.path.segments.first()?.ident);
+                if self.clock_fields.contains_key(&first) {
+                    return Some(first);
                 }
                 None
             }
@@ -2441,12 +2619,14 @@ impl PurityVisitor<'_> {
                 ) {
                     return self.expr_type_name(&method_call.receiver);
                 }
-                None
+                let receiver_type = self.expr_type_name(&method_call.receiver)?;
+                self.resolve_assoc_return(&receiver_type, &receiver_type, &method)
             }
             _ => None,
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn receiver_clock_type(&self, expr: &Expr) -> Option<&'static str> {
         match expr {
             Expr::Path(path) => {
@@ -2481,19 +2661,53 @@ impl PurityVisitor<'_> {
             }
             Expr::Try(try_expr) => self.receiver_clock_type(&try_expr.expr),
             Expr::Call(call) => match &*call.func {
-                Expr::Path(path) => self
-                    .expr_path_clock(path)
-                    .or_else(|| {
-                        path.path.segments.last().and_then(|segment| {
-                            let name = ident_name(&segment.ident);
-                            self.clock_fns.get(&name).copied()
-                        })
-                    })
-                    .or_else(|| {
-                        path.qself
-                            .as_ref()
-                            .and_then(|qself| self.type_clock(&qself.ty))
-                    }),
+                Expr::Path(path) => {
+                    if let Some(clock) = self.expr_path_clock(path) {
+                        return Some(clock);
+                    }
+                    let last = path
+                        .path
+                        .segments
+                        .last()
+                        .map(|segment| ident_name(&segment.ident));
+                    if let Some(qself) = &path.qself {
+                        let qtype = type_name_of(&qself.ty);
+                        if let Some(qtype) = &qtype
+                            && let Some(last) = &last
+                            && let Some(clock) =
+                                self.clock_methods.get(&(qtype.clone(), last.clone()))
+                        {
+                            return Some(*clock);
+                        }
+                        if path.path.segments.len() >= 2
+                            && let Some(last) = &last
+                        {
+                            let trait_segment =
+                                ident_name(&path.path.segments[path.path.segments.len() - 2].ident);
+                            if let Some(clock) =
+                                self.clock_methods.get(&(trait_segment, last.clone()))
+                            {
+                                return Some(*clock);
+                            }
+                        }
+                    } else if path.path.segments.len() >= 2
+                        && let Some(last) = &last
+                    {
+                        let type_segment =
+                            ident_name(&path.path.segments[path.path.segments.len() - 2].ident);
+                        if let Some(clock) = self.clock_methods.get(&(type_segment, last.clone())) {
+                            return Some(*clock);
+                        }
+                    }
+                    if let Some(last) = &last
+                        && let Some(clock) = self.clock_fns.get(last)
+                    {
+                        return Some(*clock);
+                    }
+                    path.qself
+                        .as_ref()
+                        .and_then(|qself| self.type_clock(&qself.ty))
+                }
                 _ => None,
             },
             Expr::MethodCall(method_call) => {
@@ -2505,10 +2719,25 @@ impl PurityVisitor<'_> {
                 {
                     return Some(clock);
                 }
-                if let Some(receiver_type) = self.expr_type_name(&method_call.receiver)
-                    && let Some(clock) = self.clock_methods.get(&(receiver_type, method))
+                let receiver_type = self.expr_type_name(&method_call.receiver);
+                if let Some(receiver_type) = &receiver_type
+                    && let Some(clock) = self
+                        .clock_methods
+                        .get(&(receiver_type.clone(), method.clone()))
                 {
                     return Some(*clock);
+                }
+                if receiver_type.is_none() {
+                    if let Some(clock) = self
+                        .clock_methods
+                        .iter()
+                        .find_map(|((_, recorded), clock)| (recorded == &method).then_some(*clock))
+                    {
+                        return Some(clock);
+                    }
+                    if let Some(clock) = self.clock_fns.get(&method) {
+                        return Some(*clock);
+                    }
                 }
                 None
             }
