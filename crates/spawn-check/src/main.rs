@@ -884,9 +884,10 @@ enum IncludeExportAction {
     },
 }
 
-/// Static blueprint and mutable fixed-point state for one module scope in a
-/// parsed file, keyed by `(absolute_file_key, module_path_segments)` where an
-/// empty module path is the file root module.
+/// Static blueprint and mutable fixed-point state for one module or block
+/// scope in a parsed file, keyed by `(absolute_file_key, scope_segments)`
+/// where an empty path is the file root module and `#block:<line>:<col>`
+/// segments denote block-local item scopes (Audit 179 P1-1 / P1-2).
 #[derive(Debug, Clone, Default)]
 struct IncludeModuleState {
     actions: Vec<IncludeExportAction>,
@@ -898,25 +899,49 @@ struct IncludeModuleState {
     root_aliases: BTreeMap<String, String>,
     include_aliases: BTreeSet<String>,
     exports: BTreeSet<String>,
-}
-
-/// Immutable-snapshot projection used during fixed-point resolution.
-#[derive(Debug, Clone, Default)]
-struct IncludeModuleSnapshot {
-    inline_children: BTreeMap<String, Vec<String>>,
-    out_of_line_children: BTreeMap<String, BTreeSet<String>>,
-    root_aliases: BTreeMap<String, String>,
-    include_aliases: BTreeSet<String>,
-    exports: BTreeSet<String>,
+    /// Local module rename/path aliases (`use crate::m as alias;`, `use a::b;`).
+    module_aliases: BTreeMap<String, BTreeSet<IncludeModuleKey>>,
+    /// Publicly re-exported module aliases (`pub use crate::m as alias;`).
+    exported_module_aliases: BTreeMap<String, BTreeSet<IncludeModuleKey>>,
 }
 
 type IncludeModuleKey = (String, Vec<String>);
 type IncludeParentEdge = (String, Vec<String>, String);
 type IncludeParentMap = BTreeMap<String, Vec<IncludeParentEdge>>;
 
+/// Fine-grained reverse-dependency key for the worklist fixed-point solver
+/// (Audit 179 P2-4).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum IncludeDep {
+    /// Depends on one named binding (`root_aliases`, `include_aliases`,
+    /// `exports`, `module_aliases`, `exported_module_aliases`, or child module)
+    /// in the given scope.
+    Name(IncludeModuleKey, String),
+    /// Depends on any export or module export added to the given scope (used
+    /// by glob `use m::*;` actions).
+    AllExports(IncludeModuleKey),
+}
+
+fn block_scope_segment(block: &syn::Block) -> String {
+    let start = block.brace_token.span.open().start();
+    format!("#block:{}:{}", start.line, start.column)
+}
+
+fn is_block_scope_segment(seg: &str) -> bool {
+    seg.starts_with("#block:")
+}
+
+fn strip_trailing_block_scopes(mut path: Vec<String>) -> Vec<String> {
+    while path.last().is_some_and(|seg| is_block_scope_segment(seg)) {
+        path.pop();
+    }
+    path
+}
+
 /// Module export tables for `mod m { pub use std::include as go; }` include
-/// alias resolution, including re-exports and cross-file out-of-line module
-/// export propagation (Audit 167 P1-1).
+/// alias resolution, including block-local inline modules, module rename
+/// aliases, re-exports, and cross-file out-of-line module export propagation
+/// (Audit 167 P1-1 / Audit 179 P1-1, P1-2, P2-4).
 #[derive(Debug, Clone, Default)]
 struct IncludeExportTables {
     states: BTreeMap<IncludeModuleKey, IncludeModuleState>,
@@ -1004,107 +1029,415 @@ impl IncludeExportTables {
         self.files.contains(file_key)
     }
 
-    fn snapshot_map(&self) -> BTreeMap<IncludeModuleKey, IncludeModuleSnapshot> {
+    fn contains_scope(&self, file_key: &str, scope: &[String]) -> bool {
         self.states
-            .iter()
-            .map(|(key, state)| {
-                (
-                    key.clone(),
-                    IncludeModuleSnapshot {
-                        inline_children: state.inline_children.clone(),
-                        out_of_line_children: state.out_of_line_children.clone(),
-                        root_aliases: state.root_aliases.clone(),
-                        include_aliases: state.include_aliases.clone(),
-                        exports: state.exports.clone(),
-                    },
-                )
-            })
-            .collect()
+            .contains_key(&(file_key.to_string(), scope.to_vec()))
     }
 
-    fn solve_fixed_point(&mut self) {
-        let mut snapshot = self.snapshot_map();
-        let keys: Vec<IncludeModuleKey> = self.states.keys().cloned().collect();
-        let total_actions: usize = self.states.values().map(|state| state.actions.len()).sum();
-        let max_rounds = (keys.len().saturating_add(total_actions).saturating_add(4)).max(16);
-        for _ in 0..max_rounds {
-            let mut changed = false;
-            for key in &keys {
-                let Some(state) = self.states.get(key) else {
-                    continue;
-                };
-                if state.actions.is_empty() {
-                    continue;
-                }
-                // Iterate this module's actions to a local fixed point so
-                // same-module alias chains converge within one round.
-                let local_rounds = state.actions.len().saturating_add(2);
-                for _ in 0..local_rounds {
-                    let mut module_changed = false;
-                    for action in &state.actions {
-                        let effects = evaluate_include_action(
-                            &snapshot,
-                            &self.crate_roots,
-                            &self.parents,
-                            key,
-                            action,
-                        );
-                        let Some(entry) = snapshot.get_mut(key) else {
-                            continue;
-                        };
-                        for (name, root) in effects.root_aliases {
-                            if entry.root_aliases.insert(name, root).is_none() {
-                                module_changed = true;
-                                changed = true;
-                            }
-                        }
-                        for name in effects.include_aliases {
-                            if entry.include_aliases.insert(name) {
-                                module_changed = true;
-                                changed = true;
-                            }
-                        }
-                        for name in effects.exports {
-                            if entry.exports.insert(name) {
-                                module_changed = true;
-                                changed = true;
-                            }
-                        }
-                    }
-                    if !module_changed {
-                        break;
-                    }
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-        for key in &keys {
-            if let (Some(state), Some(snap)) = (self.states.get_mut(key), snapshot.get(key)) {
-                state.root_aliases.clone_from(&snap.root_aliases);
-                state.include_aliases.clone_from(&snap.include_aliases);
-                state.exports.clone_from(&snap.exports);
-            }
-        }
+    fn state_for_scope(&self, file_key: &str, scope: &[String]) -> Option<&IncludeModuleState> {
+        self.states.get(&(file_key.to_string(), scope.to_vec()))
     }
 
     fn exports_for_key(&self, key: &IncludeModuleKey) -> Option<&BTreeSet<String>> {
         self.states.get(key).map(|state| &state.exports)
     }
 
-    fn resolve_module_paths(
+    /// Solve include-macro and module-alias exports to a fixed point using a
+    /// fine-grained reverse-dependency worklist with a bounded evaluation
+    /// budget (Audit 179 P2-4). Only actions subscribed to a changed
+    /// `(scope, name)` or `AllExports(scope)` are re-evaluated.
+    fn solve_fixed_point(&mut self) {
+        let mut actions: Vec<(IncludeModuleKey, IncludeExportAction)> = Vec::new();
+        for (key, state) in &mut self.states {
+            for action in std::mem::take(&mut state.actions) {
+                actions.push((key.clone(), action));
+            }
+        }
+        if actions.is_empty() {
+            return;
+        }
+        let mut queue: VecDeque<usize> = (0..actions.len()).collect();
+        let mut in_queue: Vec<bool> = vec![true; actions.len()];
+        let mut reverse_deps: BTreeMap<IncludeDep, BTreeSet<usize>> = BTreeMap::new();
+        let max_evals = actions
+            .len()
+            .saturating_mul(32)
+            .saturating_add(4096)
+            .min(1_000_000);
+        let mut evals = 0usize;
+        while let Some(action_id) = queue.pop_front() {
+            if evals >= max_evals {
+                break;
+            }
+            evals += 1;
+            in_queue[action_id] = false;
+            let (owner_key, action) = &actions[action_id];
+            let mut deps = Vec::new();
+            let effects = self.evaluate_include_action(owner_key, action, &mut deps);
+            for dep in deps {
+                reverse_deps.entry(dep).or_default().insert(action_id);
+            }
+            let changed_deps = self.apply_include_action_effects(owner_key, effects);
+            for dep in changed_deps {
+                if let Some(waiters) = reverse_deps.get(&dep) {
+                    for &waiter in waiters {
+                        if !in_queue[waiter] {
+                            in_queue[waiter] = true;
+                            queue.push_back(waiter);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_include_action_effects(
+        &mut self,
+        owner_key: &IncludeModuleKey,
+        effects: IncludeActionEffects,
+    ) -> Vec<IncludeDep> {
+        let Some(entry) = self.states.get_mut(owner_key) else {
+            return Vec::new();
+        };
+        let mut changed = Vec::new();
+        for (name, root) in effects.root_aliases {
+            if entry.root_aliases.get(&name) != Some(&root) {
+                entry.root_aliases.insert(name.clone(), root);
+                changed.push(IncludeDep::Name(owner_key.clone(), name));
+            }
+        }
+        for name in effects.include_aliases {
+            if entry.include_aliases.insert(name.clone()) {
+                changed.push(IncludeDep::Name(owner_key.clone(), name));
+                changed.push(IncludeDep::AllExports(owner_key.clone()));
+            }
+        }
+        for name in effects.exports {
+            if entry.exports.insert(name.clone()) {
+                changed.push(IncludeDep::Name(owner_key.clone(), name));
+                changed.push(IncludeDep::AllExports(owner_key.clone()));
+            }
+        }
+        for (name, targets) in effects.module_aliases {
+            let slot = entry.module_aliases.entry(name.clone()).or_default();
+            let mut added = false;
+            for target in targets {
+                if slot.insert(target) {
+                    added = true;
+                }
+            }
+            if added {
+                changed.push(IncludeDep::Name(owner_key.clone(), name));
+                changed.push(IncludeDep::AllExports(owner_key.clone()));
+            }
+        }
+        for (name, targets) in effects.exported_module_aliases {
+            let slot = entry
+                .exported_module_aliases
+                .entry(name.clone())
+                .or_default();
+            let mut added = false;
+            for target in targets {
+                if slot.insert(target) {
+                    added = true;
+                }
+            }
+            if added {
+                changed.push(IncludeDep::Name(owner_key.clone(), name));
+                changed.push(IncludeDep::AllExports(owner_key.clone()));
+            }
+        }
+        changed
+    }
+
+    fn lookup_root_alias(
+        &self,
+        file_key: &str,
+        mod_path: &[String],
+        name: &str,
+        deps: &mut Vec<IncludeDep>,
+    ) -> Option<String> {
+        let mut resolved = None;
+        for depth in 0..=mod_path.len() {
+            let anc = (file_key.to_string(), mod_path[..depth].to_vec());
+            deps.push(IncludeDep::Name(anc.clone(), name.to_string()));
+            if let Some(root) = self
+                .states
+                .get(&anc)
+                .and_then(|state| state.root_aliases.get(name))
+            {
+                resolved = Some(root.clone());
+            }
+        }
+        resolved
+    }
+
+    fn has_effective_include_alias(
+        &self,
+        file_key: &str,
+        mod_path: &[String],
+        name: &str,
+        deps: &mut Vec<IncludeDep>,
+    ) -> bool {
+        let mut found = false;
+        for depth in 0..=mod_path.len() {
+            let anc = (file_key.to_string(), mod_path[..depth].to_vec());
+            deps.push(IncludeDep::Name(anc.clone(), name.to_string()));
+            if self
+                .states
+                .get(&anc)
+                .is_some_and(|state| state.include_aliases.contains(name))
+            {
+                found = true;
+            }
+        }
+        found
+    }
+
+    fn evaluate_include_action(
+        &self,
+        key: &IncludeModuleKey,
+        action: &IncludeExportAction,
+        deps: &mut Vec<IncludeDep>,
+    ) -> IncludeActionEffects {
+        let file_key = &key.0;
+        let mod_path = &key.1;
+        let mut effects = IncludeActionEffects::default();
+        match action {
+            IncludeExportAction::ExternCrate { crate_name, bound } => {
+                if matches!(crate_name.as_str(), "std" | "core") {
+                    effects
+                        .root_aliases
+                        .push((bound.clone(), crate_name.clone()));
+                }
+            }
+            IncludeExportAction::Use {
+                segments,
+                bound,
+                exported,
+            } => {
+                self.evaluate_include_use_action(
+                    key,
+                    segments,
+                    bound,
+                    *exported,
+                    deps,
+                    &mut effects,
+                );
+            }
+            IncludeExportAction::Glob { prefix, exported } => {
+                if prefix.is_empty() {
+                    return effects;
+                }
+                let target_modules =
+                    self.resolve_module_paths_tracked(file_key, mod_path, prefix, None, Some(deps));
+                for target in target_modules {
+                    deps.push(IncludeDep::AllExports(target.clone()));
+                    self.collect_glob_effects(key, &target, *exported, &mut effects);
+                }
+            }
+        }
+        effects
+    }
+
+    fn evaluate_include_use_action(
+        &self,
+        key: &IncludeModuleKey,
+        raw_segments: &[String],
+        bound: &str,
+        exported: bool,
+        deps: &mut Vec<IncludeDep>,
+        effects: &mut IncludeActionEffects,
+    ) {
+        let file_key = &key.0;
+        let mod_path = &key.1;
+        let mut segments = raw_segments.to_vec();
+        if segments.len() >= 2 && segments.last().is_some_and(|s| s == "self") {
+            segments.pop();
+        }
+        let Some(first) = segments.first().cloned() else {
+            return;
+        };
+        let resolved_root = self
+            .lookup_root_alias(file_key, mod_path, &first, deps)
+            .unwrap_or_else(|| first.clone());
+        if segments.len() == 1 && matches!(resolved_root.as_str(), "std" | "core") {
+            effects
+                .root_aliases
+                .push((bound.to_string(), resolved_root));
+            return;
+        }
+        let last = segments.last().cloned().unwrap_or_default();
+        let mut is_include = false;
+        let mut target_module_keys = BTreeSet::new();
+        if matches!(resolved_root.as_str(), "std" | "core") && last == "include" {
+            is_include = true;
+        } else if segments.len() == 1 {
+            if last == "include"
+                || self.has_effective_include_alias(file_key, mod_path, &last, deps)
+            {
+                is_include = true;
+            }
+            target_module_keys =
+                self.resolve_module_paths_tracked(file_key, mod_path, &segments, None, Some(deps));
+        } else {
+            let prefix = &segments[..segments.len() - 1];
+            let prefix_modules =
+                self.resolve_module_paths_tracked(file_key, mod_path, prefix, None, Some(deps));
+            for target in &prefix_modules {
+                deps.push(IncludeDep::Name(target.clone(), last.clone()));
+                if let Some(state) = self.states.get(target)
+                    && (state.exports.contains(&last) || state.include_aliases.contains(&last))
+                {
+                    is_include = true;
+                }
+                if target == key
+                    && self.has_effective_include_alias(file_key, mod_path, &last, deps)
+                {
+                    is_include = true;
+                }
+            }
+            target_module_keys = self.step_module_paths(&prefix_modules, key, &last, Some(deps));
+        }
+        if is_include {
+            effects.include_aliases.insert(bound.to_string());
+            if exported {
+                effects.exports.insert(bound.to_string());
+            }
+        }
+        if !target_module_keys.is_empty() {
+            effects
+                .module_aliases
+                .entry(bound.to_string())
+                .or_default()
+                .extend(target_module_keys.iter().cloned());
+            if exported {
+                effects
+                    .exported_module_aliases
+                    .entry(bound.to_string())
+                    .or_default()
+                    .extend(target_module_keys);
+            }
+        }
+    }
+
+    fn collect_glob_effects(
+        &self,
+        owner_key: &IncludeModuleKey,
+        target: &IncludeModuleKey,
+        exported: bool,
+        effects: &mut IncludeActionEffects,
+    ) {
+        let Some(state) = self.states.get(target) else {
+            return;
+        };
+        for name in &state.exports {
+            effects.include_aliases.insert(name.clone());
+            if exported {
+                effects.exports.insert(name.clone());
+            }
+        }
+        for (name, targets) in &state.exported_module_aliases {
+            effects
+                .module_aliases
+                .entry(name.clone())
+                .or_default()
+                .extend(targets.iter().cloned());
+            if exported {
+                effects
+                    .exported_module_aliases
+                    .entry(name.clone())
+                    .or_default()
+                    .extend(targets.iter().cloned());
+            }
+        }
+        for (name, child_path) in &state.inline_children {
+            let child_key = (target.0.clone(), child_path.clone());
+            effects
+                .module_aliases
+                .entry(name.clone())
+                .or_default()
+                .insert(child_key.clone());
+            if exported {
+                effects
+                    .exported_module_aliases
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(child_key);
+            }
+        }
+        for (name, file_targets) in &state.out_of_line_children {
+            for file_target in file_targets {
+                let child_key = (file_target.clone(), Vec::new());
+                effects
+                    .module_aliases
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(child_key.clone());
+                if exported {
+                    effects
+                        .exported_module_aliases
+                        .entry(name.clone())
+                        .or_default()
+                        .insert(child_key);
+                }
+            }
+        }
+        if target == owner_key {
+            for name in &state.include_aliases {
+                effects.include_aliases.insert(name.clone());
+                if exported {
+                    effects.exports.insert(name.clone());
+                }
+            }
+            for (name, targets) in &state.module_aliases {
+                effects
+                    .module_aliases
+                    .entry(name.clone())
+                    .or_default()
+                    .extend(targets.iter().cloned());
+                if exported {
+                    effects
+                        .exported_module_aliases
+                        .entry(name.clone())
+                        .or_default()
+                        .extend(targets.iter().cloned());
+                }
+            }
+        }
+    }
+
+    fn resolve_module_paths_with_local_aliases(
         &self,
         file_key: &str,
         module_scope: &[String],
         segments: &[String],
+        extra_local_aliases: Option<&BTreeMap<String, BTreeSet<IncludeModuleKey>>>,
+    ) -> BTreeSet<IncludeModuleKey> {
+        self.resolve_module_paths_tracked(
+            file_key,
+            module_scope,
+            segments,
+            extra_local_aliases,
+            None,
+        )
+    }
+
+    fn resolve_module_paths_tracked(
+        &self,
+        file_key: &str,
+        module_scope: &[String],
+        segments: &[String],
+        extra_local_aliases: Option<&BTreeMap<String, BTreeSet<IncludeModuleKey>>>,
+        mut deps: Option<&mut Vec<IncludeDep>>,
     ) -> BTreeSet<IncludeModuleKey> {
         if !self.files.contains(file_key) {
             return BTreeSet::new();
         }
-        let mut current: BTreeSet<IncludeModuleKey> =
-            BTreeSet::from([(file_key.to_string(), module_scope.to_vec())]);
+        let origin = (file_key.to_string(), module_scope.to_vec());
+        let mut current: BTreeSet<IncludeModuleKey> = BTreeSet::from([origin.clone()]);
         let mut idx = 0usize;
+        let mut used_keyword = false;
         while idx < segments.len() {
             let seg = &segments[idx];
             match seg.as_str() {
@@ -1115,50 +1448,144 @@ impl IncludeExportTables {
                         .cloned()
                         .unwrap_or_else(|| file_key.to_string());
                     current = BTreeSet::from([(root_file, Vec::new())]);
+                    used_keyword = true;
                     idx += 1;
                 }
-                "self" => idx += 1,
+                "self" => {
+                    current = current
+                        .into_iter()
+                        .map(|(file, path)| (file, strip_trailing_block_scopes(path)))
+                        .collect();
+                    used_keyword = true;
+                    idx += 1;
+                }
                 "super" => {
                     let mut next = BTreeSet::new();
-                    for (file, path) in current {
+                    for (file, raw_path) in current {
+                        let mut path = strip_trailing_block_scopes(raw_path);
                         if !path.is_empty() {
-                            let mut parent = path.clone();
-                            parent.pop();
-                            next.insert((file, parent));
+                            path.pop();
+                            path = strip_trailing_block_scopes(path);
+                            next.insert((file, path));
                         } else if let Some(parents_list) = self.parents.get(&file) {
-                            for (parent_file, parent_path, child_name) in parents_list {
-                                let mut child_path = parent_path.clone();
-                                child_path.push(child_name.clone());
-                                next.insert((parent_file.clone(), child_path));
+                            for (parent_file, parent_path, _child_name) in parents_list {
+                                next.insert((
+                                    parent_file.clone(),
+                                    strip_trailing_block_scopes(parent_path.clone()),
+                                ));
                             }
                         }
                     }
                     current = next;
+                    used_keyword = true;
                     idx += 1;
                 }
                 _ => break,
             }
         }
+        let mut first_unqualified = !used_keyword;
         while idx < segments.len() {
             let seg = &segments[idx];
-            let mut next = BTreeSet::new();
-            for key in &current {
-                let Some(state) = self.states.get(key) else {
-                    continue;
-                };
+            if first_unqualified {
+                first_unqualified = false;
+                current = self.step_unqualified_first_segment(
+                    file_key,
+                    module_scope,
+                    seg,
+                    extra_local_aliases,
+                    deps.as_deref_mut(),
+                );
+            } else {
+                current = self.step_module_paths(&current, &origin, seg, deps.as_deref_mut());
+            }
+            if current.is_empty() {
+                break;
+            }
+            idx += 1;
+        }
+        current
+    }
+
+    fn step_unqualified_first_segment(
+        &self,
+        file_key: &str,
+        module_scope: &[String],
+        seg: &str,
+        extra_local_aliases: Option<&BTreeMap<String, BTreeSet<IncludeModuleKey>>>,
+        mut deps: Option<&mut Vec<IncludeDep>>,
+    ) -> BTreeSet<IncludeModuleKey> {
+        let mut next = BTreeSet::new();
+        if let Some(targets) = extra_local_aliases.and_then(|map| map.get(seg)) {
+            next.extend(targets.iter().cloned());
+        }
+        let mut probe = module_scope.to_vec();
+        loop {
+            let probe_key = (file_key.to_string(), probe.clone());
+            if let Some(dep_vec) = deps.as_deref_mut() {
+                dep_vec.push(IncludeDep::Name(probe_key.clone(), seg.to_string()));
+            }
+            if let Some(state) = self.states.get(&probe_key) {
                 if let Some(child_path) = state.inline_children.get(seg) {
-                    next.insert((key.0.clone(), child_path.clone()));
+                    next.insert((probe_key.0.clone(), child_path.clone()));
                 }
                 if let Some(targets) = state.out_of_line_children.get(seg) {
                     for target in targets {
                         next.insert((target.clone(), Vec::new()));
                     }
                 }
+                if let Some(targets) = state.module_aliases.get(seg) {
+                    next.extend(targets.iter().cloned());
+                }
+                if let Some(targets) = state.exported_module_aliases.get(seg) {
+                    next.extend(targets.iter().cloned());
+                }
             }
-            current = next;
-            idx += 1;
+            if probe.last().is_some_and(|s| is_block_scope_segment(s)) {
+                probe.pop();
+            } else {
+                break;
+            }
         }
-        current
+        next
+    }
+
+    fn step_module_paths(
+        &self,
+        current: &BTreeSet<IncludeModuleKey>,
+        origin: &IncludeModuleKey,
+        seg: &str,
+        mut deps: Option<&mut Vec<IncludeDep>>,
+    ) -> BTreeSet<IncludeModuleKey> {
+        let origin_mod = (
+            origin.0.clone(),
+            strip_trailing_block_scopes(origin.1.clone()),
+        );
+        let mut next = BTreeSet::new();
+        for key in current {
+            if let Some(dep_vec) = deps.as_deref_mut() {
+                dep_vec.push(IncludeDep::Name(key.clone(), seg.to_string()));
+            }
+            let Some(state) = self.states.get(key) else {
+                continue;
+            };
+            if let Some(child_path) = state.inline_children.get(seg) {
+                next.insert((key.0.clone(), child_path.clone()));
+            }
+            if let Some(targets) = state.out_of_line_children.get(seg) {
+                for target in targets {
+                    next.insert((target.clone(), Vec::new()));
+                }
+            }
+            if let Some(targets) = state.exported_module_aliases.get(seg) {
+                next.extend(targets.iter().cloned());
+            }
+            if (key == origin || key == &origin_mod)
+                && let Some(targets) = state.module_aliases.get(seg)
+            {
+                next.extend(targets.iter().cloned());
+            }
+        }
+        next
     }
 }
 
@@ -1232,6 +1659,23 @@ impl IncludeModuleCollector<'_> {
                 .entry(name)
                 .or_default()
                 .extend(targets);
+        }
+        // Audit 179 P1-1: walk function/const/impl/trait/expression blocks
+        // inside items so block-local `mod m { pub use std::include as go; }`
+        // and `use ... as alias;` items enter scoped export tables.
+        for item in items {
+            if !matches!(
+                item,
+                syn::Item::Use(_) | syn::Item::ExternCrate(_) | syn::Item::Mod(_)
+            ) {
+                let mut block_collector = BlockIncludeCollector {
+                    collector: self,
+                    file_key: scope.file_key,
+                    ctx: scope.ctx,
+                    mod_path: scope.mod_path.to_vec(),
+                };
+                block_collector.visit_item(item);
+            }
         }
     }
 
@@ -1335,6 +1779,55 @@ impl IncludeModuleCollector<'_> {
     }
 }
 
+struct BlockIncludeCollector<'a, 'b> {
+    collector: &'a mut IncludeModuleCollector<'b>,
+    file_key: &'a str,
+    ctx: &'a TableModCtx,
+    mod_path: Vec<String>,
+}
+
+impl<'ast> Visit<'ast> for BlockIncludeCollector<'_, '_> {
+    fn visit_item_mod(&mut self, _node: &'ast syn::ItemMod) {
+        // Module-level and block-local `Item::Mod` items are already collected
+        // through `IncludeModuleCollector::collect_items`.
+    }
+
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        let block_items: Vec<syn::Item> = block
+            .stmts
+            .iter()
+            .filter_map(|stmt| match stmt {
+                syn::Stmt::Item(item) => Some(item.clone()),
+                _ => None,
+            })
+            .collect();
+        let has_include_scope_item = block_items.iter().any(|item| match item {
+            syn::Item::Mod(m) => !cfg_attrs_require_test(&m.attrs),
+            syn::Item::Use(u) => !cfg_attrs_require_test(&u.attrs),
+            syn::Item::ExternCrate(e) => !cfg_attrs_require_test(&e.attrs),
+            _ => false,
+        });
+        if has_include_scope_item {
+            self.mod_path.push(block_scope_segment(block));
+            let child_path = self.mod_path.clone();
+            let child_scope = IncludeModuleScope {
+                file_key: self.file_key,
+                mod_path: &child_path,
+                ctx: self.ctx,
+            };
+            self.collector.collect_items(&block_items, child_scope);
+            for stmt in &block.stmts {
+                if !matches!(stmt, syn::Stmt::Item(_)) {
+                    self.visit_stmt(stmt);
+                }
+            }
+            self.mod_path.pop();
+        } else {
+            visit::visit_block(self, block);
+        }
+    }
+}
+
 fn module_explicit_paths(attrs: &[syn::Attribute]) -> Vec<String> {
     let mut paths = cfg_attr_path_values(attrs);
     if let Some(direct) = path_attr_value(attrs) {
@@ -1398,212 +1891,8 @@ struct IncludeActionEffects {
     root_aliases: Vec<(String, String)>,
     include_aliases: BTreeSet<String>,
     exports: BTreeSet<String>,
-}
-
-fn effective_root_aliases(
-    snapshot: &BTreeMap<IncludeModuleKey, IncludeModuleSnapshot>,
-    file_key: &str,
-    mod_path: &[String],
-) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for depth in 0..=mod_path.len() {
-        let key = (file_key.to_string(), mod_path[..depth].to_vec());
-        if let Some(state) = snapshot.get(&key) {
-            for (name, root) in &state.root_aliases {
-                out.insert(name.clone(), root.clone());
-            }
-        }
-    }
-    out
-}
-
-fn effective_include_aliases(
-    snapshot: &BTreeMap<IncludeModuleKey, IncludeModuleSnapshot>,
-    file_key: &str,
-    mod_path: &[String],
-) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    for depth in 0..=mod_path.len() {
-        let key = (file_key.to_string(), mod_path[..depth].to_vec());
-        if let Some(state) = snapshot.get(&key) {
-            out.extend(state.include_aliases.iter().cloned());
-        }
-    }
-    out
-}
-
-fn evaluate_include_action(
-    snapshot: &BTreeMap<IncludeModuleKey, IncludeModuleSnapshot>,
-    crate_roots: &BTreeMap<String, String>,
-    parents: &IncludeParentMap,
-    key: &IncludeModuleKey,
-    action: &IncludeExportAction,
-) -> IncludeActionEffects {
-    let file_key = &key.0;
-    let mod_path = &key.1;
-    let mut effects = IncludeActionEffects::default();
-    match action {
-        IncludeExportAction::ExternCrate { crate_name, bound } => {
-            if matches!(crate_name.as_str(), "std" | "core") {
-                effects
-                    .root_aliases
-                    .push((bound.clone(), crate_name.clone()));
-            }
-        }
-        IncludeExportAction::Use {
-            segments,
-            bound,
-            exported,
-        } => {
-            let mut segments = segments.clone();
-            if segments.len() >= 2 && segments.last().is_some_and(|s| s == "self") {
-                segments.pop();
-            }
-            let Some(first) = segments.first().cloned() else {
-                return effects;
-            };
-            let roots = effective_root_aliases(snapshot, file_key, mod_path);
-            let resolved_root = roots.get(&first).cloned().unwrap_or_else(|| first.clone());
-            if segments.len() == 1 && matches!(resolved_root.as_str(), "std" | "core") {
-                effects.root_aliases.push((bound.clone(), resolved_root));
-                return effects;
-            }
-            let last = segments.last().cloned().unwrap_or_default();
-            let local_includes = effective_include_aliases(snapshot, file_key, mod_path);
-            let mut is_include = false;
-            if (matches!(resolved_root.as_str(), "std" | "core") && last == "include")
-                || (segments.len() == 1 && (last == "include" || local_includes.contains(&last)))
-            {
-                is_include = true;
-            } else if segments.len() >= 2 {
-                let prefix = &segments[..segments.len() - 1];
-                let target_modules = resolve_module_paths_snapshot(
-                    snapshot,
-                    crate_roots,
-                    parents,
-                    file_key,
-                    mod_path,
-                    prefix,
-                );
-                for target in &target_modules {
-                    if let Some(state) = snapshot.get(target)
-                        && (state.exports.contains(&last) || state.include_aliases.contains(&last))
-                    {
-                        is_include = true;
-                        break;
-                    }
-                    if target == key && local_includes.contains(&last) {
-                        is_include = true;
-                        break;
-                    }
-                }
-            }
-            if is_include {
-                effects.include_aliases.insert(bound.clone());
-                if *exported {
-                    effects.exports.insert(bound.clone());
-                }
-            }
-        }
-        IncludeExportAction::Glob { prefix, exported } => {
-            if prefix.is_empty() {
-                return effects;
-            }
-            let target_modules = resolve_module_paths_snapshot(
-                snapshot,
-                crate_roots,
-                parents,
-                file_key,
-                mod_path,
-                prefix,
-            );
-            for target in target_modules {
-                if let Some(state) = snapshot.get(&target) {
-                    for name in &state.exports {
-                        effects.include_aliases.insert(name.clone());
-                        if *exported {
-                            effects.exports.insert(name.clone());
-                        }
-                    }
-                    if &target == key {
-                        for name in &state.include_aliases {
-                            effects.include_aliases.insert(name.clone());
-                            if *exported {
-                                effects.exports.insert(name.clone());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    effects
-}
-
-fn resolve_module_paths_snapshot(
-    snapshot: &BTreeMap<IncludeModuleKey, IncludeModuleSnapshot>,
-    crate_roots: &BTreeMap<String, String>,
-    parents: &IncludeParentMap,
-    file_key: &str,
-    module_scope: &[String],
-    segments: &[String],
-) -> BTreeSet<IncludeModuleKey> {
-    let mut current: BTreeSet<IncludeModuleKey> =
-        BTreeSet::from([(file_key.to_string(), module_scope.to_vec())]);
-    let mut idx = 0usize;
-    while idx < segments.len() {
-        let seg = &segments[idx];
-        match seg.as_str() {
-            "crate" => {
-                let root_file = crate_roots
-                    .get(file_key)
-                    .cloned()
-                    .unwrap_or_else(|| file_key.to_string());
-                current = BTreeSet::from([(root_file, Vec::new())]);
-                idx += 1;
-            }
-            "self" => idx += 1,
-            "super" => {
-                let mut next = BTreeSet::new();
-                for (file, path) in current {
-                    if !path.is_empty() {
-                        let mut parent = path.clone();
-                        parent.pop();
-                        next.insert((file, parent));
-                    } else if let Some(parents_list) = parents.get(&file) {
-                        for (parent_file, parent_path, child_name) in parents_list {
-                            let mut child_path = parent_path.clone();
-                            child_path.push(child_name.clone());
-                            next.insert((parent_file.clone(), child_path));
-                        }
-                    }
-                }
-                current = next;
-                idx += 1;
-            }
-            _ => break,
-        }
-    }
-    while idx < segments.len() {
-        let seg = &segments[idx];
-        let mut next = BTreeSet::new();
-        for key in &current {
-            let Some(state) = snapshot.get(key) else {
-                continue;
-            };
-            if let Some(child_path) = state.inline_children.get(seg) {
-                next.insert((key.0.clone(), child_path.clone()));
-            }
-            if let Some(targets) = state.out_of_line_children.get(seg) {
-                for target in targets {
-                    next.insert((target.clone(), Vec::new()));
-                }
-            }
-        }
-        current = next;
-        idx += 1;
-    }
-    current
+    module_aliases: BTreeMap<String, BTreeSet<IncludeModuleKey>>,
+    exported_module_aliases: BTreeMap<String, BTreeSet<IncludeModuleKey>>,
 }
 
 /// Extract a statically-known string path from an include macro argument token
@@ -1731,18 +2020,42 @@ struct AuditEdgeVisitor<'a> {
     /// Local aliases of `std` / `core` roots (`use std as s;`, `extern crate
     /// core as c;`) so chained `use s::include as inc;` resolves.
     root_aliases: BTreeMap<String, String>,
+    /// Local module rename/path aliases (`use crate::m as alias;`, `use a::b;`)
+    /// so `alias::go!(...)` resolves cleanly in both module and block scopes
+    /// (Audit 179 P1-2).
+    module_aliases: BTreeMap<String, BTreeSet<IncludeModuleKey>>,
     /// Physical parsed file key; preserved while recursing into inline modules.
     file_key: String,
-    /// Current module scope path relative to the physical file root (empty at
-    /// the file root).
+    /// Current module/block scope path relative to the physical file root
+    /// (empty at the file root).
     module_scope: Vec<String>,
     /// Module export tables for re-exported/qualified/glob include macro
-    /// resolution (Audit 167 P1-1).
+    /// resolution (Audit 167 P1-1 / Audit 179 P1-1, P1-2, P2-4).
     include_tables: &'a IncludeExportTables,
     edges: &'a mut Vec<AuditEdge>,
 }
 
 impl AuditEdgeVisitor<'_> {
+    fn seed_from_include_tables(&mut self) {
+        let Some(state) = self
+            .include_tables
+            .state_for_scope(&self.file_key, &self.module_scope)
+        else {
+            return;
+        };
+        self.include_aliases
+            .extend(state.include_aliases.iter().cloned());
+        for (name, root) in &state.root_aliases {
+            self.root_aliases.insert(name.clone(), root.clone());
+        }
+        for (name, targets) in &state.module_aliases {
+            self.module_aliases
+                .entry(name.clone())
+                .or_default()
+                .extend(targets.iter().cloned());
+        }
+    }
+
     fn current_ctx(&self) -> AuditDeclCtx {
         AuditDeclCtx {
             declaring: self.declaring.clone(),
@@ -1777,9 +2090,13 @@ impl AuditEdgeVisitor<'_> {
             return true;
         }
         let prefix = &segments[..segments.len() - 1];
-        let resolved =
-            self.include_tables
-                .resolve_module_paths(&self.file_key, &self.module_scope, prefix);
+        let resolved = self.include_tables.resolve_module_paths_with_local_aliases(
+            &self.file_key,
+            &self.module_scope,
+            prefix,
+            Some(&self.module_aliases),
+        );
+        let enclosing_mod = strip_trailing_block_scopes(self.module_scope.clone());
         for key in resolved {
             if self
                 .include_tables
@@ -1789,8 +2106,12 @@ impl AuditEdgeVisitor<'_> {
                 return true;
             }
             if key.0 == self.file_key
-                && key.1 == self.module_scope
-                && self.include_aliases.contains(last)
+                && (key.1 == self.module_scope || key.1 == enclosing_mod)
+                && (self.include_aliases.contains(last)
+                    || self
+                        .include_tables
+                        .state_for_scope(&key.0, &key.1)
+                        .is_some_and(|state| state.include_aliases.contains(last)))
             {
                 return true;
             }
@@ -1799,9 +2120,12 @@ impl AuditEdgeVisitor<'_> {
     }
 
     fn module_exports_for_prefix(&self, prefix: &[String]) -> BTreeSet<String> {
-        let resolved =
-            self.include_tables
-                .resolve_module_paths(&self.file_key, &self.module_scope, prefix);
+        let resolved = self.include_tables.resolve_module_paths_with_local_aliases(
+            &self.file_key,
+            &self.module_scope,
+            prefix,
+            Some(&self.module_aliases),
+        );
         let mut exports = BTreeSet::new();
         for key in resolved {
             if let Some(names) = self.include_tables.exports_for_key(&key) {
@@ -1812,6 +2136,49 @@ impl AuditEdgeVisitor<'_> {
             }
         }
         exports
+    }
+
+    fn module_alias_exports_for_prefix(
+        &self,
+        prefix: &[String],
+    ) -> BTreeMap<String, BTreeSet<IncludeModuleKey>> {
+        let resolved = self.include_tables.resolve_module_paths_with_local_aliases(
+            &self.file_key,
+            &self.module_scope,
+            prefix,
+            Some(&self.module_aliases),
+        );
+        let mut out: BTreeMap<String, BTreeSet<IncludeModuleKey>> = BTreeMap::new();
+        for key in resolved {
+            let Some(state) = self.include_tables.state_for_scope(&key.0, &key.1) else {
+                continue;
+            };
+            for (name, targets) in &state.exported_module_aliases {
+                out.entry(name.clone())
+                    .or_default()
+                    .extend(targets.iter().cloned());
+            }
+            for (name, child_path) in &state.inline_children {
+                out.entry(name.clone())
+                    .or_default()
+                    .insert((key.0.clone(), child_path.clone()));
+            }
+            for (name, file_targets) in &state.out_of_line_children {
+                for file_target in file_targets {
+                    out.entry(name.clone())
+                        .or_default()
+                        .insert((file_target.clone(), Vec::new()));
+                }
+            }
+            if key.0 == self.file_key && key.1 == self.module_scope {
+                for (name, targets) in &self.module_aliases {
+                    out.entry(name.clone())
+                        .or_default()
+                        .extend(targets.iter().cloned());
+                }
+            }
+        }
+        out
     }
 
     fn prescan_include_aliases_from_items(&mut self, items: &[syn::Item]) {
@@ -1825,6 +2192,7 @@ impl AuditEdgeVisitor<'_> {
         for _ in 0..max_rounds {
             let prev_inc = self.include_aliases.clone();
             let prev_roots = self.root_aliases.clone();
+            let prev_mods = self.module_aliases.clone();
             for item in items {
                 match item {
                     syn::Item::ExternCrate(ext) if !cfg_attrs_require_test(&ext.attrs) => {
@@ -1843,7 +2211,10 @@ impl AuditEdgeVisitor<'_> {
                     _ => {}
                 }
             }
-            if self.include_aliases == prev_inc && self.root_aliases == prev_roots {
+            if self.include_aliases == prev_inc
+                && self.root_aliases == prev_roots
+                && self.module_aliases == prev_mods
+            {
                 converged = true;
                 break;
             }
@@ -1901,6 +2272,9 @@ impl AuditEdgeVisitor<'_> {
                 if !prefix.is_empty() {
                     let names = self.module_exports_for_prefix(prefix);
                     self.include_aliases.extend(names);
+                    for (name, targets) in self.module_alias_exports_for_prefix(prefix) {
+                        self.module_aliases.entry(name).or_default().extend(targets);
+                    }
                 }
             }
         }
@@ -1933,7 +2307,6 @@ impl AuditEdgeVisitor<'_> {
             && (segments.len() == 1 || matches!(first.as_str(), "crate" | "self" | "super"))
         {
             self.include_aliases.insert(bound.to_string());
-            return;
         }
         // Audit 167 P1-1: resolve `use m::go;` / `use crate::m::go as g;`
         // against module-scoped include macro exports (inline modules and
@@ -1946,6 +2319,20 @@ impl AuditEdgeVisitor<'_> {
             if exports.contains(last) {
                 self.include_aliases.insert(bound.to_string());
             }
+        }
+        // Audit 179 P1-2: record module rename/path aliases (`use crate::m as
+        // alias;`, `use m as alias;`, `use a::b;`).
+        let module_targets = self.include_tables.resolve_module_paths_with_local_aliases(
+            &self.file_key,
+            &self.module_scope,
+            &segments,
+            Some(&self.module_aliases),
+        );
+        if !module_targets.is_empty() {
+            self.module_aliases
+                .entry(bound.to_string())
+                .or_default()
+                .extend(module_targets);
         }
     }
 
@@ -2386,10 +2773,23 @@ impl<'ast> Visit<'ast> for AuditEdgeVisitor<'_> {
     fn visit_block(&mut self, node: &'ast syn::Block) {
         let saved_inc = self.include_aliases.clone();
         let saved_roots = self.root_aliases.clone();
+        let saved_mods = self.module_aliases.clone();
+        let saved_scope_len = self.module_scope.len();
+        self.module_scope.push(block_scope_segment(node));
+        if self
+            .include_tables
+            .contains_scope(&self.file_key, &self.module_scope)
+        {
+            self.seed_from_include_tables();
+        } else {
+            self.module_scope.truncate(saved_scope_len);
+        }
         self.prescan_include_aliases_from_stmts(&node.stmts);
         visit::visit_block(self, node);
+        self.module_scope.truncate(saved_scope_len);
         self.include_aliases = saved_inc;
         self.root_aliases = saved_roots;
+        self.module_aliases = saved_mods;
     }
 
     fn visit_stmt(&mut self, node: &'ast syn::Stmt) {
@@ -2443,6 +2843,37 @@ struct AuditModWalkScope<'a> {
     module_scope: &'a [String],
     file_key: &'a str,
     include_tables: &'a IncludeExportTables,
+}
+
+fn inline_mod_bases(
+    ctx: &AuditDeclCtx,
+    fs_name: &str,
+    direct_path: Option<&String>,
+    explicit_paths: &[String],
+) -> Vec<PathBuf> {
+    let default_base = if ctx.force_parent {
+        parent_dir_or_dot(&ctx.declaring).join(fs_name)
+    } else {
+        audit_module_directory(&ctx.declaring, &ctx.root_abs).join(fs_name)
+    };
+    let parent = parent_dir_or_dot(&ctx.declaring);
+    let mut bases: Vec<PathBuf> = Vec::new();
+    for attr_path in explicit_paths {
+        let attr_slash = attr_path.replace('\\', "/");
+        let attr = Path::new(&attr_slash);
+        let joined = if attr.is_absolute() {
+            audit_abs_path(attr)
+        } else {
+            audit_abs_path(&parent.join(attr))
+        };
+        if !bases.contains(&joined) {
+            bases.push(joined);
+        }
+    }
+    if direct_path.is_none() && !bases.contains(&default_base) {
+        bases.push(default_base);
+    }
+    bases
 }
 
 /// Recursively enumerate module/include edges from one `syn::ItemMod`.
@@ -2508,29 +2939,7 @@ fn walk_audit_mod(
         }
         Some((_brace, items)) => {
             let fs_name = module_fs_name(&name);
-            let default_base = if ctx.force_parent {
-                parent_dir_or_dot(&ctx.declaring).join(fs_name)
-            } else {
-                audit_module_directory(&ctx.declaring, &ctx.root_abs).join(fs_name)
-            };
-            let parent = parent_dir_or_dot(&ctx.declaring);
-            let mut bases: Vec<PathBuf> = Vec::new();
-            for attr_path in &explicit_paths {
-                let attr_slash = attr_path.replace('\\', "/");
-                let attr = Path::new(&attr_slash);
-                let joined = if attr.is_absolute() {
-                    audit_abs_path(attr)
-                } else {
-                    audit_abs_path(&parent.join(attr))
-                };
-                if !bases.contains(&joined) {
-                    bases.push(joined);
-                }
-            }
-            if direct_path.is_none() && !bases.contains(&default_base) {
-                bases.push(default_base);
-            }
-            for base in bases {
+            for base in inline_mod_bases(ctx, fs_name, direct_path.as_ref(), &explicit_paths) {
                 let child_ctx = AuditDeclCtx {
                     declaring: base.join("mod.rs"),
                     force_parent: false,
@@ -2549,11 +2958,13 @@ fn walk_audit_mod(
                     in_expr_or_stmt: false,
                     include_aliases: parent_include_aliases.clone(),
                     root_aliases: parent_root_aliases.clone(),
+                    module_aliases: BTreeMap::new(),
                     file_key: scope.file_key.to_string(),
                     module_scope: child_scope,
                     include_tables: scope.include_tables,
                     edges,
                 };
+                visitor.seed_from_include_tables();
                 visitor.prescan_include_aliases_from_items(items);
                 for item in items {
                     visitor.visit_item(item);
@@ -2599,11 +3010,13 @@ fn collect_audit_state_edges(
         in_expr_or_stmt: false,
         include_aliases: BTreeSet::new(),
         root_aliases: BTreeMap::new(),
+        module_aliases: BTreeMap::new(),
         file_key: key.to_string(),
         module_scope: Vec::new(),
         include_tables: tables,
         edges: &mut edges,
     };
+    visitor.seed_from_include_tables();
     visitor.prescan_include_aliases_from_items(&file.items);
     for item in &file.items {
         visitor.visit_item(item);
@@ -3791,17 +4204,19 @@ fn cmd_audit_manifests(args: &[String]) -> ExitCode {
 
 /// Fixed `-c` config overrides applied to every move-check git subprocess.
 ///
-/// Audit 167 P0-4: a candidate-controlled repository can set `remote.*.promisor`
-/// / `extensions.partialClone` / `remote.*.uploadpack` so that reading a missing
-/// object triggers a lazy fetch that executes an attacker-chosen `uploadpack`
-/// script, or set hooks / fsmonitor / sshCommand / attributesFile to execute
-/// arbitrary programs. These command-line `-c` settings override repository
-/// (and, with the environment below, global/system) config values.
+/// Audit 167 P0-4 / Audit 179 P0-1: a candidate-controlled repository can set
+/// `remote.*.promisor` / `extensions.partialClone` / `remote.*.uploadpack` or
+/// `remote.*.url = none::x` so that reading a missing object triggers a lazy
+/// fetch or remote helper (`git-remote-none`). Rely on `-c protocol.allow=never`
+/// plus explicit per-protocol denials and repository-enumerated overrides
+/// (never `GIT_ALLOW_PROTOCOL=none`, which explicitly allows a protocol named
+/// `none`).
 const GIT_HARDENING_CONFIG: &[(&str, &str)] = &[
     ("core.hooksPath", "/dev/null"),
     ("core.fsmonitor", "false"),
     ("core.sshCommand", "false"),
     ("core.attributesFile", "/dev/null"),
+    ("core.pager", "cat"),
     ("protocol.allow", "never"),
     ("protocol.file.allow", "never"),
     ("protocol.ext.allow", "never"),
@@ -3811,138 +4226,499 @@ const GIT_HARDENING_CONFIG: &[(&str, &str)] = &[
     ("protocol.git.allow", "never"),
 ];
 
-/// Private, empty, `0700` directory used as `HOME` / `XDG_CONFIG_HOME` for git
-/// subprocesses so older git versions (< 2.32, which ignore
-/// `GIT_CONFIG_GLOBAL`) also cannot read `$HOME/.gitconfig` or
-/// `$XDG_CONFIG_HOME/git/config` (Audit 167 P0-4).
-fn isolated_git_home() -> &'static Path {
-    static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    HOME.get_or_init(|| {
-        let base = std::env::temp_dir();
-        let pid = std::process::id();
-        for attempt in 0u32..16 {
-            let candidate = base.join(format!("spawn-check-git-home-{pid}-{attempt}"));
-            match fs::create_dir(&candidate) {
-                Ok(()) => {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700));
-                    }
-                    return candidate;
+/// Non-protocol/non-remote `-c` hardening applied to the `git config` probe
+/// itself so it cannot trigger hooks, fsmonitor, ssh, attributes, or pager
+/// without polluting protocol/remote config enumeration.
+const GIT_PROBE_CONFIG: &[(&str, &str)] = &[
+    ("core.hooksPath", "/dev/null"),
+    ("core.fsmonitor", "false"),
+    ("core.sshCommand", "false"),
+    ("core.attributesFile", "/dev/null"),
+    ("core.pager", "cat"),
+];
+
+struct IsolatedGitHome {
+    path: PathBuf,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn unpredictable_hex_suffix() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut bytes = [0u8; 16];
+    let got_urandom = fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .is_ok();
+    if !got_urandom {
+        let mut h1 = RandomState::new().build_hasher();
+        h1.write_u32(std::process::id());
+        h1.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+        if let Ok(dur) = SystemTime::now().duration_since(UNIX_EPOCH) {
+            h1.write_u128(dur.as_nanos());
+        }
+        let mut h2 = RandomState::new().build_hasher();
+        h2.write_u64(h1.finish());
+        bytes[..8].copy_from_slice(&h1.finish().to_ne_bytes());
+        bytes[8..].copy_from_slice(&h2.finish().to_ne_bytes());
+    }
+    let mut out = String::with_capacity(32);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn verify_isolated_git_home(home: &IsolatedGitHome) -> Result<&Path, String> {
+    let meta = fs::symlink_metadata(&home.path).map_err(|err| {
+        format!(
+            "isolated git HOME {} disappeared or cannot be stated: {err}",
+            home.path.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!(
+            "isolated git HOME {} is no longer a regular directory",
+            home.path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.dev() != home.dev || meta.ino() != home.ino {
+            return Err(format!(
+                "isolated git HOME {} changed identity (dev/ino mismatch)",
+                home.path.display()
+            ));
+        }
+        if meta.permissions().mode() & 0o777 != 0o700 {
+            return Err(format!(
+                "isolated git HOME {} permissions are not 0700",
+                home.path.display()
+            ));
+        }
+    }
+    let mut entries = fs::read_dir(&home.path).map_err(|err| {
+        format!(
+            "cannot read isolated git HOME {}: {err}",
+            home.path.display()
+        )
+    })?;
+    if entries.next().is_some() {
+        return Err(format!(
+            "isolated git HOME {} is not empty",
+            home.path.display()
+        ));
+    }
+    Ok(&home.path)
+}
+
+fn create_isolated_git_home() -> Result<IsolatedGitHome, String> {
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0u32..16 {
+        let candidate = base.join(format!(
+            "spawn-check-git-home-{pid}-{}",
+            unpredictable_hex_suffix()
+        ));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => {
+                let meta = fs::symlink_metadata(&candidate).map_err(|err| {
+                    format!(
+                        "cannot stat freshly created git HOME {}: {err}",
+                        candidate.display()
+                    )
+                })?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!(
+                        "freshly created git HOME {} is not a directory",
+                        candidate.display()
+                    ));
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(_) => break,
+                #[cfg(unix)]
+                let home = {
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    if meta.permissions().mode() & 0o777 != 0o700 {
+                        return Err(format!(
+                            "freshly created git HOME {} did not receive mode 0700",
+                            candidate.display()
+                        ));
+                    }
+                    IsolatedGitHome {
+                        path: candidate,
+                        dev: meta.dev(),
+                        ino: meta.ino(),
+                    }
+                };
+                #[cfg(not(unix))]
+                let home = IsolatedGitHome { path: candidate };
+                verify_isolated_git_home(&home)?;
+                return Ok(home);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(format!(
+                    "cannot create isolated git HOME under {}: {err}",
+                    base.display()
+                ));
             }
         }
-        // Fallback to a fresh per-process path under temp_dir; HOME points at a
-        // non-existent directory so no user config can be loaded even if the
-        // private directory could not be created.
-        base.join(format!("spawn-check-git-home-missing-{pid}"))
-    })
+    }
+    Err(format!(
+        "exhausted attempts creating isolated git HOME under {}",
+        base.display()
+    ))
+}
+
+/// Private, empty, atomically created `0700` directory with verified `(dev,
+/// ino)` used as `HOME` / `XDG_CONFIG_HOME` for git subprocesses so older git
+/// versions (< 2.32, which ignore `GIT_CONFIG_GLOBAL`) cannot read
+/// `$HOME/.gitconfig` or `$XDG_CONFIG_HOME/git/config` (Audit 167 P0-4 /
+/// Audit 179 P2-2).
+fn isolated_git_home() -> Result<&'static Path, String> {
+    static HOME: std::sync::OnceLock<Result<IsolatedGitHome, String>> = std::sync::OnceLock::new();
+    let home = HOME
+        .get_or_init(create_isolated_git_home)
+        .as_ref()
+        .map_err(Clone::clone)?;
+    verify_isolated_git_home(home)
+}
+
+fn path_within_root(root: &Path, candidate: &Path) -> bool {
+    candidate == root || candidate.starts_with(root)
+}
+
+/// Sanitize child `PATH` to canonical, absolute, existing directories strictly
+/// outside `repo` (never empty `""`, `.`, relative entries, or workspace-
+/// contained directories; Audit 179 P0-1).
+fn sanitized_git_path(repo: Option<&str>) -> Result<std::ffi::OsString, String> {
+    let canonical_repo = match repo {
+        Some(path) => Some(fs::canonicalize(path).map_err(|err| {
+            format!("cannot canonicalize repository root `{path}` for PATH sanitization: {err}")
+        })?),
+        None => None,
+    };
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let push_trusted = |out: &mut Vec<PathBuf>, dir: PathBuf| {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            return;
+        }
+        if let Some(ref repo_root) = canonical_repo
+            && path_within_root(repo_root, &dir)
+        {
+            return;
+        }
+        let Ok(canonical_dir) = fs::canonicalize(&dir) else {
+            return;
+        };
+        if !canonical_dir.is_dir() {
+            return;
+        }
+        if let Some(ref repo_root) = canonical_repo
+            && path_within_root(repo_root, &canonical_dir)
+        {
+            return;
+        }
+        if !out.contains(&canonical_dir) {
+            out.push(canonical_dir);
+        }
+    };
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            push_trusted(&mut dirs, dir);
+        }
+    }
+    if dirs.is_empty() {
+        for fallback in ["/usr/bin", "/bin"] {
+            push_trusted(&mut dirs, PathBuf::from(fallback));
+        }
+    }
+    std::env::join_paths(&dirs)
+        .map_err(|err| format!("cannot join sanitized child PATH entries: {err}"))
 }
 
 /// Apply the environment isolation shared by every git subprocess and helper.
-fn harden_git_environment(command: &mut Command) {
+fn harden_git_environment(command: &mut Command, repo: Option<&str>) -> Result<(), String> {
     for (key, _) in std::env::vars_os() {
         if key.as_encoded_bytes().starts_with(b"GIT_") {
             command.env_remove(&key);
         }
     }
-    let home = isolated_git_home();
+    let home = isolated_git_home()?;
+    let safe_path = sanitized_git_path(repo)?;
     command
+        .env("PATH", safe_path)
         .env("GIT_PAGER", "cat")
         .env("PAGER", "cat")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_ATTR_NOSYSTEM", "1")
-        .env("GIT_ALLOW_PROTOCOL", "none")
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home);
+    Ok(())
 }
 
-/// Build the hardened base git command with `-C <repo>` and the fixed `-c`
-/// overrides, without the final subcommand arguments.
-fn hardened_git_command_base(git_bin: &Path, repo: &str) -> Command {
-    let mut command = Command::new(git_bin);
-    command.arg("-C").arg(repo);
-    for (key, value) in GIT_HARDENING_CONFIG {
-        command.arg("-c").arg(format!("{key}={value}"));
+fn parse_git_version(stdout: &str) -> Option<(u32, u32)> {
+    let version_token = stdout
+        .split_whitespace()
+        .find(|token| token.as_bytes().first().is_some_and(u8::is_ascii_digit))?;
+    let mut parts = version_token.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    Some((major, minor))
+}
+
+/// Probe and cache `(major, minor)` version per canonical git binary path
+/// (Audit 179 P0-1 / P2-1). Fails closed if the version cannot be determined.
+fn git_version(git_bin: &Path) -> Result<(u32, u32), String> {
+    use std::sync::{Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<BTreeMap<PathBuf, (u32, u32)>>> = OnceLock::new();
+    let canonical = fs::canonicalize(git_bin).unwrap_or_else(|_| git_bin.to_path_buf());
+    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&ver) = guard.get(&canonical)
+    {
+        return Ok(ver);
     }
-    harden_git_environment(&mut command);
-    command
-}
-
-/// Enumerate repository-local `protocol.*.allow`, `remote.*.promisor`, and
-/// `remote.*.uploadpack` keys and turn them into command-line overrides. Any
-/// `protocol.<name>.allow` value in repo config is forced to `never`; any
-/// `remote.<name>.promisor` is forced to `false`. Reading config uses the
-/// already-hardened base command with `--no-includes` so a repository
-/// `include.path` cannot smuggle extra keys past the override pass.
-fn repo_git_hardening_overrides(git_bin: &Path, repo: &str) -> Vec<String> {
-    let mut probe = hardened_git_command_base(git_bin, repo);
-    probe.args([
-        "config",
-        "--local",
-        "--no-includes",
-        "--name-only",
-        "--list",
-    ]);
-    let Ok(out) = probe.output() else {
-        return Vec::new();
-    };
+    let mut cmd = Command::new(&canonical);
+    cmd.arg("--version");
+    harden_git_environment(&mut cmd, None)?;
+    let out = cmd
+        .output()
+        .map_err(|err| format!("git --version failed for {}: {err}", canonical.display()))?;
     if !out.status.success() {
-        return Vec::new();
+        return Err(format!(
+            "git --version exited {} for {}: {}",
+            out.status,
+            canonical.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut overrides = Vec::new();
-    for line in text.lines() {
-        if let Some(override_arg) = repo_git_hardening_key_override(line.trim()) {
-            overrides.push(override_arg);
-        }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed = parse_git_version(&stdout).ok_or_else(|| {
+        format!(
+            "cannot parse git version `{}` from {}",
+            stdout.trim(),
+            canonical.display()
+        )
+    })?;
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(canonical, parsed);
     }
-    overrides
+    Ok(parsed)
 }
 
-/// Convert one repository config key into a command-line `-c` hardening
-/// override, if the key is one of the denied protocol/remote classes.
-fn repo_git_hardening_key_override(key: &str) -> Option<String> {
-    let lower = key.to_ascii_lowercase();
-    let (prefix, suffix) = lower.rsplit_once('.')?;
-    if prefix.starts_with("protocol.") && suffix == "allow" {
-        return Some(format!("{key}=never"));
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DangerousGitConfigKey {
+    PartialClone,
+    ProtocolAllow,
+    RemotePromisor,
+    RemoteUploadpack,
+}
+
+fn classify_dangerous_git_config_key(raw_key: &[u8]) -> Option<DangerousGitConfigKey> {
+    if raw_key.eq_ignore_ascii_case(b"extensions.partialclone") {
+        return Some(DangerousGitConfigKey::PartialClone);
     }
-    if prefix.starts_with("remote.") && suffix == "promisor" {
-        return Some(format!("{key}=false"));
+    let first_dot = raw_key.iter().position(|&b| b == b'.')?;
+    let last_dot = raw_key.iter().rposition(|&b| b == b'.')?;
+    if first_dot == last_dot {
+        return None;
     }
-    if prefix.starts_with("remote.") && suffix == "uploadpack" {
-        // `remote.<name>.uploadpack` is multi-valued in some git versions and
-        // a `-c` entry is appended after the repo value rather than replacing
-        // it, so `GIT_ALLOW_PROTOCOL=none` and the protocol deny-list are the
-        // primary controls; this is defense in depth for versions where the
-        // command-line value wins.
-        return Some(format!("{key}=/bin/false"));
+    let section = &raw_key[..first_dot];
+    let var = &raw_key[last_dot + 1..];
+    if section.eq_ignore_ascii_case(b"protocol") && var.eq_ignore_ascii_case(b"allow") {
+        return Some(DangerousGitConfigKey::ProtocolAllow);
+    }
+    if section.eq_ignore_ascii_case(b"remote") && var.eq_ignore_ascii_case(b"promisor") {
+        return Some(DangerousGitConfigKey::RemotePromisor);
+    }
+    if section.eq_ignore_ascii_case(b"remote") && var.eq_ignore_ascii_case(b"uploadpack") {
+        return Some(DangerousGitConfigKey::RemoteUploadpack);
     }
     None
 }
 
+fn git_config_bool_may_be_true(opt_val: Option<&[u8]>) -> bool {
+    let Some(raw) = opt_val else {
+        // Valueless boolean key in git config means `true`.
+        return true;
+    };
+    let trimmed = raw.trim_ascii();
+    !(trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case(b"false")
+        || trimmed.eq_ignore_ascii_case(b"no")
+        || trimmed.eq_ignore_ascii_case(b"off")
+        || trimmed == b"0")
+}
+
+#[derive(Default)]
+struct RepoGitOverrides {
+    cli_overrides: Vec<String>,
+    env_overrides: Vec<(Vec<u8>, &'static str)>,
+}
+
+/// Build the hardened base git command with `--no-pager -C <repo>` and the
+/// fixed `-c` overrides, without the final subcommand arguments.
+fn hardened_git_command_base(git_bin: &Path, repo: &str) -> Result<Command, String> {
+    let mut command = Command::new(git_bin);
+    command.arg("--no-pager").arg("-C").arg(repo);
+    for (key, value) in GIT_HARDENING_CONFIG {
+        command.arg("-c").arg(format!("{key}={value}"));
+    }
+    harden_git_environment(&mut command, Some(repo))?;
+    Ok(command)
+}
+
+/// Enumerate effective repository config (local + worktree config + `--includes`)
+/// using NUL-delimited raw bytes, enforce Git version fail-closed gates
+/// (`< 2.32` partial-clone/promisor rejection; `< 2.31` rejection of `=`/non-UTF-8
+/// dangerous keys), and build CLI (`-c`) and env (`GIT_CONFIG_COUNT`) overrides
+/// (Audit 179 P0-1 / P2-1).
+fn repo_git_hardening_overrides(
+    git_bin: &Path,
+    repo: &str,
+    version: (u32, u32),
+) -> Result<RepoGitOverrides, String> {
+    let mut probe = Command::new(git_bin);
+    probe.arg("--no-pager").arg("-C").arg(repo);
+    for (key, value) in GIT_PROBE_CONFIG {
+        probe.arg("-c").arg(format!("{key}={value}"));
+    }
+    harden_git_environment(&mut probe, Some(repo))?;
+    probe.args(["config", "--includes", "--list", "-z"]);
+    let out = probe
+        .output()
+        .map_err(|err| format!("git config hardening probe failed: {err}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git config hardening probe exited {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let mut raw_overrides: BTreeSet<(Vec<u8>, &'static str)> = BTreeSet::new();
+    for entry in out.stdout.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let (raw_key, opt_val) = match entry.iter().position(|&b| b == b'\n') {
+            Some(pos) => (&entry[..pos], Some(&entry[pos + 1..])),
+            None => (entry, None),
+        };
+        let Some(kind) = classify_dangerous_git_config_key(raw_key) else {
+            continue;
+        };
+        match kind {
+            DangerousGitConfigKey::PartialClone => {
+                if version < (2, 32) {
+                    return Err(format!(
+                        "refusing repository with extensions.partialclone on git {}.{} \
+                         (git >= 2.32 required for GIT_NO_LAZY_FETCH)",
+                        version.0, version.1
+                    ));
+                }
+            }
+            DangerousGitConfigKey::RemotePromisor => {
+                if version < (2, 32) && git_config_bool_may_be_true(opt_val) {
+                    return Err(format!(
+                        "refusing repository with remote.*.promisor=true on git {}.{} \
+                         (git >= 2.32 required for GIT_NO_LAZY_FETCH)",
+                        version.0, version.1
+                    ));
+                }
+                raw_overrides.insert((raw_key.to_vec(), "false"));
+            }
+            DangerousGitConfigKey::ProtocolAllow => {
+                raw_overrides.insert((raw_key.to_vec(), "never"));
+            }
+            DangerousGitConfigKey::RemoteUploadpack => {
+                raw_overrides.insert((raw_key.to_vec(), "/bin/false"));
+            }
+        }
+    }
+    let mut overrides = RepoGitOverrides::default();
+    for (raw_key, value) in raw_overrides {
+        let needs_env_encoding = raw_key.contains(&b'=') || std::str::from_utf8(&raw_key).is_err();
+        if needs_env_encoding {
+            if version < (2, 31) {
+                return Err(format!(
+                    "refusing repository with dangerous git config key containing `=` or \
+                     non-UTF-8 bytes on git {}.{} (git >= 2.31 required for GIT_CONFIG_COUNT)",
+                    version.0, version.1
+                ));
+            }
+            overrides.env_overrides.push((raw_key, value));
+        } else if let Ok(key_str) = std::str::from_utf8(&raw_key) {
+            overrides.cli_overrides.push(format!("{key_str}={value}"));
+        }
+    }
+    Ok(overrides)
+}
+
 /// Build a `git` subprocess with every inherited `GIT_*` environment variable
-/// scrubbed and config/hook/transport hardening applied so a
-/// candidate/operator environment or malicious repository cannot redirect
-/// move-check's git reads or execute uploadpack/hooks/external helpers
-/// (Audit 167 P0-4).
-fn git_command(git_bin: &Path, repo: &str, git_args: &[&str]) -> Command {
-    let mut command = hardened_git_command_base(git_bin, repo);
-    for override_arg in repo_git_hardening_overrides(git_bin, repo) {
+/// scrubbed, child `PATH` sanitized, isolated `HOME` verified, and
+/// config/hook/transport hardening applied so a candidate/operator environment
+/// or malicious repository cannot redirect move-check's git reads or execute
+/// uploadpack/hooks/external helpers (Audit 167 P0-4 / Audit 179 P0-1, P2-1,
+/// P2-2).
+fn git_command(git_bin: &Path, repo: &str, git_args: &[&str]) -> Result<Command, String> {
+    let version = git_version(git_bin)?;
+    let overrides = repo_git_hardening_overrides(git_bin, repo, version)?;
+    let mut command = hardened_git_command_base(git_bin, repo)?;
+    for override_arg in overrides.cli_overrides {
         command.arg("-c").arg(override_arg);
     }
-    command.args(git_args);
-    command
+    if !overrides.env_overrides.is_empty() {
+        command.env(
+            "GIT_CONFIG_COUNT",
+            overrides.env_overrides.len().to_string(),
+        );
+        for (idx, (raw_key, value)) in overrides.env_overrides.iter().enumerate() {
+            #[cfg(unix)]
+            let key_os = {
+                use std::os::unix::ffi::OsStrExt;
+                std::ffi::OsStr::from_bytes(raw_key).to_os_string()
+            };
+            #[cfg(not(unix))]
+            let key_os = std::ffi::OsString::from(std::str::from_utf8(raw_key).map_err(|_| {
+                "non-UTF-8 git config key cannot be encoded on this platform".to_string()
+            })?);
+            command.env(format!("GIT_CONFIG_KEY_{idx}"), key_os);
+            command.env(format!("GIT_CONFIG_VALUE_{idx}"), value);
+        }
+    }
+    if let Some((&"diff", rest)) = git_args.split_first() {
+        command.arg("diff");
+        if !rest.contains(&"--no-ext-diff") {
+            command.arg("--no-ext-diff");
+        }
+        if !rest.contains(&"--no-textconv") {
+            command.arg("--no-textconv");
+        }
+        command.args(rest);
+    } else {
+        command.args(git_args);
+    }
+    Ok(command)
 }
 
 fn run_git(git_bin: &Path, repo: &str, git_args: &[&str]) -> Result<String, String> {
-    let out = git_command(git_bin, repo, git_args)
+    let out = git_command(git_bin, repo, git_args)?
         .output()
         .map_err(|err| format!("git {}: {err}", git_args.join(" ")))?;
     if !out.status.success() {
@@ -3969,7 +4745,7 @@ fn run_git(git_bin: &Path, repo: &str, git_args: &[&str]) -> Result<String, Stri
 /// Run git and return raw stdout bytes (used for NUL-delimited `--raw -z`
 /// records whose paths must not be lossily re-encoded).
 fn run_git_bytes(git_bin: &Path, repo: &str, git_args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = git_command(git_bin, repo, git_args)
+    let out = git_command(git_bin, repo, git_args)?
         .output()
         .map_err(|err| format!("git {}: {err}", git_args.join(" ")))?;
     if !out.status.success() {
@@ -4461,6 +5237,8 @@ fn fetch_raw_diff_records(
         repo,
         &[
             "diff",
+            "--no-ext-diff",
+            "--no-textconv",
             "--raw",
             "-z",
             "--no-renames",
@@ -6660,5 +7438,132 @@ mod r15_main_tests {
             edges.iter().all(|e| !e.target.contains("r#")),
             "walked edge targets must not contain the raw prefix: {edges:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod audit179_main_tests {
+    //! Audit 179 unit regression tests for the worklist fixed-point solver
+    //! (P2-4), isolated git HOME identity verification (P2-2), and git version
+    //! / config-key / PATH hardening helpers (P0-1, P2-1).
+    use super::j_slim_support::JTempDir;
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn p2_4_500_module_reverse_alias_chain_worklist_fast() {
+        let root = PathBuf::from("/audit179_p2_4");
+        let file_key = "/audit179_p2_4/src/lib.rs".to_string();
+        let mut src = String::new();
+        for i in 0..499 {
+            let _ = writeln!(src, "mod m{i} {{ pub use crate::m{}::go; }}", i + 1);
+        }
+        src.push_str("mod m499 { pub use std::include as go; }\n");
+        for i in 0..499 {
+            let _ = writeln!(src, "use a{} as a{i};", i + 1);
+        }
+        src.push_str("use crate::m0 as a499;\n");
+        src.push_str("a0::go!(\"evil.inc\");\n");
+
+        let parsed_file = syn::parse_file(&src).expect("500-module chain parses");
+        let parsed = BTreeMap::from([(file_key.clone(), parsed_file)]);
+        let root_for = BTreeMap::from([(file_key.clone(), root.join("src"))]);
+
+        let start = Instant::now();
+        let tables = IncludeExportTables::build(&parsed, &root_for);
+        let edges = collect_audit_state_edges(&file_key, false, &parsed, &root_for, &tables);
+        let elapsed = start.elapsed();
+
+        assert!(
+            edges.iter().any(|e| e.target.ends_with("/src/evil.inc")),
+            "500-module reverse alias chain must emit evil.inc include edge: {edges:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "worklist fixed point + edge walk on 500-module reverse chain must finish in < 500ms, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn p2_2_isolated_git_home_verifies_empty_and_identity() {
+        let home = isolated_git_home().expect("isolated git home must initialize");
+        assert!(home.is_dir());
+        assert!(
+            fs::read_dir(home)
+                .expect("read isolated home")
+                .next()
+                .is_none(),
+            "isolated git home must remain empty"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let meta = fs::symlink_metadata(home).expect("stat isolated home");
+            assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+
+            // Tampered non-empty directory fails verification.
+            let tmp = JTempDir::new("a179-home", "tamper");
+            let fake_dir = tmp.path().join("home");
+            fs::create_dir(&fake_dir).expect("create fake home");
+            fs::set_permissions(&fake_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+            let fake_meta = fs::symlink_metadata(&fake_dir).expect("stat fake home");
+            let recorded = IsolatedGitHome {
+                path: fake_dir.clone(),
+                dev: fake_meta.dev(),
+                ino: fake_meta.ino(),
+            };
+            assert!(verify_isolated_git_home(&recorded).is_ok());
+
+            fs::write(fake_dir.join(".gitconfig"), "[core]\n").expect("plant file");
+            assert!(
+                verify_isolated_git_home(&recorded).is_err(),
+                "non-empty isolated git home must fail closed"
+            );
+
+            // Replaced directory (different inode) fails verification.
+            fs::remove_dir_all(&fake_dir).expect("remove fake home");
+            fs::create_dir(&fake_dir).expect("recreate fake home");
+            fs::set_permissions(&fake_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+            let new_meta = fs::symlink_metadata(&fake_dir).expect("stat recreated");
+            if new_meta.ino() != recorded.ino {
+                assert!(
+                    verify_isolated_git_home(&recorded).is_err(),
+                    "replaced isolated git home (inode mismatch) must fail closed"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn p0_1_git_version_and_config_key_classifiers() {
+        assert_eq!(parse_git_version("git version 2.20.1\n"), Some((2, 20)));
+        assert_eq!(parse_git_version("git version 2.52.0"), Some((2, 52)));
+        assert_eq!(
+            parse_git_version("git version 2.39.3 (Apple Git-146)"),
+            Some((2, 39))
+        );
+        assert_eq!(parse_git_version("not a version"), None);
+
+        assert!(matches!(
+            classify_dangerous_git_config_key(b"extensions.partialclone"),
+            Some(DangerousGitConfigKey::PartialClone)
+        ));
+        assert!(matches!(
+            classify_dangerous_git_config_key(b"protocol.foo=bar.allow"),
+            Some(DangerousGitConfigKey::ProtocolAllow)
+        ));
+        assert!(matches!(
+            classify_dangerous_git_config_key(b"remote.origin.promisor"),
+            Some(DangerousGitConfigKey::RemotePromisor)
+        ));
+        assert!(matches!(
+            classify_dangerous_git_config_key(b"remote.origin.uploadpack"),
+            Some(DangerousGitConfigKey::RemoteUploadpack)
+        ));
+        assert!(classify_dangerous_git_config_key(b"protocol.allow").is_none());
+        assert!(git_config_bool_may_be_true(None));
+        assert!(git_config_bool_may_be_true(Some(b"true")));
+        assert!(!git_config_bool_may_be_true(Some(b"false")));
+        assert!(!git_config_bool_may_be_true(Some(b"0")));
     }
 }

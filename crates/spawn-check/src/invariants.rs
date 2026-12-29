@@ -567,12 +567,32 @@ struct PurityVisitor<'a> {
     type_name_memo: RefCell<BTreeMap<usize, Option<String>>>,
     /// Active recursion depth across clock/type inference (Audit 167 P1-2).
     inference_depth: Cell<usize>,
-    /// Clock type bound to closure parameters while visiting/inferring a
-    /// closure body (Audit 167 P2-3), e.g. `o.map(|t| t.elapsed())`.
-    closure_param_clocks: RefCell<BTreeMap<String, &'static str>>,
+    /// Temporary clock overrides active during immutable expression inference
+    /// (Audit 167 P2-3 / Audit 179 P1-4, P2-3): `Bound(clock)` binds a clock
+    /// local/param/arm variable, while `Shadowed` explicitly hides an outer
+    /// binding with a non-clock variable.
+    temp_clock_locals: RefCell<BTreeMap<String, TempBinding<&'static str>>>,
+    /// Temporary type-name overrides active during immutable expression
+    /// inference (`Bound(type_name)` binds a type, `Shadowed` hides an outer
+    /// binding).
+    temp_local_types: RefCell<BTreeMap<String, TempBinding<String>>>,
     /// Pending closure-parameter clock binding keyed by closure node pointer,
-    /// installed by `visit_expr_method_call` for `map`/`and_then` arguments.
+    /// installed by `visit_expr_method_call` / `visit_expr_call` for adapter
+    /// arguments.
     pending_closure_clocks: RefCell<BTreeMap<usize, &'static str>>,
+}
+
+#[derive(Clone)]
+enum TempBinding<T> {
+    Shadowed,
+    Bound(T),
+}
+
+#[derive(Default)]
+struct PatternBindings {
+    clocks: Vec<(String, &'static str)>,
+    types: Vec<(String, String)>,
+    trait_bounds: Vec<(String, Vec<String>)>,
 }
 
 impl<'a> PurityVisitor<'a> {
@@ -615,7 +635,8 @@ impl<'a> PurityVisitor<'a> {
             clock_type_memo: RefCell::new(BTreeMap::new()),
             type_name_memo: RefCell::new(BTreeMap::new()),
             inference_depth: Cell::new(0),
-            closure_param_clocks: RefCell::new(BTreeMap::new()),
+            temp_clock_locals: RefCell::new(BTreeMap::new()),
+            temp_local_types: RefCell::new(BTreeMap::new()),
             pending_closure_clocks: RefCell::new(BTreeMap::new()),
         }
     }
@@ -848,24 +869,28 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
     }
 
     fn visit_local(&mut self, node: &'ast syn::Local) {
-        // Audit 135 P1-4: clear any shadowed identifiers across the full
-        // destructuring pattern, then apply declared type annotations and
-        // initializer expression inference recursively.
-        let mut bound_names = Vec::new();
-        pat_bound_idents(&node.pat, &mut bound_names);
-        for name in &bound_names {
-            self.clock_locals.remove(name);
-            self.local_types.remove(name);
-            self.local_trait_bounds.remove(name);
-        }
-        if let syn::Pat::Type(pat_type) = &node.pat {
-            self.bind_pattern_from_type(&pat_type.pat, &pat_type.ty);
+        // Audit 179 P1-3: evaluate the initializer and classify new bindings
+        // under the PRE-SHADOW scope before removing shadowed names so
+        // `let t = t;`, `let (t,) = (t,);`, and `let t = t.elapsed();` preserve
+        // pre-shadow clock/type classification.
+        for attr in &node.attrs {
+            self.visit_attribute(attr);
         }
         if let Some(init) = &node.init {
-            self.bind_pattern_from_expr(&node.pat, &init.expr);
-            self.clear_inference_memo();
+            self.visit_local_init(init);
         }
-        visit::visit_local(self, node);
+        let mut bound_names = Vec::new();
+        pat_bound_idents(&node.pat, &mut bound_names);
+        let mut bindings = PatternBindings::default();
+        if let syn::Pat::Type(pat_type) = &node.pat {
+            self.collect_pattern_bindings_from_type(&pat_type.pat, &pat_type.ty, &mut bindings);
+        }
+        if let Some(init) = &node.init {
+            self.collect_pattern_bindings_from_expr(&node.pat, &init.expr, &mut bindings);
+        }
+        self.apply_pattern_bindings(&bound_names, bindings);
+        self.clear_inference_memo();
+        self.visit_pat(&node.pat);
     }
 
     fn visit_expr_match(&mut self, node: &'ast syn::ExprMatch) {
@@ -874,17 +899,28 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
             let saved_clocks = self.clock_locals.clone();
             let saved_types = self.local_types.clone();
             let saved_traits = self.local_trait_bounds.clone();
-            self.bind_pattern_from_expr(&arm.pat, &node.expr);
+            let mut bound_names = Vec::new();
+            pat_bound_idents(&arm.pat, &mut bound_names);
+            let mut bindings = PatternBindings::default();
+            self.collect_pattern_bindings_from_expr(&arm.pat, &node.expr, &mut bindings);
+            self.apply_pattern_bindings(&bound_names, bindings);
+            self.clear_inference_memo();
             visit::visit_arm(self, arm);
             self.clock_locals = saved_clocks;
             self.local_types = saved_types;
             self.local_trait_bounds = saved_traits;
+            self.clear_inference_memo();
         }
     }
 
     fn visit_expr_let(&mut self, node: &'ast syn::ExprLet) {
         self.visit_expr(&node.expr);
-        self.bind_pattern_from_expr(&node.pat, &node.expr);
+        let mut bound_names = Vec::new();
+        pat_bound_idents(&node.pat, &mut bound_names);
+        let mut bindings = PatternBindings::default();
+        self.collect_pattern_bindings_from_expr(&node.pat, &node.expr, &mut bindings);
+        self.apply_pattern_bindings(&bound_names, bindings);
+        self.clear_inference_memo();
         visit::visit_pat(self, &node.pat);
     }
 
@@ -1033,13 +1069,36 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
         visit::visit_type_path(self, node);
     }
 
+    fn visit_expr_call(&mut self, node: &'ast ExprCall) {
+        // Audit 179 P2-3: propagate receiver clock into UFCS closure adapters
+        // (`Option::map(o, |t| t.elapsed())`, `Option::and_then(o, |t| ...)`).
+        let mut pending_closure_key = None;
+        if let Some((receiver, closure_arg, _)) = ufcs_closure_adapter_args(node)
+            && let Expr::Closure(closure) = peel_expr_wrappers(closure_arg)
+            && let Some(clock) = self
+                .receiver_clock_type(receiver)
+                .or_else(|| self.element_clock(receiver))
+        {
+            let key = std::ptr::from_ref(closure) as usize;
+            self.pending_closure_clocks.borrow_mut().insert(key, clock);
+            pending_closure_key = Some(key);
+        }
+        visit::visit_expr_call(self, node);
+        if let Some(key) = pending_closure_key {
+            self.pending_closure_clocks.borrow_mut().remove(&key);
+        }
+    }
+
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
         let method = ident_name(&node.method);
-        // Audit 167 P2-3: for `map` / `and_then`, bind the closure's first
-        // parameter to the receiver's clock while visiting the closure body.
+        // Audit 167 P2-3 / Audit 179 P2-3: for closure-taking adapters, bind
+        // the closure's first parameter to the receiver's clock while visiting
+        // the closure body.
         let mut pending_closure_key = None;
-        if matches!(method.as_str(), "map" | "and_then")
-            && let Some(arg) = node.args.first()
+        if matches!(
+            method.as_str(),
+            "map" | "and_then" | "filter_map" | "filter" | "take_while" | "skip_while"
+        ) && let Some(arg) = node.args.first()
             && let Expr::Closure(closure) = peel_expr_wrappers(arg)
             && let Some(clock) = self
                 .receiver_clock_type(&node.receiver)
@@ -1072,53 +1131,37 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
     }
 
     fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
-        let mut bindings: Vec<(String, &'static str)> = Vec::new();
         let key = std::ptr::from_ref(node) as usize;
-        if let Some(clock) = self.pending_closure_clocks.borrow_mut().remove(&key)
-            && let Some(first) = node.inputs.first()
-        {
-            let mut names = Vec::new();
-            pat_bound_idents(first, &mut names);
-            for name in names {
-                bindings.push((name, clock));
-            }
-        }
+        let pending_clock = self.pending_closure_clocks.borrow_mut().remove(&key);
+        let mut param_names = Vec::new();
         for input in &node.inputs {
-            if let syn::Pat::Type(pat_type) = input
-                && let Some(clock) = self.type_clock(&pat_type.ty)
-            {
-                let mut names = Vec::new();
-                pat_bound_idents(&pat_type.pat, &mut names);
-                for name in names {
-                    bindings.push((name, clock));
-                }
-            }
+            pat_bound_idents(input, &mut param_names);
         }
-        if bindings.is_empty() {
+        if param_names.is_empty() {
             visit::visit_expr_closure(self, node);
             return;
         }
-        let mut saved = Vec::with_capacity(bindings.len());
+        let saved_clocks = self.clock_locals.clone();
+        let saved_types = self.local_types.clone();
+        let saved_traits = self.local_trait_bounds.clone();
+        let mut bindings = PatternBindings::default();
+        if let Some(clock) = pending_clock
+            && let Some(first) = node.inputs.first()
         {
-            let mut guard = self.closure_param_clocks.borrow_mut();
-            for (name, clock) in bindings {
-                saved.push((name.clone(), guard.insert(name, clock)));
+            collect_pattern_clock(first, clock, &mut bindings);
+        }
+        for input in &node.inputs {
+            if let syn::Pat::Type(pat_type) = input {
+                self.collect_pattern_bindings_from_type(&pat_type.pat, &pat_type.ty, &mut bindings);
             }
         }
+        self.apply_pattern_bindings(&param_names, bindings);
+        self.clear_inference_memo();
         visit::visit_expr_closure(self, node);
-        {
-            let mut guard = self.closure_param_clocks.borrow_mut();
-            for (name, previous) in saved.into_iter().rev() {
-                match previous {
-                    Some(prev) => {
-                        guard.insert(name, prev);
-                    }
-                    None => {
-                        guard.remove(&name);
-                    }
-                }
-            }
-        }
+        self.clock_locals = saved_clocks;
+        self.local_types = saved_types;
+        self.local_trait_bounds = saved_traits;
+        self.clear_inference_memo();
     }
 
     fn visit_item_extern_crate(&mut self, node: &'ast syn::ItemExternCrate) {
@@ -1367,61 +1410,90 @@ impl PurityVisitor<'_> {
             .collect()
     }
 
-    fn bind_ident_from_type(&mut self, name: String, ty: &syn::Type) {
-        if let Some(clock) = self.type_clock(ty) {
+    fn apply_pattern_bindings(&mut self, shadowed: &[String], bindings: PatternBindings) {
+        for name in shadowed {
+            self.clock_locals.remove(name);
+            self.local_types.remove(name);
+            self.local_trait_bounds.remove(name);
+        }
+        for (name, ty) in bindings.types {
+            self.local_types.insert(name, ty);
+        }
+        for (name, bounds) in bindings.trait_bounds {
+            self.local_trait_bounds.insert(name, bounds);
+        }
+        for (name, clock) in bindings.clocks {
             self.clock_locals.insert(name.clone(), clock);
             self.local_types.remove(&name);
             self.local_trait_bounds.remove(&name);
+        }
+    }
+
+    fn bind_pattern_from_type(&mut self, pat: &syn::Pat, ty: &syn::Type) {
+        let mut bindings = PatternBindings::default();
+        self.collect_pattern_bindings_from_type(pat, ty, &mut bindings);
+        self.apply_pattern_bindings(&[], bindings);
+    }
+
+    fn collect_ident_from_type(&self, name: String, ty: &syn::Type, out: &mut PatternBindings) {
+        if let Some(clock) = self.type_clock(ty) {
+            out.clocks.push((name, clock));
         } else {
             let names = self.resolve_type_names(ty);
             if let Some(first) = names.first() {
-                self.local_types.insert(name.clone(), first.clone());
+                out.types.push((name.clone(), first.clone()));
                 if names.len() > 1 {
-                    self.local_trait_bounds.insert(name, names[1..].to_vec());
+                    out.trait_bounds.push((name, names[1..].to_vec()));
                 }
             }
         }
     }
 
-    /// Recursively bind identifiers inside a destructured pattern against its
+    /// Recursively collect bindings inside a destructured pattern against its
     /// declared type (e.g. `(t,): (SystemTime,)`, `Holder { t }: Holder`,
-    /// `Wrap(t): Wrap`, `a @ (t,): (SystemTime,)`) (Audit 135 P1-4).
-    fn bind_pattern_from_type(&mut self, pat: &syn::Pat, ty: &syn::Type) {
+    /// `Wrap(t): Wrap`, `a @ (t,): (SystemTime,)`) (Audit 135 P1-4 / Audit 179
+    /// P1-3).
+    fn collect_pattern_bindings_from_type(
+        &self,
+        pat: &syn::Pat,
+        ty: &syn::Type,
+        out: &mut PatternBindings,
+    ) {
         let peeled_ty = peel_type_wrappers(ty);
         match pat {
             syn::Pat::Ident(pat_ident) => {
-                self.bind_ident_from_type(ident_name(&pat_ident.ident), ty);
+                self.collect_ident_from_type(ident_name(&pat_ident.ident), ty, out);
                 if let Some((_, subpat)) = &pat_ident.subpat {
-                    self.bind_pattern_from_type(subpat, ty);
+                    self.collect_pattern_bindings_from_type(subpat, ty, out);
                 }
             }
             syn::Pat::Type(pat_type) => {
-                self.bind_pattern_from_type(&pat_type.pat, &pat_type.ty);
+                self.collect_pattern_bindings_from_type(&pat_type.pat, &pat_type.ty, out);
             }
-            syn::Pat::Paren(paren) => self.bind_pattern_from_type(&paren.pat, ty),
+            syn::Pat::Paren(paren) => self.collect_pattern_bindings_from_type(&paren.pat, ty, out),
             syn::Pat::Reference(reference) => {
                 let inner_ty = match ty {
                     syn::Type::Reference(tr) => &*tr.elem,
                     other => other,
                 };
-                self.bind_pattern_from_type(&reference.pat, inner_ty);
+                self.collect_pattern_bindings_from_type(&reference.pat, inner_ty, out);
             }
             syn::Pat::Tuple(pat_tuple) => {
                 if let syn::Type::Tuple(ty_tuple) = peeled_ty {
                     for (elem_pat, elem_ty) in pat_tuple.elems.iter().zip(ty_tuple.elems.iter()) {
-                        self.bind_pattern_from_type(elem_pat, elem_ty);
+                        self.collect_pattern_bindings_from_type(elem_pat, elem_ty, out);
                     }
                 }
             }
             syn::Pat::Slice(pat_slice) => match peeled_ty {
                 syn::Type::Slice(slice) => {
                     for elem_pat in &pat_slice.elems {
-                        self.bind_pattern_from_type(elem_pat, &slice.elem);
+                        self.collect_pattern_bindings_from_type(elem_pat, &slice.elem, out);
                     }
                 }
                 syn::Type::Array(array) => {
                     for elem_pat in &pat_slice.elems {
-                        self.bind_pattern_from_type(elem_pat, &array.elem);
+                        self.collect_pattern_bindings_from_type(elem_pat, &array.elem, out);
                     }
                 }
                 _ => {}
@@ -1436,16 +1508,16 @@ impl PurityVisitor<'_> {
                     && let Some(first_elem) = pat_ts.elems.first()
                     && let Some(inner_ty) = unwrap_option_or_result_type(peeled_ty)
                 {
-                    self.bind_pattern_from_type(first_elem, inner_ty);
+                    self.collect_pattern_bindings_from_type(first_elem, inner_ty, out);
                     return;
                 }
                 let struct_name = pat_name.or_else(|| type_name_of(peeled_ty));
                 if let Some(struct_name) = struct_name
-                    && let Some(fields) = self.clock_fields.get(&struct_name).cloned()
+                    && let Some(fields) = self.clock_fields.get(&struct_name)
                 {
                     for (idx, elem_pat) in pat_ts.elems.iter().enumerate() {
                         if let Some(&clock) = fields.get(&idx.to_string()) {
-                            self.bind_pattern_clock(elem_pat, clock);
+                            collect_pattern_clock(elem_pat, clock, out);
                         }
                     }
                 }
@@ -1458,7 +1530,7 @@ impl PurityVisitor<'_> {
                     .map(|seg| ident_name(&seg.ident))
                     .or_else(|| type_name_of(peeled_ty));
                 if let Some(struct_name) = struct_name
-                    && let Some(fields) = self.clock_fields.get(&struct_name).cloned()
+                    && let Some(fields) = self.clock_fields.get(&struct_name)
                 {
                     for field_pat in &pat_struct.fields {
                         let key = match &field_pat.member {
@@ -1466,175 +1538,177 @@ impl PurityVisitor<'_> {
                             syn::Member::Unnamed(idx) => idx.index.to_string(),
                         };
                         if let Some(&clock) = fields.get(&key) {
-                            self.bind_pattern_clock(&field_pat.pat, clock);
+                            collect_pattern_clock(&field_pat.pat, clock, out);
                         }
                     }
                 }
             }
             syn::Pat::Or(pat_or) => {
                 for case in &pat_or.cases {
-                    self.bind_pattern_from_type(case, ty);
+                    self.collect_pattern_bindings_from_type(case, ty, out);
                 }
             }
             _ => {}
         }
     }
 
-    fn bind_pattern_clock(&mut self, pat: &syn::Pat, clock: &'static str) {
-        match pat {
-            syn::Pat::Ident(pat_ident) => {
-                let name = ident_name(&pat_ident.ident);
-                self.clock_locals.insert(name.clone(), clock);
-                self.local_types.remove(&name);
-                if let Some((_, subpat)) = &pat_ident.subpat {
-                    self.bind_pattern_clock(subpat, clock);
-                }
-            }
-            syn::Pat::Type(pat_type) => self.bind_pattern_clock(&pat_type.pat, clock),
-            syn::Pat::Paren(paren) => self.bind_pattern_clock(&paren.pat, clock),
-            syn::Pat::Reference(reference) => self.bind_pattern_clock(&reference.pat, clock),
-            syn::Pat::Or(pat_or) => {
-                for case in &pat_or.cases {
-                    self.bind_pattern_clock(case, clock);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Recursively bind identifiers inside a destructured pattern from an
-    /// initializer expression (e.g. `let (u,) = (t,);`, `let Wrap(u) = w;`,
-    /// `let Some(u) = maybe_time;`) (Audit 135 P1-4).
-    #[allow(clippy::too_many_lines)]
-    fn bind_pattern_from_expr(&mut self, pat: &syn::Pat, expr: &Expr) {
+    /// Recursively collect bindings inside a destructured pattern from an
+    /// initializer or scrutinee expression under the current (pre-shadow)
+    /// scope (Audit 135 P1-4 / Audit 179 P1-3, P1-4).
+    fn collect_pattern_bindings_from_expr(
+        &self,
+        pat: &syn::Pat,
+        expr: &Expr,
+        out: &mut PatternBindings,
+    ) {
         let peeled_expr = peel_expr_wrappers(expr);
         match pat {
             syn::Pat::Type(pat_type) => {
-                self.bind_pattern_from_expr(&pat_type.pat, expr);
+                self.collect_pattern_bindings_from_expr(&pat_type.pat, expr, out);
             }
             syn::Pat::Ident(pat_ident) => {
                 let name = ident_name(&pat_ident.ident);
                 if let Some(clock) = self.receiver_clock_type(expr) {
-                    self.clock_locals.insert(name.clone(), clock);
-                    self.local_types.remove(&name);
+                    out.clocks.push((name, clock));
                 } else if let Some(ty_name) = self.expr_type_name(expr) {
-                    self.local_types.insert(name.clone(), ty_name);
+                    out.types.push((name, ty_name));
                 }
                 if let Some((_, subpat)) = &pat_ident.subpat {
-                    self.bind_pattern_from_expr(subpat, expr);
+                    self.collect_pattern_bindings_from_expr(subpat, expr, out);
                 }
             }
-            syn::Pat::Paren(paren) => self.bind_pattern_from_expr(&paren.pat, expr),
+            syn::Pat::Paren(paren) => {
+                self.collect_pattern_bindings_from_expr(&paren.pat, expr, out);
+            }
             syn::Pat::Reference(reference) => {
                 let inner_expr = match expr {
                     Expr::Reference(r) => &*r.expr,
                     other => other,
                 };
-                self.bind_pattern_from_expr(&reference.pat, inner_expr);
+                self.collect_pattern_bindings_from_expr(&reference.pat, inner_expr, out);
             }
             syn::Pat::Tuple(pat_tuple) => {
                 if let Expr::Tuple(expr_tuple) = peeled_expr {
                     for (elem_pat, elem_expr) in pat_tuple.elems.iter().zip(expr_tuple.elems.iter())
                     {
-                        self.bind_pattern_from_expr(elem_pat, elem_expr);
+                        self.collect_pattern_bindings_from_expr(elem_pat, elem_expr, out);
                     }
                 }
             }
             syn::Pat::Slice(pat_slice) => match peeled_expr {
                 Expr::Array(arr) => {
                     for (elem_pat, elem_expr) in pat_slice.elems.iter().zip(arr.elems.iter()) {
-                        self.bind_pattern_from_expr(elem_pat, elem_expr);
+                        self.collect_pattern_bindings_from_expr(elem_pat, elem_expr, out);
                     }
                 }
                 Expr::Repeat(rep) => {
                     for elem_pat in &pat_slice.elems {
-                        self.bind_pattern_from_expr(elem_pat, &rep.expr);
+                        self.collect_pattern_bindings_from_expr(elem_pat, &rep.expr, out);
                     }
                 }
                 _ => {}
             },
             syn::Pat::TupleStruct(pat_ts) => {
-                if let Expr::Call(call) = peeled_expr {
-                    for (elem_pat, arg_expr) in pat_ts.elems.iter().zip(call.args.iter()) {
-                        self.bind_pattern_from_expr(elem_pat, arg_expr);
-                    }
-                    return;
-                }
-                let pat_name = pat_ts
-                    .path
-                    .segments
-                    .last()
-                    .map(|seg| ident_name(&seg.ident));
-                if matches!(pat_name.as_deref(), Some("Some" | "Ok"))
-                    && let Some(first_elem) = pat_ts.elems.first()
-                {
-                    if let Some(clock) = self.receiver_clock_type(expr) {
-                        self.bind_pattern_clock(first_elem, clock);
-                    } else if let Some(ty_name) = self.expr_type_name(expr)
-                        && let syn::Pat::Ident(pat_ident) = first_elem
-                    {
-                        self.local_types
-                            .insert(ident_name(&pat_ident.ident), ty_name);
-                    }
-                    return;
-                }
-                let struct_name = self.expr_type_name(expr).or(pat_name);
-                if let Some(struct_name) = struct_name
-                    && let Some(fields) = self.clock_fields.get(&struct_name).cloned()
-                {
-                    for (idx, elem_pat) in pat_ts.elems.iter().enumerate() {
-                        if let Some(&clock) = fields.get(&idx.to_string()) {
-                            self.bind_pattern_clock(elem_pat, clock);
-                        }
-                    }
-                }
+                self.collect_tuple_struct_pattern_bindings(pat_ts, expr, peeled_expr, out);
             }
             syn::Pat::Struct(pat_struct) => {
-                if let Expr::Struct(expr_struct) = peeled_expr {
-                    for field_pat in &pat_struct.fields {
-                        let key = match &field_pat.member {
-                            syn::Member::Named(id) => ident_name(id),
-                            syn::Member::Unnamed(idx) => idx.index.to_string(),
-                        };
-                        if let Some(field_val) = expr_struct.fields.iter().find(|f| {
-                            let fkey = match &f.member {
-                                syn::Member::Named(id) => ident_name(id),
-                                syn::Member::Unnamed(idx) => idx.index.to_string(),
-                            };
-                            fkey == key
-                        }) {
-                            self.bind_pattern_from_expr(&field_pat.pat, &field_val.expr);
-                        }
-                    }
-                    return;
-                }
-                let struct_name = self.expr_type_name(expr).or_else(|| {
-                    pat_struct
-                        .path
-                        .segments
-                        .last()
-                        .map(|seg| ident_name(&seg.ident))
-                });
-                if let Some(struct_name) = struct_name
-                    && let Some(fields) = self.clock_fields.get(&struct_name).cloned()
-                {
-                    for field_pat in &pat_struct.fields {
-                        let key = match &field_pat.member {
-                            syn::Member::Named(id) => ident_name(id),
-                            syn::Member::Unnamed(idx) => idx.index.to_string(),
-                        };
-                        if let Some(&clock) = fields.get(&key) {
-                            self.bind_pattern_clock(&field_pat.pat, clock);
-                        }
-                    }
-                }
+                self.collect_struct_pattern_bindings(pat_struct, expr, peeled_expr, out);
             }
             syn::Pat::Or(pat_or) => {
                 for case in &pat_or.cases {
-                    self.bind_pattern_from_expr(case, expr);
+                    self.collect_pattern_bindings_from_expr(case, expr, out);
                 }
             }
             _ => {}
+        }
+    }
+
+    fn collect_tuple_struct_pattern_bindings(
+        &self,
+        pat_ts: &syn::PatTupleStruct,
+        expr: &Expr,
+        peeled_expr: &Expr,
+        out: &mut PatternBindings,
+    ) {
+        if let Expr::Call(call) = peeled_expr {
+            for (elem_pat, arg_expr) in pat_ts.elems.iter().zip(call.args.iter()) {
+                self.collect_pattern_bindings_from_expr(elem_pat, arg_expr, out);
+            }
+            return;
+        }
+        let pat_name = pat_ts
+            .path
+            .segments
+            .last()
+            .map(|seg| ident_name(&seg.ident));
+        if matches!(pat_name.as_deref(), Some("Some" | "Ok"))
+            && let Some(first_elem) = pat_ts.elems.first()
+        {
+            if let Some(clock) = self.receiver_clock_type(expr) {
+                collect_pattern_clock(first_elem, clock, out);
+            } else if let Some(ty_name) = self.expr_type_name(expr)
+                && let syn::Pat::Ident(pat_ident) = first_elem
+            {
+                out.types.push((ident_name(&pat_ident.ident), ty_name));
+            }
+            return;
+        }
+        let struct_name = self.expr_type_name(expr).or(pat_name);
+        if let Some(struct_name) = struct_name
+            && let Some(fields) = self.clock_fields.get(&struct_name)
+        {
+            for (idx, elem_pat) in pat_ts.elems.iter().enumerate() {
+                if let Some(&clock) = fields.get(&idx.to_string()) {
+                    collect_pattern_clock(elem_pat, clock, out);
+                }
+            }
+        }
+    }
+
+    fn collect_struct_pattern_bindings(
+        &self,
+        pat_struct: &syn::PatStruct,
+        expr: &Expr,
+        peeled_expr: &Expr,
+        out: &mut PatternBindings,
+    ) {
+        if let Expr::Struct(expr_struct) = peeled_expr {
+            for field_pat in &pat_struct.fields {
+                let key = match &field_pat.member {
+                    syn::Member::Named(id) => ident_name(id),
+                    syn::Member::Unnamed(idx) => idx.index.to_string(),
+                };
+                if let Some(field_val) = expr_struct.fields.iter().find(|f| {
+                    let fkey = match &f.member {
+                        syn::Member::Named(id) => ident_name(id),
+                        syn::Member::Unnamed(idx) => idx.index.to_string(),
+                    };
+                    fkey == key
+                }) {
+                    self.collect_pattern_bindings_from_expr(&field_pat.pat, &field_val.expr, out);
+                }
+            }
+            return;
+        }
+        let struct_name = self.expr_type_name(expr).or_else(|| {
+            pat_struct
+                .path
+                .segments
+                .last()
+                .map(|seg| ident_name(&seg.ident))
+        });
+        if let Some(struct_name) = struct_name
+            && let Some(fields) = self.clock_fields.get(&struct_name)
+        {
+            for field_pat in &pat_struct.fields {
+                let key = match &field_pat.member {
+                    syn::Member::Named(id) => ident_name(id),
+                    syn::Member::Unnamed(idx) => idx.index.to_string(),
+                };
+                if let Some(&clock) = fields.get(&key) {
+                    collect_pattern_clock(&field_pat.pat, clock, out);
+                }
+            }
         }
     }
 
@@ -3517,11 +3591,16 @@ impl PurityVisitor<'_> {
             && path.qself.is_none()
             && path.path.segments.len() == 1
             && let Some(segment) = path.path.segments.first()
-            && let Some(extra) = self.local_trait_bounds.get(&ident_name(&segment.ident))
         {
-            for name in extra {
-                if !out.contains(name) {
-                    out.push(name.clone());
+            let ident = ident_name(&segment.ident);
+            if !self.temp_local_types.borrow().contains_key(&ident)
+                && !self.temp_clock_locals.borrow().contains_key(&ident)
+                && let Some(extra) = self.local_trait_bounds.get(&ident)
+            {
+                for name in extra {
+                    if !out.contains(name) {
+                        out.push(name.clone());
+                    }
                 }
             }
         }
@@ -3548,31 +3627,44 @@ impl PurityVisitor<'_> {
         result
     }
 
+    fn expr_type_name_path(&self, path: &ExprPath) -> Option<String> {
+        if path.path.segments.len() != 1 {
+            return None;
+        }
+        let segment = path.path.segments.first()?;
+        let name = ident_name(&segment.ident);
+        if let Some(override_clock) = self.temp_clock_locals.borrow().get(&name) {
+            return match override_clock {
+                TempBinding::Bound(clock) => Some((*clock).to_string()),
+                TempBinding::Shadowed => match self.temp_local_types.borrow().get(&name) {
+                    Some(TempBinding::Bound(ty)) => Some(ty.clone()),
+                    Some(TempBinding::Shadowed) | None => None,
+                },
+            };
+        }
+        if let Some(override_ty) = self.temp_local_types.borrow().get(&name) {
+            return match override_ty {
+                TempBinding::Bound(ty) => Some(ty.clone()),
+                TempBinding::Shadowed => None,
+            };
+        }
+        if let Some(ty) = self.local_types.get(&name) {
+            return Some(ty.clone());
+        }
+        if let Some(clock) = self.clock_locals.get(&name) {
+            return Some((*clock).to_string());
+        }
+        if let Some(ty) = self.const_types.get(&name) {
+            return Some(ty.clone());
+        }
+        self.clock_consts
+            .get(&name)
+            .map(|clock| (*clock).to_string())
+    }
+
     fn expr_type_name_inner(&self, expr: &Expr) -> Option<String> {
         match expr {
-            Expr::Path(path) if path.qself.is_none() => {
-                if path.path.segments.len() == 1
-                    && let Some(segment) = path.path.segments.first()
-                {
-                    let name = ident_name(&segment.ident);
-                    if let Some(&clock) = self.closure_param_clocks.borrow().get(&name) {
-                        return Some(clock.to_string());
-                    }
-                    if let Some(ty) = self.local_types.get(&name) {
-                        return Some(ty.clone());
-                    }
-                    if let Some(clock) = self.clock_locals.get(&name) {
-                        return Some((*clock).to_string());
-                    }
-                    if let Some(ty) = self.const_types.get(&name) {
-                        return Some(ty.clone());
-                    }
-                    if let Some(clock) = self.clock_consts.get(&name) {
-                        return Some((*clock).to_string());
-                    }
-                }
-                None
-            }
+            Expr::Path(path) if path.qself.is_none() => self.expr_type_name_path(path),
             Expr::Paren(paren) => self.expr_type_name(&paren.expr),
             Expr::Group(group) => self.expr_type_name(&group.expr),
             Expr::Reference(reference) => self.expr_type_name(&reference.expr),
@@ -3588,27 +3680,30 @@ impl PurityVisitor<'_> {
             Expr::Try(try_expr) => self.expr_type_name(&try_expr.expr),
             Expr::If(if_expr) => {
                 let (_, else_expr) = if_expr.else_branch.as_ref()?;
-                if let Some(clock) = self.block_value_clock(&if_expr.then_branch) {
+                if let Some(clock) =
+                    self.infer_if_then_branch(if_expr, |b| self.block_value_clock(b))
+                {
                     return Some(clock.to_string());
                 }
                 if let Some(clock) = self.receiver_clock_type(else_expr) {
                     return Some(clock.to_string());
                 }
-                self.block_type_name(&if_expr.then_branch)
+                self.infer_if_then_branch(if_expr, |b| self.block_type_name(b))
                     .or_else(|| self.branch_type_name(else_expr))
             }
             Expr::Match(match_expr) => {
-                if let Some(clock) = match_expr
-                    .arms
-                    .iter()
-                    .find_map(|arm| self.receiver_clock_type(&arm.body))
-                {
+                if let Some(clock) = match_expr.arms.iter().find_map(|arm| {
+                    self.infer_match_arm_with_bindings(&match_expr.expr, arm, |body| {
+                        self.receiver_clock_type(body)
+                    })
+                }) {
                     return Some(clock.to_string());
                 }
-                match_expr
-                    .arms
-                    .iter()
-                    .find_map(|arm| self.expr_type_name(&arm.body))
+                match_expr.arms.iter().find_map(|arm| {
+                    self.infer_match_arm_with_bindings(&match_expr.expr, arm, |body| {
+                        self.expr_type_name(body)
+                    })
+                })
             }
             Expr::Block(block_expr) => self.block_type_name(&block_expr.block),
             Expr::Index(index_expr) => {
@@ -3645,6 +3740,28 @@ impl PurityVisitor<'_> {
     }
 
     fn expr_type_name_call(&self, call: &ExprCall) -> Option<String> {
+        if let Some((receiver, closure_arg, is_transforming)) = ufcs_closure_adapter_args(call) {
+            if !is_transforming {
+                return self
+                    .branch_type_name(receiver)
+                    .or_else(|| self.element_type_name(receiver));
+            }
+            if let Some(clock) = self
+                .receiver_clock_type(receiver)
+                .or_else(|| self.element_clock(receiver))
+                && let Some(ty) = self.closure_body_type_name_with_binding(closure_arg, clock)
+            {
+                return Some(ty);
+            }
+            if is_option_or_result_constructor_path(closure_arg) {
+                return self
+                    .branch_type_name(receiver)
+                    .or_else(|| self.element_type_name(receiver));
+            }
+            if let Some(ty) = self.closure_body_type_name(closure_arg) {
+                return Some(ty);
+            }
+        }
         let Expr::Path(path) = &*call.func else {
             return None;
         };
@@ -3737,10 +3854,10 @@ impl PurityVisitor<'_> {
         ) {
             return self.branch_type_name(&method_call.receiver);
         }
-        // Audit 167 P2-3: preserve clock/type through map/and_then and
-        // iterator next/iter/into_iter adapters, propagating the
-        // receiver clock into closure parameters.
-        if matches!(method.as_str(), "map" | "and_then") {
+        // Audit 167 P2-3 / Audit 179 P2-3: preserve clock/type through
+        // map/and_then/filter_map and common pass-through iterator adapters,
+        // propagating the receiver clock into closure parameters.
+        if matches!(method.as_str(), "map" | "and_then" | "filter_map") {
             if let Some(arg) = method_call.args.first() {
                 if let Some(clock) = self
                     .receiver_clock_type(&method_call.receiver)
@@ -3749,16 +3866,21 @@ impl PurityVisitor<'_> {
                 {
                     return Some(ty);
                 }
+                if method == "filter_map" && is_option_or_result_constructor_path(arg) {
+                    return self
+                        .branch_type_name(&method_call.receiver)
+                        .or_else(|| self.element_type_name(&method_call.receiver));
+                }
                 if let Some(ty) = self.closure_body_type_name(arg) {
                     return Some(ty);
                 }
             }
             return None;
         }
-        if matches!(
-            method.as_str(),
-            "next" | "iter" | "iter_mut" | "into_iter" | "rev"
-        ) && let Some(ty) = self.branch_type_name(&method_call.receiver)
+        if is_passthrough_iter_adapter(&method)
+            && let Some(ty) = self
+                .branch_type_name(&method_call.receiver)
+                .or_else(|| self.element_type_name(&method_call.receiver))
         {
             return Some(ty);
         }
@@ -3838,13 +3960,14 @@ impl PurityVisitor<'_> {
             Expr::Try(try_expr) => self.receiver_clock_type(&try_expr.expr),
             Expr::If(if_expr) => {
                 let (_, else_expr) = if_expr.else_branch.as_ref()?;
-                self.block_value_clock(&if_expr.then_branch)
+                self.infer_if_then_branch(if_expr, |b| self.block_value_clock(b))
                     .or_else(|| self.receiver_clock_type(else_expr))
             }
-            Expr::Match(match_expr) => match_expr
-                .arms
-                .iter()
-                .find_map(|arm| self.receiver_clock_type(&arm.body)),
+            Expr::Match(match_expr) => match_expr.arms.iter().find_map(|arm| {
+                self.infer_match_arm_with_bindings(&match_expr.expr, arm, |body| {
+                    self.receiver_clock_type(body)
+                })
+            }),
             Expr::Block(block_expr) => self.block_value_clock(&block_expr.block),
             Expr::Index(index_expr) => self
                 .receiver_clock_type(&index_expr.expr)
@@ -3872,8 +3995,11 @@ impl PurityVisitor<'_> {
             && let Some(segment) = path.path.segments.first()
         {
             let name = ident_name(&segment.ident);
-            if let Some(&clock) = self.closure_param_clocks.borrow().get(&name) {
-                return Some(clock);
+            if let Some(override_clock) = self.temp_clock_locals.borrow().get(&name) {
+                return match override_clock {
+                    TempBinding::Bound(clock) => Some(*clock),
+                    TempBinding::Shadowed => None,
+                };
             }
             if let Some(clock) = self.clock_locals.get(&name) {
                 return Some(*clock);
@@ -3927,6 +4053,28 @@ impl PurityVisitor<'_> {
     }
 
     fn receiver_clock_type_call(&self, call: &ExprCall) -> Option<&'static str> {
+        if let Some((receiver, closure_arg, is_transforming)) = ufcs_closure_adapter_args(call) {
+            if !is_transforming {
+                return self
+                    .receiver_clock_type(receiver)
+                    .or_else(|| self.element_clock(receiver));
+            }
+            if let Some(clock) = self
+                .receiver_clock_type(receiver)
+                .or_else(|| self.element_clock(receiver))
+                && let Some(propagated) = self.closure_body_clock_with_binding(closure_arg, clock)
+            {
+                return Some(propagated);
+            }
+            if is_option_or_result_constructor_path(closure_arg) {
+                return self
+                    .receiver_clock_type(receiver)
+                    .or_else(|| self.element_clock(receiver));
+            }
+            if let Some(clock) = self.closure_body_clock(closure_arg) {
+                return Some(clock);
+            }
+        }
         let Expr::Path(path) = &*call.func else {
             return None;
         };
@@ -4022,10 +4170,11 @@ impl PurityVisitor<'_> {
         {
             return Some(clock);
         }
-        // Audit 167 P2-3: map/and_then closure pass-through; bind the
-        // closure's first parameter to the receiver's clock so
-        // `o.map(|t| t)` and `o.map(|t| t.elapsed())` propagate.
-        if matches!(method.as_str(), "map" | "and_then")
+        // Audit 167 P2-3 / Audit 179 P2-3: map/and_then/filter_map closure
+        // pass-through; bind the closure's first parameter to the receiver's
+        // clock so `o.map(|t| { let u = t; u })` and `o.map(|t| t.elapsed())`
+        // propagate.
+        if matches!(method.as_str(), "map" | "and_then" | "filter_map")
             && let Some(arg) = method_call.args.first()
         {
             if let Some(clock) = self
@@ -4035,16 +4184,18 @@ impl PurityVisitor<'_> {
             {
                 return Some(propagated);
             }
+            if method == "filter_map" && is_option_or_result_constructor_path(arg) {
+                return self
+                    .receiver_clock_type(&method_call.receiver)
+                    .or_else(|| self.element_clock(&method_call.receiver));
+            }
             if let Some(clock) = self.closure_body_clock(arg) {
                 return Some(clock);
             }
         }
-        // Audit 167 P2-3: iterator `next` and iteration adapters
+        // Audit 167 P2-3 / Audit 179 P2-3: pass-through iterator adapters
         // preserve the element clock classification.
-        if matches!(
-            method.as_str(),
-            "next" | "iter" | "iter_mut" | "into_iter" | "rev"
-        ) {
+        if is_passthrough_iter_adapter(&method) {
             if let Some(clock) = self.receiver_clock_type(&method_call.receiver) {
                 return Some(clock);
             }
@@ -4112,21 +4263,202 @@ impl PurityVisitor<'_> {
         }
     }
 
-    /// Clock classification of a block's final tail expression
-    /// (Audit 158 P1-6; Audit 167 P2-3).
+    /// Clock classification of a block's final tail expression, tracking
+    /// sequential `let` bindings declared earlier in the block (Audit 158
+    /// P1-6; Audit 167 P2-3; Audit 179 P2-3).
     fn block_value_clock(&self, block: &Block) -> Option<&'static str> {
         let expr = Self::block_tail_expr(block)?;
-        self.receiver_clock_type(expr)
+        self.with_block_locals(block, || self.receiver_clock_type(expr))
     }
 
     /// Type name of a block's final tail expression, preferring a clock
-    /// classification (Audit 158 P1-6; Audit 167 P2-3).
+    /// classification and tracking sequential `let` bindings in the block
+    /// (Audit 158 P1-6; Audit 167 P2-3; Audit 179 P2-3).
     fn block_type_name(&self, block: &Block) -> Option<String> {
         let expr = Self::block_tail_expr(block)?;
-        if let Some(clock) = self.receiver_clock_type(expr) {
-            return Some(clock.to_string());
+        self.with_block_locals(block, || {
+            if let Some(clock) = self.receiver_clock_type(expr) {
+                return Some(clock.to_string());
+            }
+            self.expr_type_name(expr)
+        })
+    }
+
+    /// Evaluate `walk` with any sequential `let` bindings declared before the
+    /// tail statement of `block` installed in temporary inference overrides
+    /// (Audit 179 P2-3: `o.map(|t| { let u = t; u })`).
+    fn with_block_locals<T>(&self, block: &Block, walk: impl FnOnce() -> T) -> T {
+        let prefix_len = block.stmts.len().saturating_sub(1);
+        let locals: Vec<&syn::Local> = block.stmts[..prefix_len]
+            .iter()
+            .filter_map(|stmt| match stmt {
+                Stmt::Local(local) => Some(local),
+                _ => None,
+            })
+            .collect();
+        if locals.is_empty() {
+            return walk();
         }
-        self.expr_type_name(expr)
+        let mut saved_clocks: Vec<(String, Option<TempBinding<&'static str>>)> = Vec::new();
+        let mut saved_types: Vec<(String, Option<TempBinding<String>>)> = Vec::new();
+        for local in locals {
+            let mut bound_names = Vec::new();
+            pat_bound_idents(&local.pat, &mut bound_names);
+            if bound_names.is_empty() {
+                continue;
+            }
+            let mut bindings = PatternBindings::default();
+            if let syn::Pat::Type(pat_type) = &local.pat {
+                self.collect_pattern_bindings_from_type(&pat_type.pat, &pat_type.ty, &mut bindings);
+            }
+            if let Some(init) = &local.init {
+                self.collect_pattern_bindings_from_expr(&local.pat, &init.expr, &mut bindings);
+            }
+            self.push_temp_inference_bindings(
+                &bound_names,
+                &bindings,
+                &mut saved_clocks,
+                &mut saved_types,
+            );
+            self.clear_inference_memo();
+        }
+        let result = walk();
+        self.pop_temp_inference_bindings(saved_clocks, saved_types);
+        self.clear_inference_memo();
+        result
+    }
+
+    fn push_temp_inference_bindings(
+        &self,
+        shadowed: &[String],
+        bindings: &PatternBindings,
+        saved_clocks: &mut Vec<(String, Option<TempBinding<&'static str>>)>,
+        saved_types: &mut Vec<(String, Option<TempBinding<String>>)>,
+    ) {
+        let mut clocks = self.temp_clock_locals.borrow_mut();
+        let mut types = self.temp_local_types.borrow_mut();
+        for name in shadowed {
+            saved_clocks.push((
+                name.clone(),
+                clocks.insert(name.clone(), TempBinding::Shadowed),
+            ));
+            saved_types.push((
+                name.clone(),
+                types.insert(name.clone(), TempBinding::Shadowed),
+            ));
+        }
+        for (name, ty) in &bindings.types {
+            saved_types.push((
+                name.clone(),
+                types.insert(name.clone(), TempBinding::Bound(ty.clone())),
+            ));
+            saved_clocks.push((
+                name.clone(),
+                clocks.insert(name.clone(), TempBinding::Shadowed),
+            ));
+        }
+        for (name, clock) in &bindings.clocks {
+            saved_clocks.push((
+                name.clone(),
+                clocks.insert(name.clone(), TempBinding::Bound(*clock)),
+            ));
+            saved_types.push((
+                name.clone(),
+                types.insert(name.clone(), TempBinding::Shadowed),
+            ));
+        }
+    }
+
+    fn pop_temp_inference_bindings(
+        &self,
+        saved_clocks: Vec<(String, Option<TempBinding<&'static str>>)>,
+        saved_types: Vec<(String, Option<TempBinding<String>>)>,
+    ) {
+        {
+            let mut clocks = self.temp_clock_locals.borrow_mut();
+            for (name, previous) in saved_clocks.into_iter().rev() {
+                match previous {
+                    Some(prev) => {
+                        clocks.insert(name, prev);
+                    }
+                    None => {
+                        clocks.remove(&name);
+                    }
+                }
+            }
+        }
+        {
+            let mut types = self.temp_local_types.borrow_mut();
+            for (name, previous) in saved_types.into_iter().rev() {
+                match previous {
+                    Some(prev) => {
+                        types.insert(name, prev);
+                    }
+                    None => {
+                        types.remove(&name);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Temporarily apply `shadowed` erasures and `bindings` to immutable
+    /// inference state, clearing memos on entry and exit (Audit 179 P1-4 /
+    /// P2-3).
+    fn with_temp_inference_bindings<T>(
+        &self,
+        shadowed: &[String],
+        bindings: &PatternBindings,
+        walk: impl FnOnce() -> T,
+    ) -> T {
+        if shadowed.is_empty() && bindings.clocks.is_empty() && bindings.types.is_empty() {
+            return walk();
+        }
+        let mut saved_clocks = Vec::new();
+        let mut saved_types = Vec::new();
+        self.push_temp_inference_bindings(shadowed, bindings, &mut saved_clocks, &mut saved_types);
+        self.clear_inference_memo();
+        let result = walk();
+        self.pop_temp_inference_bindings(saved_clocks, saved_types);
+        self.clear_inference_memo();
+        result
+    }
+
+    /// Infer a `match` arm body with pattern bindings extracted from
+    /// `scrutinee` installed into temporary inference state (Audit 179 P1-4).
+    fn infer_match_arm_with_bindings<T>(
+        &self,
+        scrutinee: &Expr,
+        arm: &syn::Arm,
+        infer: impl FnOnce(&Expr) -> Option<T>,
+    ) -> Option<T> {
+        let mut bound_names = Vec::new();
+        pat_bound_idents(&arm.pat, &mut bound_names);
+        if bound_names.is_empty() {
+            return infer(&arm.body);
+        }
+        let mut bindings = PatternBindings::default();
+        self.collect_pattern_bindings_from_expr(&arm.pat, scrutinee, &mut bindings);
+        self.with_temp_inference_bindings(&bound_names, &bindings, || infer(&arm.body))
+    }
+
+    /// Infer an `if` / `if let` then-branch with any `Expr::Let` pattern
+    /// bindings applied temporarily.
+    fn infer_if_then_branch<T>(
+        &self,
+        if_expr: &syn::ExprIf,
+        infer: impl FnOnce(&Block) -> Option<T>,
+    ) -> Option<T> {
+        if let Expr::Let(expr_let) = peel_expr_wrappers(&if_expr.cond) {
+            let mut bound_names = Vec::new();
+            pat_bound_idents(&expr_let.pat, &mut bound_names);
+            let mut bindings = PatternBindings::default();
+            self.collect_pattern_bindings_from_expr(&expr_let.pat, &expr_let.expr, &mut bindings);
+            return self.with_temp_inference_bindings(&bound_names, &bindings, || {
+                infer(&if_expr.then_branch)
+            });
+        }
+        infer(&if_expr.then_branch)
     }
 
     /// Clock classification of array/repeat/tuple element expressions
@@ -4180,39 +4512,8 @@ impl PurityVisitor<'_> {
         }
     }
 
-    /// Temporarily bind closure parameter names to a clock classification
-    /// while running `walk` (Audit 167 P2-3).
-    fn with_closure_bindings<T>(
-        &self,
-        bindings: &[(String, &'static str)],
-        walk: impl FnOnce() -> T,
-    ) -> T {
-        let mut saved = Vec::with_capacity(bindings.len());
-        {
-            let mut guard = self.closure_param_clocks.borrow_mut();
-            for (name, clock) in bindings {
-                saved.push((name.clone(), guard.insert(name.clone(), *clock)));
-            }
-        }
-        let result = walk();
-        {
-            let mut guard = self.closure_param_clocks.borrow_mut();
-            for (name, previous) in saved.into_iter().rev() {
-                match previous {
-                    Some(prev) => {
-                        guard.insert(name, prev);
-                    }
-                    None => {
-                        guard.remove(&name);
-                    }
-                }
-            }
-        }
-        result
-    }
-
     /// Clock classification of a closure body with its first parameter bound
-    /// to `clock` (Audit 167 P2-3 `o.map(|t| t)` / `and_then`).
+    /// to `clock` (Audit 167 P2-3 / Audit 179 P2-3 `o.map(|t| { let u = t; u })`).
     fn closure_body_clock_with_binding(
         &self,
         expr: &Expr,
@@ -4221,13 +4522,17 @@ impl PurityVisitor<'_> {
         let Expr::Closure(closure) = peel_expr_wrappers(expr) else {
             return None;
         };
-        let mut names = Vec::new();
-        if let Some(first) = closure.inputs.first() {
-            pat_bound_idents(first, &mut names);
+        let mut shadowed = Vec::new();
+        for input in &closure.inputs {
+            pat_bound_idents(input, &mut shadowed);
         }
-        let bindings: Vec<(String, &'static str)> =
-            names.into_iter().map(|name| (name, clock)).collect();
-        self.with_closure_bindings(&bindings, || self.receiver_clock_type(&closure.body))
+        let mut bindings = PatternBindings::default();
+        if let Some(first) = closure.inputs.first() {
+            collect_pattern_clock(first, clock, &mut bindings);
+        }
+        self.with_temp_inference_bindings(&shadowed, &bindings, || {
+            self.receiver_clock_type(&closure.body)
+        })
     }
 
     /// Type name of a closure body with its first parameter bound to `clock`.
@@ -4239,13 +4544,17 @@ impl PurityVisitor<'_> {
         let Expr::Closure(closure) = peel_expr_wrappers(expr) else {
             return None;
         };
-        let mut names = Vec::new();
-        if let Some(first) = closure.inputs.first() {
-            pat_bound_idents(first, &mut names);
+        let mut shadowed = Vec::new();
+        for input in &closure.inputs {
+            pat_bound_idents(input, &mut shadowed);
         }
-        let bindings: Vec<(String, &'static str)> =
-            names.into_iter().map(|name| (name, clock)).collect();
-        self.with_closure_bindings(&bindings, || self.branch_type_name(&closure.body))
+        let mut bindings = PatternBindings::default();
+        if let Some(first) = closure.inputs.first() {
+            collect_pattern_clock(first, clock, &mut bindings);
+        }
+        self.with_temp_inference_bindings(&shadowed, &bindings, || {
+            self.branch_type_name(&closure.body)
+        })
     }
 
     /// Clock classification of any `break` value inside a loop body (Audit 158
@@ -4950,6 +5259,91 @@ fn peel_expr_wrappers(mut expr: &Expr) -> &Expr {
             _ => return expr,
         }
     }
+}
+
+fn collect_pattern_clock(pat: &syn::Pat, clock: &'static str, out: &mut PatternBindings) {
+    match pat {
+        syn::Pat::Ident(pat_ident) => {
+            out.clocks.push((ident_name(&pat_ident.ident), clock));
+            if let Some((_, subpat)) = &pat_ident.subpat {
+                collect_pattern_clock(subpat, clock, out);
+            }
+        }
+        syn::Pat::Type(pat_type) => collect_pattern_clock(&pat_type.pat, clock, out),
+        syn::Pat::Paren(paren) => collect_pattern_clock(&paren.pat, clock, out),
+        syn::Pat::Reference(reference) => collect_pattern_clock(&reference.pat, clock, out),
+        syn::Pat::Or(pat_or) => {
+            for case in &pat_or.cases {
+                collect_pattern_clock(case, clock, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_passthrough_iter_adapter(method: &str) -> bool {
+    matches!(
+        method,
+        "next"
+            | "iter"
+            | "iter_mut"
+            | "into_iter"
+            | "rev"
+            | "skip"
+            | "take"
+            | "step_by"
+            | "filter"
+            | "cloned"
+            | "copied"
+            | "peekable"
+            | "fuse"
+            | "take_while"
+            | "skip_while"
+    )
+}
+
+fn is_option_or_result_constructor_path(expr: &Expr) -> bool {
+    let Expr::Path(path) = peel_expr_wrappers(expr) else {
+        return false;
+    };
+    path.path
+        .segments
+        .last()
+        .is_some_and(|seg| matches!(ident_name(&seg.ident).as_str(), "Some" | "Ok"))
+}
+
+/// Match UFCS adapter calls such as `Option::map(o, |t| t)`,
+/// `Option::and_then(o, |t| Some(t))`, `Result::map(r, ...)`,
+/// `Iterator::filter_map(it, ...)`, or `<Option<Instant>>::map(o, ...)`.
+/// Returns `(receiver_expr, closure_arg, is_transforming)`.
+fn ufcs_closure_adapter_args(call: &ExprCall) -> Option<(&Expr, &Expr, bool)> {
+    if call.args.len() != 2 {
+        return None;
+    }
+    let Expr::Path(path) = &*call.func else {
+        return None;
+    };
+    let last = ident_name(&path.path.segments.last()?.ident);
+    let is_transforming = match last.as_str() {
+        "map" | "and_then" | "filter_map" => true,
+        "filter" | "take_while" | "skip_while" => false,
+        _ => return None,
+    };
+    let valid_owner = if path.qself.is_some() {
+        true
+    } else if path.path.segments.len() >= 2 {
+        let owner = ident_name(&path.path.segments[path.path.segments.len() - 2].ident);
+        matches!(owner.as_str(), "Option" | "Result" | "Iterator")
+    } else {
+        false
+    };
+    if !valid_owner {
+        return None;
+    }
+    let mut args = call.args.iter();
+    let receiver = args.next()?;
+    let closure_arg = args.next()?;
+    Some((receiver, closure_arg, is_transforming))
 }
 
 fn unwrap_option_or_result_type(ty: &syn::Type) -> Option<&syn::Type> {
