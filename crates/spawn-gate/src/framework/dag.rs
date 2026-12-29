@@ -623,9 +623,13 @@ struct CacheInputHash {
 /// deterministic DoS bound; pipeline workspaces are source trees).
 const CACHE_WALK_MAX_ENTRIES: usize = 200_000;
 
+fn segment_targets_dir(seg: &str, dir_name: &str) -> bool {
+    seg == dir_name || (seg != "*" && seg != "**" && segment_glob(seg, dir_name))
+}
+
 /// Whether a cache-input pattern explicitly names a top-level skipped
-/// directory (`.git` or root `target`). Wildcard-only first segments (`*`/`**`)
-/// do not opt into walking `.git` or Cargo's root `target` directory.
+/// directory (such as root `target`). Wildcard-only first segments (`*`/`**`)
+/// do not opt into walking Cargo's root `target` directory.
 fn pattern_targets_root_dir(pattern: &str, dir_name: &str) -> bool {
     let Some(first) = pattern
         .split('/')
@@ -633,11 +637,22 @@ fn pattern_targets_root_dir(pattern: &str, dir_name: &str) -> bool {
     else {
         return false;
     };
-    first == dir_name || (first != "*" && first != "**" && segment_glob(first, dir_name))
+    segment_targets_dir(first, dir_name)
+}
+
+/// Whether any path segment of a cache-input pattern explicitly names a
+/// directory skipped at every depth (such as `.git` in `crates/a/.git/**`).
+fn pattern_targets_any_segment(pattern: &str, dir_name: &str) -> bool {
+    pattern
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .any(|seg| segment_targets_dir(seg, dir_name))
 }
 
 fn patterns_need_git_or_root_target(patterns: &[String]) -> (bool, bool) {
-    let need_git = patterns.iter().any(|p| pattern_targets_root_dir(p, ".git"));
+    let need_git = patterns
+        .iter()
+        .any(|p| pattern_targets_any_segment(p, ".git"));
     let need_root_target = patterns
         .iter()
         .any(|p| pattern_targets_root_dir(p, "target"));
@@ -708,14 +723,23 @@ fn collect_workspace_files(root: &Path) -> Result<Vec<String>, String> {
     collect_workspace_files_with_options(root, false, false)
 }
 
+type CachedWorkspaceFileList = Result<Arc<[String]>, String>;
+
+/// Mutable workspace file list + file digest cache state invalidated whenever
+/// a stage with workspace access executes.
+#[derive(Default)]
+struct WorkspaceFileCacheState {
+    file_lists: HashMap<(bool, bool), CachedWorkspaceFileList>,
+    file_hashes: HashMap<String, String>,
+}
+
 /// Shared per-pipeline cache of canonicalized workspace root, enumerated
-/// workspace files, and per-file SHA-256 digests across stages.
+/// workspace files keyed independently by `(include_git, include_root_target)`,
+/// and per-file SHA-256 digests across stages.
 struct WorkspaceFileCache<'a> {
     workspace: &'a Path,
     canonical_root: OnceLock<Result<PathBuf, String>>,
-    pruned_files: OnceLock<Result<Vec<String>, String>>,
-    full_files: OnceLock<Result<Vec<String>, String>>,
-    file_hashes: Mutex<HashMap<String, String>>,
+    state: Mutex<WorkspaceFileCacheState>,
 }
 
 impl<'a> WorkspaceFileCache<'a> {
@@ -723,9 +747,14 @@ impl<'a> WorkspaceFileCache<'a> {
         Self {
             workspace,
             canonical_root: OnceLock::new(),
-            pruned_files: OnceLock::new(),
-            full_files: OnceLock::new(),
-            file_hashes: Mutex::new(HashMap::new()),
+            state: Mutex::new(WorkspaceFileCacheState::default()),
+        }
+    }
+
+    fn invalidate(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.file_lists.clear();
+            guard.file_hashes.clear();
         }
     }
 
@@ -740,35 +769,32 @@ impl<'a> WorkspaceFileCache<'a> {
             .map_err(Clone::clone)
     }
 
-    fn files_for(&self, patterns: &[String]) -> Result<&[String], String> {
+    fn files_for(&self, patterns: &[String]) -> Result<Arc<[String]>, String> {
         let root_canon = self.root_canon()?;
-        let (need_git, need_root_target) = patterns_need_git_or_root_target(patterns);
-        let slot = if need_git || need_root_target {
-            &self.full_files
-        } else {
-            &self.pruned_files
-        };
-        slot.get_or_init(|| {
-            collect_workspace_files_with_options(
-                root_canon,
-                need_git || need_root_target,
-                need_git || need_root_target,
-            )
-        })
-        .as_deref()
-        .map_err(Clone::clone)
+        let key = patterns_need_git_or_root_target(patterns);
+        if let Ok(guard) = self.state.lock()
+            && let Some(cached) = guard.file_lists.get(&key)
+        {
+            return cached.clone();
+        }
+        let computed = collect_workspace_files_with_options(root_canon, key.0, key.1)
+            .map(Arc::<[String]>::from);
+        if let Ok(mut guard) = self.state.lock() {
+            guard.file_lists.insert(key, computed.clone());
+        }
+        computed
     }
 
     fn hash_file(&self, rel: &str) -> Result<String, String> {
-        if let Ok(guard) = self.file_hashes.lock()
-            && let Some(cached) = guard.get(rel)
+        if let Ok(guard) = self.state.lock()
+            && let Some(cached) = guard.file_hashes.get(rel)
         {
             return Ok(cached.clone());
         }
         let root_canon = self.root_canon()?;
         let digest = sha256_confined_rel(root_canon, rel)?;
-        if let Ok(mut guard) = self.file_hashes.lock() {
-            guard.insert(rel.to_string(), digest.clone());
+        if let Ok(mut guard) = self.state.lock() {
+            guard.file_hashes.insert(rel.to_string(), digest.clone());
         }
         Ok(digest)
     }
@@ -778,7 +804,7 @@ impl<'a> WorkspaceFileCache<'a> {
         let mut expanded = Vec::with_capacity(patterns.len());
         for pattern in patterns {
             let mut matches = Vec::new();
-            for rel in all_files {
+            for rel in all_files.iter() {
                 if glob_match(pattern, rel) {
                     let sha256 = self.hash_file(rel)?;
                     matches.push(CacheMatchedFile {
@@ -1619,6 +1645,12 @@ fn run_stage(
         }
     }
 
+    // Any non-builtin stage executes with workspace access and may create,
+    // modify, or delete files read by downstream stages' `cache_inputs`.
+    if launch.is_some() {
+        ctx.file_cache.invalidate();
+    }
+
     let last = results.last();
     let duration_ms: u64 = results.iter().map(|r| r.duration_ms).sum();
     let timed_out = results.iter().any(|r| r.timed_out);
@@ -2059,8 +2091,15 @@ pub fn run_pipeline_with_trusted_quorum_owners(
                     joined.push((id, record));
                 }
             });
+            let mut parallel_mutated_workspace = false;
             for (id, record) in joined {
+                if record.attempts.iter().any(|attempt| attempt.guest_launched) {
+                    parallel_mutated_workspace = true;
+                }
                 records.insert(id, record);
+            }
+            if parallel_mutated_workspace {
+                ctx.file_cache.invalidate();
             }
         }
     }
@@ -3167,6 +3206,202 @@ mod audit47_dag_tests {
         // Unicode-scalar `?` matching works without heap allocation.
         assert!(segment_glob("a?c", "a中c"));
         assert!(!segment_glob("a?c", "a中x"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit150_p1_4_workspace_file_cache_invalidates_after_workspace_mutating_stage() {
+        struct MutatingExecutor {
+            payload: &'static str,
+        }
+
+        impl StageExecutor for MutatingExecutor {
+            fn execute(
+                &self,
+                request: &StageExecRequest,
+            ) -> Result<StageExecResult, super::super::plugin::StageExecError> {
+                if request.argv.first().map(String::as_str) == Some("write-artifact") {
+                    let generated = request.work_dir.join("generated");
+                    fs::create_dir_all(&generated).unwrap();
+                    fs::write(generated.join("out.txt"), self.payload).unwrap();
+                }
+                Ok(StageExecResult {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    timed_out: false,
+                    duration_ms: 1,
+                    truncated: false,
+                    host_fault: false,
+                })
+            }
+        }
+
+        let make_ir = |s1_cmd: &str| {
+            let json = format!(
+                r#"{{
+                  "schema_version": 1, "name": "cache-invalidate", "version": 1,
+                  "trust_floor": {{"protected_paths": [], "min_sandbox": "none",
+                    "require_static_audit": false, "forbid_empty_tests": false, "max_timeout_s": 3600}},
+                  "plugins": [], "policies": {{}},
+                  "stages": [
+                    {{"id": "s1", "kind": "build", "depends_on": [], "when_changed": [],
+                     "sandbox": "none", "timeout_s": 30, "concurrency": "serial",
+                     "cache_inputs": ["src/**"], "env": {{}},
+                     "action": {{"kind": "command", "argv": ["{s1_cmd}"]}}, "policy": []}},
+                    {{"id": "s2", "kind": "build", "depends_on": ["s1"], "when_changed": [],
+                     "sandbox": "none", "timeout_s": 30, "concurrency": "serial",
+                     "cache_inputs": ["generated/**"], "env": {{}},
+                     "action": {{"kind": "command", "argv": ["consume-artifact"]}}, "policy": []}}
+                  ],
+                  "topo_order": ["s1", "s2"]
+                }}"#
+            );
+            crate::framework::ir::parse_pipeline_ir(&json).expect("valid IR")
+        };
+
+        let dir = audit47_tmp("p1-4-cache-invalidate");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/a.rs"), b"pub fn a() {}\n").unwrap();
+
+        let ir = make_ir("write-artifact");
+        let floor = EffectiveTrustFloor {
+            protected_paths: vec![],
+            protected_path_sources: BTreeSet::new(),
+            min_sandbox: SandboxLevel::None,
+            require_static_audit: false,
+            forbid_empty_tests: false,
+            max_timeout_s: 3600,
+        };
+        let registry = PluginRegistry::empty();
+        let baseline = BTreeMap::new();
+
+        // Run 1: stage 1 creates `generated/out.txt` with "v1"; stage 2 must
+        // observe it (after cache invalidation) in its cache_key.
+        let out_v1 = run_pipeline(
+            &ir,
+            &floor,
+            &registry,
+            &MutatingExecutor { payload: "v1" },
+            &[],
+            true,
+            &baseline,
+            &dir,
+        );
+        let key_v1 = out_v1
+            .stages
+            .iter()
+            .find(|s| s.id == "s2")
+            .unwrap()
+            .cache_key
+            .clone();
+
+        // Run 2: stage 1 overwrites `generated/out.txt` with "v2"; stage 2's
+        // cache_key must change to reflect the mutated file.
+        let out_v2 = run_pipeline(
+            &ir,
+            &floor,
+            &registry,
+            &MutatingExecutor { payload: "v2" },
+            &[],
+            true,
+            &baseline,
+            &dir,
+        );
+        let key_v2 = out_v2
+            .stages
+            .iter()
+            .find(|s| s.id == "s2")
+            .unwrap()
+            .cache_key
+            .clone();
+
+        // Run 3: fresh workspace where `s1` does NOT create `generated/out.txt`.
+        let dir_empty = audit47_tmp("p1-4-cache-empty");
+        fs::create_dir_all(dir_empty.join("src")).unwrap();
+        fs::write(dir_empty.join("src/a.rs"), b"pub fn a() {}\n").unwrap();
+        let ir_noop = make_ir("noop");
+        let out_empty = run_pipeline(
+            &ir_noop,
+            &floor,
+            &registry,
+            &MutatingExecutor { payload: "unused" },
+            &[],
+            true,
+            &baseline,
+            &dir_empty,
+        );
+        let key_empty = out_empty
+            .stages
+            .iter()
+            .find(|s| s.id == "s2")
+            .unwrap()
+            .cache_key
+            .clone();
+
+        assert_ne!(
+            key_v1, key_empty,
+            "stage 2 cache_key must reflect newly created file from stage 1"
+        );
+        assert_ne!(
+            key_v1, key_v2,
+            "stage 2 cache_key must reflect modified file from stage 1"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir_empty);
+    }
+
+    #[test]
+    fn audit150_p2_4_independent_git_and_root_target_cache_and_nested_git() {
+        assert_eq!(
+            patterns_need_git_or_root_target(&["target/**".to_string()]),
+            (false, true)
+        );
+        assert_eq!(
+            patterns_need_git_or_root_target(&["crates/a/.git/**".to_string()]),
+            (true, false)
+        );
+        assert_eq!(
+            patterns_need_git_or_root_target(&["src/**".to_string()]),
+            (false, false)
+        );
+
+        let dir = audit47_tmp("p2-4-independent-cache");
+        fs::create_dir_all(dir.join(".git/objects")).unwrap();
+        fs::write(dir.join(".git/objects/obj"), b"root-git").unwrap();
+        fs::create_dir_all(dir.join("target/debug")).unwrap();
+        fs::write(dir.join("target/debug/out.rs"), b"root-target").unwrap();
+        fs::create_dir_all(dir.join("crates/a/.git")).unwrap();
+        fs::write(dir.join("crates/a/.git/HEAD"), b"ref: refs/heads/main\n").unwrap();
+
+        let cache = WorkspaceFileCache::new(&dir);
+
+        // `target/**` enumerates root `target/` WITHOUT enumerating `.git/`.
+        let target_files = cache
+            .files_for(&["target/**".to_string()])
+            .expect("target files");
+        assert!(target_files.iter().any(|p| p == "target/debug/out.rs"));
+        assert!(
+            !target_files.iter().any(|p| p.contains(".git")),
+            "target/** must not force .git enumeration: {target_files:?}"
+        );
+
+        // `crates/a/.git/**` enumerates nested `.git/` WITHOUT enumerating root `target/`.
+        let nested_git_files = cache
+            .files_for(&["crates/a/.git/**".to_string()])
+            .expect("nested git files");
+        assert!(nested_git_files.iter().any(|p| p == "crates/a/.git/HEAD"));
+        assert!(
+            !nested_git_files.iter().any(|p| p.starts_with("target/")),
+            "crates/a/.git/** must not force root target enumeration: {nested_git_files:?}"
+        );
+        let expanded = cache
+            .expand_cache_inputs(&["crates/a/.git/**".to_string()])
+            .expect("expand nested .git");
+        assert_eq!(expanded[0].matches.len(), 1);
+        assert_eq!(expanded[0].matches[0].path, "crates/a/.git/HEAD");
 
         let _ = fs::remove_dir_all(&dir);
     }

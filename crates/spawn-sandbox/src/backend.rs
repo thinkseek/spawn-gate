@@ -616,9 +616,7 @@ if close_candidates is None:
             soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
         except (ImportError, OSError, ValueError):
             spawn_fd_fail()
-        if soft == resource.RLIM_INFINITY or soft <= 0:
-            soft = 1048576
-        if soft <= 2:
+        if soft == resource.RLIM_INFINITY or soft <= 2:
             spawn_fd_fail()
         spawn_max = soft
         for fd in range(3, spawn_max):
@@ -5069,5 +5067,50 @@ os.execvp(sys.argv[2], sys.argv[2:])
             .expect("inherited fd selects trampoline");
         assert_ne!(token_one, token_two, "tokens must be fresh per launch");
         drop(inherited);
+    }
+
+    #[test]
+    fn audit150_p2_3_python_trampoline_fails_closed_on_rlim_infinity() {
+        const TOKEN: &str = "fedcba9876543210fedcba9876543210";
+
+        assert!(
+            !PYTHON_TRAMPOLINE_SCRIPT.contains("1048576"),
+            "Python trampoline must not clamp RLIM_INFINITY to 1048576"
+        );
+        let python = [Path::new("/usr/bin/python3"), Path::new("/bin/python3")]
+            .into_iter()
+            .find(|p| p.is_file())
+            .expect("python3 required for trampoline unit test");
+
+        // Force the fallback path (no /proc/self/fd, no /dev/fd, close_range
+        // unavailable) and simulate RLIM_INFINITY and soft <= 0.
+        for (label, rlimit_expr) in [
+            (
+                "rlim_infinity",
+                "(resource.RLIM_INFINITY, resource.RLIM_INFINITY)",
+            ),
+            ("soft_zero", "(0, 0)"),
+        ] {
+            let patched = PYTHON_TRAMPOLINE_SCRIPT
+                .replace("/proc/self/fd", "/nonexistent-audit150/proc/self/fd")
+                .replace("/dev/fd", "/nonexistent-audit150/dev/fd")
+                .replace("sys.platform.startswith(\"linux\")", "False")
+                .replace("resource.getrlimit(resource.RLIMIT_NOFILE)", rlimit_expr);
+            let output = std::process::Command::new(python)
+                .args(["-I", "-S", "-c", &patched, "", "0", "0", "/bin/true", TOKEN])
+                .output()
+                .expect("spawn python3 trampoline test");
+            assert_eq!(
+                output.status.code(),
+                Some(126),
+                "{label}: expected fail-closed exit 126, stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains(&format!("SPAWN_TRAMPOLINE_FD_ERR={TOKEN}:no_fd_source")),
+                "{label}: expected no_fd_source sentinel, got: {stderr}"
+            );
+        }
     }
 }

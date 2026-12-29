@@ -695,9 +695,10 @@ impl AbViolation {
 /// execute candidate-controlled commands during verify/diff/worktree setup.
 /// `core.fsmonitor=false` disables the fsmonitor hook, `core.hooksPath=/dev/null`
 /// disables hooks (including `post-checkout` fired by `git worktree add`),
-/// `core.sshCommand=false` neutralizes any configured ssh command, and
-/// `core.pager=cat` disables pagers.
-const GIT_HARDENING_CONFIG_ARGS: [&str; 8] = [
+/// `core.sshCommand=false` neutralizes any configured ssh command,
+/// `core.pager=cat` disables pagers, and `core.attributesFile=/dev/null`
+/// disables global attributes files.
+const GIT_HARDENING_CONFIG_ARGS: [&str; 10] = [
     "-c",
     "core.fsmonitor=false",
     "-c",
@@ -706,6 +707,8 @@ const GIT_HARDENING_CONFIG_ARGS: [&str; 8] = [
     "core.sshCommand=false",
     "-c",
     "core.pager=cat",
+    "-c",
+    "core.attributesFile=/dev/null",
 ];
 
 /// Locate the git subcommand within `args`, skipping global option/value
@@ -725,16 +728,26 @@ fn git_subcommand_index(args: &[&str]) -> usize {
 /// Build a `git` command in `workspace` with every inherited `GIT_*`
 /// environment variable scrubbed and hardened configuration prepended. An
 /// operator/candidate `GIT_DIR`, work tree, index file, attributes source,
-/// config injection, hook, fsmonitor, ssh command, or external diff/textconv
-/// hook could redirect diffs, execute code, or hide production LOC. Explicit
-/// variables required by a call (for example `GIT_ATTR_SOURCE` anchored to the
-/// merge base) are set by the caller AFTER this helper returns.
+/// config injection (`core.worktree`, `core.bare`, hooks, fsmonitor, ssh,
+/// external diff/textconv) could redirect diffs, execute code, or hide
+/// production LOC. Explicit `--work-tree <workspace>` overrides any untrusted
+/// `.git/config` `core.worktree` or `core.bare` setting for all non-init/clone
+/// subcommands. Explicit variables required by a call (for example
+/// `GIT_ATTR_SOURCE` anchored to the merge base) are set by the caller AFTER
+/// this helper returns.
 pub(crate) fn git_command(workspace: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("git");
     command.current_dir(workspace);
     command.args(GIT_HARDENING_CONFIG_ARGS);
     let subcommand_index = git_subcommand_index(args);
-    if args.get(subcommand_index).copied() == Some("diff") {
+    let subcommand = args.get(subcommand_index).copied();
+    let has_explicit_work_tree = args[..subcommand_index]
+        .iter()
+        .any(|arg| *arg == "--work-tree" || arg.starts_with("--work-tree="));
+    if !has_explicit_work_tree && !matches!(subcommand, Some("init" | "clone")) {
+        command.arg("--work-tree").arg(workspace);
+    }
+    if subcommand == Some("diff") {
         // Never run an external diff driver or textconv helper configured by
         // the candidate repository.
         command.args(&args[..=subcommand_index]);
@@ -748,8 +761,33 @@ pub(crate) fn git_command(workspace: &Path, args: &[&str]) -> Command {
             command.env_remove(&key);
         }
     }
-    command.env("GIT_PAGER", "cat").env("PAGER", "cat");
     command
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_PAGER", "cat")
+        .env("PAGER", "cat");
+    command
+}
+
+/// Fail closed when `workspace` is a git worktree and the repository index
+/// marks any tracked entry `skip-worktree` (`S`) or assume-unchanged. Non-git
+/// directories (and non-repository scratch trees containing an empty `.git`
+/// directory) return `Ok(())` without spawning `git` on the common non-git
+/// path.
+pub fn reject_hidden_index_flags_if_git_worktree(workspace: &Path) -> Result<(), String> {
+    let abs = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let has_git_ancestor = abs
+        .ancestors()
+        .any(|dir| fs::symlink_metadata(dir.join(".git")).is_ok());
+    if !has_git_ancestor {
+        return Ok(());
+    }
+    let Ok(out) = git_raw_output(workspace, &["rev-parse", "--is-inside-work-tree"]) else {
+        return Ok(());
+    };
+    if out.status.success() && out.stdout.trim_ascii() == b"true" {
+        return reject_hidden_index_flags(workspace);
+    }
+    Ok(())
 }
 
 /// Fail closed when the repository index marks any tracked entry
@@ -1836,16 +1874,26 @@ fn for_each_comment_payload(trimmed: &str, mut visit: impl FnMut(&str)) {
             break;
         }
         let slice = &line[next_start..next_end];
-        let pure_line_comment = slice.starts_with("//");
         let pure_block_comment =
             slice.starts_with("/*") && block_ends.get(&next_start).copied() == Some(next_end);
-        if pure_line_comment || pure_block_comment {
-            if layers <= MAX_PEEL_LAYERS {
-                visit(slice);
-                last_unvisited = None;
-            } else {
+        if layers > MAX_PEEL_LAYERS {
+            // Past the peel cap, keep advancing pointers in O(1) per iteration
+            // without running O(L) `compact_similarity_code` inside the loop;
+            // stop before stripping an unanchored `/* ... */ code` prefix so
+            // the single final `compact_similarity_code` sees the full slice.
+            if slice.starts_with("/*") && !pure_block_comment {
                 last_unvisited = Some(slice);
+                break;
             }
+            last_unvisited = Some(slice);
+            start = next_start;
+            end = next_end;
+            continue;
+        }
+        let pure_line_comment = slice.starts_with("//");
+        if pure_line_comment || pure_block_comment {
+            visit(slice);
+            last_unvisited = None;
             start = next_start;
             end = next_end;
             continue;
@@ -1854,17 +1902,17 @@ fn for_each_comment_payload(trimmed: &str, mut visit: impl FnMut(&str)) {
             visit(&code);
             return;
         }
-        if layers <= MAX_PEEL_LAYERS {
-            visit(slice);
-            last_unvisited = None;
-        } else {
-            last_unvisited = Some(slice);
-        }
+        visit(slice);
+        last_unvisited = None;
         start = next_start;
         end = next_end;
     }
     if let Some(innermost) = last_unvisited {
-        visit(innermost);
+        if let Some(code) = compact_similarity_code(innermost) {
+            visit(&code);
+        } else {
+            visit(innermost);
+        }
     }
 }
 
@@ -2701,10 +2749,72 @@ pub(crate) fn compute_diff_stats_with_untracked(
     })
 }
 
-/// Inspect `<git_base>..HEAD` in a single `git log -z` call, returning both
-/// commit subjects and (when `check_hygiene` is true) commit-hygiene
-/// violations instead of forking `git rev-list` plus one `git log -1` per
-/// commit.
+/// Extract the display name from a raw git `author ` or `committer ` header
+/// value (`<name> <<email>> <timestamp> <tz>`).
+fn parse_raw_commit_ident_name(value: &[u8]) -> String {
+    let name_bytes = value
+        .iter()
+        .rposition(|&byte| byte == b'<')
+        .map_or(value, |pos| &value[..pos]);
+    String::from_utf8_lossy(name_bytes).trim().to_string()
+}
+
+/// Strip ASCII control bytes (`< 0x20` or `0x7f`) so injected control bytes
+/// such as `\x1f` or `\0` cannot split or mask a forbidden identity or subject.
+fn strip_ascii_controls(text: &str) -> String {
+    text.chars()
+        .filter(|&ch| !((ch as u32) < 0x20 || ch == '\u{7f}'))
+        .collect()
+}
+
+/// Parse one raw git commit object payload into `(author, committer, subject,
+/// has_forbidden_trailer)`. Splits strictly at the first `\n\n` header/body
+/// boundary and scans the entire raw body bytes (including any bytes after
+/// embedded NUL bytes) without relying on any delimiter-formatted `git log`
+/// template.
+fn parse_raw_commit_object(raw: &[u8]) -> (String, String, String, bool) {
+    let (headers, body) = raw
+        .windows(2)
+        .position(|pair| pair == b"\n\n")
+        .map_or((raw, &[][..]), |pos| (&raw[..pos], &raw[pos + 2..]));
+
+    let mut author = String::new();
+    let mut committer = String::new();
+    for line in headers.split(|&byte| byte == b'\n') {
+        if let Some(rest) = line.strip_prefix(b"author ") {
+            author = parse_raw_commit_ident_name(rest);
+        } else if let Some(rest) = line.strip_prefix(b"committer ") {
+            committer = parse_raw_commit_ident_name(rest);
+        }
+    }
+
+    let first_line = body.split(|&byte| byte == b'\n').next().unwrap_or_default();
+    let subject = strip_ascii_controls(&String::from_utf8_lossy(first_line))
+        .trim()
+        .to_string();
+
+    let has_trailer = body.split(|&byte| byte == b'\n').any(|line| {
+        line.split(|&byte| byte == 0).any(|segment| {
+            let trimmed = String::from_utf8_lossy(segment);
+            let cleaned = trimmed.trim_start_matches(|ch: char| {
+                ch.is_whitespace() || (ch as u32) < 0x20 || ch == '\u{7f}'
+            });
+            cleaned.len() >= "co-authored-by:".len()
+                && cleaned
+                    .get(.."co-authored-by:".len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("co-authored-by:"))
+        })
+    });
+
+    (author, committer, subject, has_trailer)
+}
+
+/// Inspect `<git_base>..HEAD` via `git rev-list` plus a single length-prefixed
+/// `git cat-file --batch` pass over the raw binary commit objects, returning
+/// both commit subjects and (when `check_hygiene` is true) commit-hygiene
+/// violations. Length-prefixed binary object parsing prevents `\x1f` field
+/// shifting and embedded-NUL truncation of trailers.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn inspect_commits(
     workspace: &Path,
     git_base: &str,
@@ -2712,37 +2822,123 @@ pub(crate) fn inspect_commits(
 ) -> Result<(Vec<String>, Vec<AbViolation>), String> {
     validate_git_ref(git_base)?;
     let range = format!("{git_base}..HEAD");
-    let raw = git_raw_output(
-        workspace,
-        &["log", "-z", "--format=%H%x1f%an%x1f%cn%x1f%s%x1f%B", &range],
-    )?;
-    if !raw.status.success() {
+    let rev_list = git_raw_output(workspace, &["rev-list", &range])?;
+    if !rev_list.status.success() {
         return Err(format!(
-            "git log {range} failed: {}",
-            String::from_utf8_lossy(&raw.stderr).trim()
+            "git rev-list {range} failed: {}",
+            String::from_utf8_lossy(&rev_list.stderr).trim()
         ));
     }
+    let shas: Vec<String> = String::from_utf8_lossy(&rev_list.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    if shas.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let mut child = git_command(workspace, &["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("spawn git cat-file --batch for commits: {err}"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "git cat-file --batch stdin unavailable".to_string())?;
+    let writer_shas = shas.clone();
+    let writer = std::thread::spawn(move || -> Result<(), String> {
+        for sha in writer_shas {
+            stdin
+                .write_all(sha.as_bytes())
+                .and_then(|()| stdin.write_all(b"\n"))
+                .map_err(|err| format!("write git cat-file --batch stdin: {err}"))?;
+        }
+        Ok(())
+    });
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "git cat-file --batch stdout unavailable".to_string())?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "git cat-file --batch stderr unavailable".to_string())?;
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        buf
+    });
+
+    let mut reader = std::io::BufReader::new(stdout);
     let mut subjects = Vec::new();
     let mut violations = Vec::new();
-    for record in raw.stdout.split(|&byte| byte == 0) {
-        if record.is_empty() {
-            continue;
+    let mut read_error: Option<String> = None;
+
+    for sha in &shas {
+        let mut header = String::new();
+        let read = reader
+            .read_line(&mut header)
+            .map_err(|err| format!("read git cat-file --batch commit header: {err}"))?;
+        if read == 0 {
+            read_error =
+                Some("git cat-file --batch ended unexpectedly reading commits".to_string());
+            break;
         }
-        let text = String::from_utf8_lossy(record);
-        let mut fields = text.split('\u{1f}');
-        let sha = fields.next().unwrap_or("").trim();
-        let author = fields.next().unwrap_or("").trim();
-        let committer = fields.next().unwrap_or("").trim();
-        let subject = fields.next().unwrap_or("").trim();
+        let header = header.trim_end_matches(['\n', '\r']);
+        let mut fields = header.split_whitespace();
+        let got_oid = fields.next().unwrap_or("");
+        let kind = fields.next().unwrap_or("");
+        let size_text = fields.next().unwrap_or("");
+        let Ok(size) = size_text.parse::<u64>() else {
+            read_error = Some(format!(
+                "unexpected git cat-file --batch commit header `{header}`"
+            ));
+            break;
+        };
+        if got_oid != sha || kind != "commit" {
+            read_error = Some(format!(
+                "unexpected git cat-file --batch commit entry `{header}` (expected commit `{sha}`)"
+            ));
+            let _ = drain_batch_record(&mut reader, size);
+            break;
+        }
+        if size > MAX_SCANNED_FILE_BYTES {
+            read_error = Some(format!(
+                "commit `{sha}` exceeds maximum commit object size ({size} bytes)"
+            ));
+            let _ = drain_batch_record(&mut reader, size);
+            break;
+        }
+        let size_usize = usize::try_from(size).unwrap_or(0);
+        let mut raw = vec![0u8; size_usize];
+        if let Err(err) = reader.read_exact(&mut raw) {
+            read_error = Some(format!("read commit `{sha}` payload: {err}"));
+            break;
+        }
+        let mut newline = [0u8; 1];
+        if let Err(err) = reader.read_exact(&mut newline) {
+            read_error = Some(format!("read commit `{sha}` separator: {err}"));
+            break;
+        }
+
+        let (author, committer, subject, has_trailer) = parse_raw_commit_object(&raw);
         if !subject.is_empty() {
-            subjects.push(subject.to_string());
+            subjects.push(subject);
         }
         if !check_hygiene {
             continue;
         }
-        let body = fields.collect::<Vec<_>>().join("\u{1f}");
-        let identity = format!("{author} {committer}").to_lowercase();
-        if identity.contains("bytedance user") {
+        let normalized_identity = format!(
+            "{} {}",
+            strip_ascii_controls(&author),
+            strip_ascii_controls(&committer)
+        )
+        .to_lowercase();
+        if normalized_identity.contains("bytedance user") {
             violations.push(AbViolation::new(
                 "contract_hygiene",
                 "commit-identity",
@@ -2751,11 +2947,6 @@ pub(crate) fn inspect_commits(
                 Some(sha.chars().take(12).collect()),
             ));
         }
-        let has_trailer = body.lines().any(|line| {
-            line.trim_start()
-                .to_ascii_lowercase()
-                .starts_with("co-authored-by:")
-        });
         if has_trailer {
             violations.push(AbViolation::new(
                 "contract_hygiene",
@@ -2766,6 +2957,25 @@ pub(crate) fn inspect_commits(
             ));
         }
     }
+
+    drop(reader);
+    let status = child
+        .wait()
+        .map_err(|err| format!("wait git cat-file --batch for commits: {err}"))?;
+    let writer_result = writer
+        .join()
+        .map_err(|_| "git cat-file --batch commit writer panicked".to_string())?;
+    let stderr_bytes = stderr_reader.join().unwrap_or_default();
+    if let Some(err) = read_error {
+        return Err(err);
+    }
+    if !status.success() {
+        return Err(format!(
+            "git cat-file --batch for commits failed ({status}): {}",
+            String::from_utf8_lossy(&stderr_bytes).trim()
+        ));
+    }
+    writer_result?;
     Ok((subjects, violations))
 }
 
@@ -3040,6 +3250,301 @@ struct WorktreeGuard {
     worktree: PathBuf,
 }
 
+/// Validate a tree-entry relative path before materializing it inside an
+/// isolated base worktree: must be non-empty, relative, free of NUL, `.`,
+/// `..`, and `.git` components so it can never escape the worktree or clobber
+/// `<worktree>/.git`.
+fn validate_worktree_entry_path(rel: &str) -> Result<PathBuf, String> {
+    if rel.is_empty() || rel.starts_with('/') || rel.contains('\0') {
+        return Err(format!("unsafe tree entry path `{rel}`"));
+    }
+    let mut out = PathBuf::new();
+    for component in rel.split('/') {
+        if component.is_empty()
+            || component == "."
+            || component == ".."
+            || component.eq_ignore_ascii_case(".git")
+        {
+            return Err(format!(
+                "unsafe tree entry path `{rel}` (disallowed component `{component}`)"
+            ));
+        }
+        out.push(component);
+    }
+    Ok(out)
+}
+
+/// Create parent directories under `worktree` while verifying no intermediate
+/// ancestor is a symlink.
+fn create_confined_parent_dirs(worktree: &Path, rel: &Path) -> Result<(), String> {
+    let Some(parent) = rel.parent() else {
+        return Ok(());
+    };
+    let mut cur = worktree.to_path_buf();
+    for comp in parent.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "refusing to materialize through non-directory ancestor `{}`",
+                    cur.display()
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&cur)
+                    .map_err(|e| format!("create worktree directory `{}`: {e}", cur.display()))?;
+            }
+            Err(err) => {
+                return Err(format!("stat worktree ancestor `{}`: {err}", cur.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Materialize the exact tree of `pinned_ref` into `worktree` using low-level
+/// git plumbing (`ls-tree -r -z` + `cat-file --batch`) without ever running
+/// `.gitattributes` smudge or process filters.
+#[allow(clippy::too_many_lines)]
+fn materialize_tree_filter_free(
+    workspace: &Path,
+    pinned_ref: &str,
+    worktree: &Path,
+) -> Result<(), String> {
+    let tree = git_raw_output(workspace, &["ls-tree", "-r", "-z", pinned_ref])?;
+    if !tree.status.success() {
+        return Err(format!(
+            "git ls-tree -r -z {pinned_ref} failed: {}",
+            String::from_utf8_lossy(&tree.stderr).trim()
+        ));
+    }
+    let mut blobs: Vec<(String, String, PathBuf)> = Vec::new();
+    for record in tree.stdout.split(|&byte| byte == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let Some(tab_pos) = record.iter().position(|&byte| byte == b'\t') else {
+            return Err("malformed git ls-tree -r -z record (missing tab)".to_string());
+        };
+        let meta = std::str::from_utf8(&record[..tab_pos])
+            .map_err(|err| format!("non-UTF-8 git ls-tree metadata: {err}"))?;
+        let rel = decode_git_utf8_path(&record[tab_pos + 1..], "git ls-tree")?;
+        let rel_path = validate_worktree_entry_path(&rel)?;
+        let mut fields = meta.split_whitespace();
+        let Some(mode) = fields.next() else {
+            return Err(format!("missing mode in git ls-tree record `{meta}`"));
+        };
+        let Some(kind) = fields.next() else {
+            return Err(format!("missing type in git ls-tree record `{meta}`"));
+        };
+        let Some(oid) = fields.next() else {
+            return Err(format!("missing oid in git ls-tree record `{meta}`"));
+        };
+        if kind == "commit" && mode == "160000" {
+            // Submodule gitlink: create an empty placeholder directory without
+            // checking out external repositories or invoking filters.
+            create_confined_parent_dirs(worktree, &rel_path)?;
+            let dest = worktree.join(&rel_path);
+            fs::create_dir(&dest).map_err(|err| {
+                format!("create submodule placeholder `{}`: {err}", dest.display())
+            })?;
+            continue;
+        }
+        if kind != "blob" {
+            continue;
+        }
+        blobs.push((mode.to_string(), oid.to_string(), rel_path));
+    }
+    if blobs.is_empty() {
+        return Ok(());
+    }
+
+    let mut child = git_command(workspace, &["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("spawn git cat-file --batch for worktree: {err}"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "git cat-file --batch stdin unavailable".to_string())?;
+    let writer_oids: Vec<String> = blobs.iter().map(|(_, oid, _)| oid.clone()).collect();
+    let writer = std::thread::spawn(move || -> Result<(), String> {
+        for oid in writer_oids {
+            stdin
+                .write_all(oid.as_bytes())
+                .and_then(|()| stdin.write_all(b"\n"))
+                .map_err(|err| format!("write git cat-file --batch stdin: {err}"))?;
+        }
+        Ok(())
+    });
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "git cat-file --batch stdout unavailable".to_string())?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "git cat-file --batch stderr unavailable".to_string())?;
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        buf
+    });
+
+    let mut reader = std::io::BufReader::new(stdout);
+    let mut scratch = [0u8; 8192];
+    let mut read_error: Option<String> = None;
+
+    for (mode, oid, rel_path) in &blobs {
+        let mut header = String::new();
+        let read = reader
+            .read_line(&mut header)
+            .map_err(|err| format!("read git cat-file --batch blob header: {err}"))?;
+        if read == 0 {
+            read_error = Some("git cat-file --batch ended unexpectedly".to_string());
+            break;
+        }
+        let header = header.trim_end_matches(['\n', '\r']);
+        let mut fields = header.split_whitespace();
+        let got_oid = fields.next().unwrap_or("");
+        let kind = fields.next().unwrap_or("");
+        let size_text = fields.next().unwrap_or("");
+        let Ok(size) = size_text.parse::<u64>() else {
+            read_error = Some(format!("unexpected git cat-file --batch header `{header}`"));
+            break;
+        };
+        if got_oid != oid || kind != "blob" {
+            read_error = Some(format!(
+                "unexpected git cat-file --batch entry `{header}` (expected blob `{oid}`)"
+            ));
+            let _ = drain_batch_record(&mut reader, size);
+            break;
+        }
+        if let Err(err) = create_confined_parent_dirs(worktree, rel_path) {
+            read_error = Some(err);
+            let _ = drain_batch_record(&mut reader, size);
+            break;
+        }
+        let dest = worktree.join(rel_path);
+        if mode == "120000" {
+            const MAX_SYMLINK_TARGET_BYTES: u64 = 65_536;
+            if size > MAX_SYMLINK_TARGET_BYTES {
+                read_error = Some(format!(
+                    "symlink `{}` target exceeds {MAX_SYMLINK_TARGET_BYTES} bytes",
+                    rel_path.display()
+                ));
+                let _ = drain_batch_record(&mut reader, size);
+                break;
+            }
+            let size_usize = usize::try_from(size).unwrap_or(0);
+            let mut target_bytes = vec![0u8; size_usize];
+            if let Err(err) = reader.read_exact(&mut target_bytes) {
+                read_error = Some(format!(
+                    "read symlink target for `{}`: {err}",
+                    rel_path.display()
+                ));
+                break;
+            }
+            let mut newline = [0u8; 1];
+            if let Err(err) = reader.read_exact(&mut newline) {
+                read_error = Some(format!("read git cat-file --batch separator: {err}"));
+                break;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                let target = std::ffi::OsStr::from_bytes(&target_bytes);
+                if let Err(err) = std::os::unix::fs::symlink(target, &dest) {
+                    read_error = Some(format!("create symlink `{}`: {err}", dest.display()));
+                    break;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if let Err(err) = fs::write(&dest, &target_bytes) {
+                    read_error = Some(format!(
+                        "write symlink placeholder `{}`: {err}",
+                        dest.display()
+                    ));
+                    break;
+                }
+            }
+            continue;
+        }
+
+        let mut file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+        {
+            Ok(file) => file,
+            Err(err) => {
+                read_error = Some(format!("create worktree file `{}`: {err}", dest.display()));
+                let _ = drain_batch_record(&mut reader, size);
+                break;
+            }
+        };
+        let mut remaining = size;
+        while remaining > 0 {
+            let want = usize::try_from(remaining.min(scratch.len() as u64)).unwrap_or(0);
+            if let Err(err) = reader.read_exact(&mut scratch[..want]) {
+                read_error = Some(format!(
+                    "read blob bytes for `{}`: {err}",
+                    rel_path.display()
+                ));
+                break;
+            }
+            if let Err(err) = file.write_all(&scratch[..want]) {
+                read_error = Some(format!("write worktree file `{}`: {err}", dest.display()));
+                break;
+            }
+            remaining -= u64::try_from(want).unwrap_or(0);
+        }
+        if read_error.is_some() {
+            break;
+        }
+        let mut newline = [0u8; 1];
+        if let Err(err) = reader.read_exact(&mut newline) {
+            read_error = Some(format!("read git cat-file --batch separator: {err}"));
+            break;
+        }
+        #[cfg(unix)]
+        if mode == "100755" {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(err) = fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)) {
+                read_error = Some(format!(
+                    "set executable mode on `{}`: {err}",
+                    dest.display()
+                ));
+                break;
+            }
+        }
+    }
+
+    drop(reader);
+    let status = child
+        .wait()
+        .map_err(|err| format!("wait git cat-file --batch for worktree: {err}"))?;
+    let writer_result = writer
+        .join()
+        .map_err(|_| "git cat-file --batch worktree writer panicked".to_string())?;
+    let stderr_bytes = stderr_reader.join().unwrap_or_default();
+    if let Some(err) = read_error {
+        return Err(err);
+    }
+    if !status.success() {
+        return Err(format!(
+            "git cat-file --batch for worktree failed ({status}): {}",
+            String::from_utf8_lossy(&stderr_bytes).trim()
+        ));
+    }
+    writer_result?;
+    Ok(())
+}
+
 impl WorktreeGuard {
     fn create(workspace: &Path, base_ref: &str) -> Result<Self, String> {
         // Pin the base to its resolved SHA before creating the worktree so a
@@ -3069,6 +3574,7 @@ impl WorktreeGuard {
             &[
                 "worktree",
                 "add",
+                "--no-checkout",
                 "--detach",
                 &worktree.display().to_string(),
                 &pinned_ref,
@@ -3081,11 +3587,13 @@ impl WorktreeGuard {
                 out.stderr.trim()
             ));
         }
-        Ok(Self {
+        let guard = Self {
             workspace: workspace.to_path_buf(),
             parent,
             worktree,
-        })
+        };
+        materialize_tree_filter_free(workspace, &pinned_ref, &guard.worktree)?;
+        Ok(guard)
     }
 
     fn path(&self) -> &Path {
@@ -5164,5 +5672,217 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit150_p0_1_core_worktree_and_core_bare_cannot_hide_edits() {
+        let dir = audit130_tmp("p0-1-core-worktree");
+        let clean = audit130_tmp("p0-1-clean-worktree");
+        audit130_init_repo(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(clean.join("src")).unwrap();
+        fs::write(dir.join("src/lib.rs"), "pub fn base() {}\n").unwrap();
+        fs::write(clean.join("src/lib.rs"), "pub fn base() {}\n").unwrap();
+        audit130_git(&dir, &["add", "-A"]);
+        audit130_git(&dir, &["commit", "-q", "-m", "base"]);
+
+        // Make unstaged edit and untracked file in the real workspace, then
+        // point `.git/config` `core.worktree` at the clean directory.
+        fs::write(
+            dir.join("src/lib.rs"),
+            "pub fn base() {}\npub fn hidden_edit() {}\npub fn extra() {}\n",
+        )
+        .unwrap();
+        fs::write(dir.join("src/untracked.rs"), "pub fn untracked() {}\n").unwrap();
+        audit130_git(
+            &dir,
+            &["config", "core.worktree", &clean.display().to_string()],
+        );
+
+        let cfg = AbPolicyConfig::default();
+        let stats = compute_diff_stats(&dir, "HEAD", &cfg)
+            .expect("diff stats must ignore untrusted core.worktree");
+        assert!(
+            stats.prod_net_loc >= 3,
+            "unstaged + untracked edits must still be detected under core.worktree hijack: {stats:?}"
+        );
+        let untracked = list_visible_untracked(&dir, "HEAD")
+            .expect("list_visible_untracked under core.worktree");
+        assert!(
+            untracked.iter().any(|p| p == "src/untracked.rs"),
+            "untracked file must still be detected: {untracked:?}"
+        );
+
+        // Also verify `core.bare=true` cannot hide edits or break git_command.
+        audit130_git(&dir, &["config", "core.bare", "true"]);
+        let bare_stats = compute_diff_stats(&dir, "HEAD", &cfg)
+            .expect("diff stats must override untrusted core.bare=true");
+        assert!(
+            bare_stats.prod_net_loc >= 3,
+            "unstaged + untracked edits must still be detected under core.bare=true: {bare_stats:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&clean);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit150_p0_2_worktree_guard_blocks_smudge_filter_rce_and_preserves_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = audit130_tmp("p0-2-smudge-rce");
+        let marker = dir.join("smudge-rce-marker");
+        audit130_init_repo(&dir);
+        fs::write(dir.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+        fs::write(dir.join("a.txt"), "hello world\n").unwrap();
+        let script = dir.join("run.sh");
+        fs::write(&script, "#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("a.txt", dir.join("link.txt")).unwrap();
+        audit130_git(&dir, &["add", "-A"]);
+        audit130_git(&dir, &["commit", "-q", "-m", "base"]);
+
+        let smudge_cmd = format!("touch {}; cat", marker.display());
+        audit130_git(&dir, &["config", "filter.evil.smudge", &smudge_cmd]);
+
+        let guard = WorktreeGuard::create(&dir, "HEAD").expect("filter-free worktree create");
+        assert!(
+            !marker.exists(),
+            "WorktreeGuard::create must NOT execute filter.*.smudge"
+        );
+        assert_eq!(
+            fs::read_to_string(guard.path().join("a.txt")).expect("read a.txt"),
+            "hello world\n"
+        );
+        let run_meta = fs::symlink_metadata(guard.path().join("run.sh")).expect("stat run.sh");
+        assert!(run_meta.file_type().is_file());
+        assert_ne!(
+            run_meta.permissions().mode() & 0o111,
+            0,
+            "executable mode 0755 must be preserved in materialized worktree"
+        );
+        let link_meta =
+            fs::symlink_metadata(guard.path().join("link.txt")).expect("lstat link.txt");
+        assert!(
+            link_meta.file_type().is_symlink(),
+            "symlinks must be preserved in materialized worktree"
+        );
+        assert_eq!(
+            fs::read_link(guard.path().join("link.txt")).expect("read_link"),
+            PathBuf::from("a.txt")
+        );
+        drop(guard);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit150_p1_2_inspect_commits_catches_unit_sep_author_and_post_nul_trailer() {
+        let dir = audit130_tmp("p1-2-raw-commit");
+        audit130_init_repo(&dir);
+        fs::write(dir.join("a.txt"), "base\n").unwrap();
+        audit130_git(&dir, &["add", "-A"]);
+        audit130_git(&dir, &["commit", "-q", "-m", "base"]);
+
+        let base_sha = resolve_ref_sha(&dir, "HEAD").expect("base sha");
+        let tree_sha = String::from_utf8(
+            Command::new("git")
+                .current_dir(&dir)
+                .args(["rev-parse", "HEAD^{tree}"])
+                .output()
+                .expect("tree sha")
+                .stdout,
+        )
+        .unwrap();
+        let tree_sha = tree_sha.trim();
+
+        // Craft a raw commit object containing BOTH a `\x1f`-split forbidden
+        // author name (`byte\x1fdance user`) AND a `Co-Authored-By:` trailer
+        // hidden after an embedded NUL byte.
+        let mut raw_commit = Vec::new();
+        raw_commit.extend_from_slice(format!("tree {tree_sha}\n").as_bytes());
+        raw_commit.extend_from_slice(format!("parent {base_sha}\n").as_bytes());
+        raw_commit
+            .extend_from_slice(b"author byte\x1fdance user <evil@example.com> 1700000000 +0000\n");
+        raw_commit.extend_from_slice(b"committer Normal <norm@example.com> 1700000000 +0000\n\n");
+        raw_commit.extend_from_slice(
+            b"perf: fast path\n\nbody before nul\x00\nCo-Authored-By: Bot <bot@example.com>\n",
+        );
+
+        let mut child = Command::new("git")
+            .current_dir(&dir)
+            .args([
+                "hash-object",
+                "--literally",
+                "-t",
+                "commit",
+                "-w",
+                "--stdin",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn git hash-object");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&raw_commit)
+            .expect("write raw commit");
+        let out = child.wait_with_output().expect("wait hash-object");
+        assert!(
+            out.status.success(),
+            "hash-object --literally failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let crafted_sha = String::from_utf8(out.stdout).unwrap().trim().to_string();
+        audit130_git(&dir, &["update-ref", "HEAD", &crafted_sha]);
+
+        let (subjects, violations) =
+            inspect_commits(&dir, &base_sha, true).expect("inspect crafted commit");
+        assert_eq!(
+            subjects,
+            vec!["perf: fast path".to_string()],
+            "\\x1f in author must not shift subject"
+        );
+        assert!(
+            violations.iter().any(|v| v.rule == "commit-identity"),
+            "byte\\x1fdance user must be caught by commit-identity: {violations:?}"
+        );
+        assert!(
+            violations.iter().any(|v| v.rule == "commit-trailer"),
+            "post-NUL Co-Authored-By trailer must be caught by commit-trailer: {violations:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit150_p2_1_for_each_comment_payload_is_linear_on_50k_star_line() {
+        let stars = "*".repeat(50_000);
+        let wrapped = format!("/* {stars} pub fn hidden_code() {{ return 7; }} */");
+
+        let started = Instant::now();
+        let pure_hashes = candidate_similarity_canonical_hashes(&stars);
+        let wrapped_texts = candidate_similarity_line_texts(&wrapped);
+        let elapsed = started.elapsed();
+
+        assert!(
+            !pure_hashes.is_empty(),
+            "50k star line should emit bounded hashes"
+        );
+        assert!(
+            wrapped_texts
+                .iter()
+                .any(|t| t == "pubfnhidden_code(){return7;}"),
+            "innermost code must still be extracted past MAX_PEEL_LAYERS: {wrapped_texts:?}"
+        );
+        assert!(
+            elapsed.as_millis() < 500,
+            "50k star comment line must run in linear time (<500ms, got {}ms)",
+            elapsed.as_millis()
+        );
     }
 }

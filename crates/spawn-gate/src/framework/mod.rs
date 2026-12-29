@@ -402,6 +402,35 @@ fn registry_exit_code(error: &PluginError) -> u8 {
     }
 }
 
+/// Clear a pre-existing output artifact file (`--verdict-out` / `--md-out`)
+/// before running verification so no early exit-2/3/6 failure or `--dry-run`
+/// can leave a stale `ACCEPTED` artifact behind.
+fn clear_stale_output_artifact(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => Ok(()),
+        Ok(_) => match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(format!(
+                "failed to clear stale artifact {}: {err}",
+                path.display()
+            )),
+        },
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(format!(
+            "failed to inspect stale artifact {}: {err}",
+            path.display()
+        )),
+    }
+}
+
 /// `spawn-gate pipeline-run`: load everything, execute the DAG, print the v1
 /// outcome summary, optionally atomically write the verdict JSON.
 #[allow(clippy::too_many_lines)] // load → trust → registry → execute → verdict → exit mapping
@@ -419,6 +448,13 @@ pub fn cmd_pipeline_run(args: &[String]) -> ExitCode {
         }
     };
 
+    if let Some(verdict_path) = &opts.verdict_out
+        && let Err(message) = clear_stale_output_artifact(verdict_path)
+    {
+        eprintln!("pipeline-run: {message}");
+        return ExitCode::from(3);
+    }
+
     let (ir, _ir_absolute) = match load_ir(&opts) {
         Ok(loaded) => loaded,
         Err(message) => {
@@ -434,6 +470,11 @@ pub fn cmd_pipeline_run(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+
+    if let Err(message) = ab::reject_hidden_index_flags_if_git_worktree(&workspace) {
+        eprintln!("pipeline-run: {message}");
+        return ExitCode::from(2);
+    }
 
     let platform = match load_platform_floor(opts.trust_floor.as_deref()) {
         Ok(floor) => floor,
@@ -1190,9 +1231,10 @@ fn emit_ab_outputs(
     Ok(())
 }
 
-/// Emit a minimal well-formed rejected JSON verdict/verdict-out for an early
-/// fail-closed rejection (for example a base-anchored manifest contract
-/// violation) that happens before the pipeline/A-B report is built.
+/// Emit a schema-complete rejected JSON verdict/verdict-out and Markdown
+/// scorecard for an early fail-closed rejection (for example a base-anchored
+/// manifest contract violation) that happens before the pipeline/A-B report is
+/// built.
 fn emit_early_rejection(
     opts: &VerifyCliOpts,
     name: &str,
@@ -1204,66 +1246,43 @@ fn emit_early_rejection(
         return Ok(());
     }
     let violation = AbViolation::new(stage, rule, "gate.toml", detail, None);
-    if opts.json || opts.verdict_out.is_some() {
-        let mut value = rejected_scaffold(name);
-        if let Some(obj) = value.as_object_mut() {
-            obj.insert(
-                "violations".to_string(),
-                serde_json::to_value(vec![violation.clone()])
-                    .map_err(|err| format!("serialize rejection: {err}"))?,
-            );
-        }
-        let json = serde_json::to_string_pretty(&value)
-            .map_err(|err| format!("serialize rejection: {err}"))?;
-        if opts.json {
-            println!("{json}");
-        }
-        if let Some(verdict_path) = &opts.verdict_out {
-            write_verdict_atomic(verdict_path, &json)
-                .map_err(|err| format!("write --verdict-out {}: {err}", verdict_path.display()))?;
-        }
-    }
-    if let Some(md_path) = &opts.md_out {
-        let report = AbReport {
-            tool: "spawn-gate-ab",
-            ab_version: 1,
-            generated_at: iso_now(),
-            base_ref: String::new(),
-            base_sha: String::new(),
-            head_sha: String::new(),
-            ab_verdict: "rejected".to_string(),
-            ab_policy: AbPolicy::DirectVerify {},
-            override_mode: opts.ab_policy.clone(),
-            diff_stats: DiffStats {
-                files_changed: 0,
-                insertions: 0,
-                deletions: 0,
-                net_loc: 0,
-                prod_net_loc: 0,
-                test_net_loc: 0,
-                max_prod_net_loc: None,
-                bloat_ok: true,
-            },
-            violations: vec![violation],
-            stage_progress: GateStageProgress::new(GateStage::StaticAudit {}, 1),
-            progress_delta: None,
-            amdahl_summary: None,
-            benchmarks: Vec::new(),
-            skipped_benchmarks: Vec::new(),
-            executed_stages: Vec::new(),
-            allow_large_pr: opts.allow_large_pr,
-        };
-        let markdown = render_markdown_scorecard(&report);
-        write_text_atomic(md_path, &markdown)
-            .map_err(|err| format!("write --md-out {}: {err}", md_path.display()))?;
-    }
-    Ok(())
+    let report = AbReport {
+        tool: "spawn-gate-ab",
+        ab_version: 1,
+        generated_at: iso_now(),
+        base_ref: String::new(),
+        base_sha: String::new(),
+        head_sha: String::new(),
+        ab_verdict: "rejected".to_string(),
+        ab_policy: AbPolicy::DirectVerify {},
+        override_mode: opts.ab_policy.clone(),
+        diff_stats: DiffStats {
+            files_changed: 0,
+            insertions: 0,
+            deletions: 0,
+            net_loc: 0,
+            prod_net_loc: 0,
+            test_net_loc: 0,
+            max_prod_net_loc: None,
+            bloat_ok: true,
+        },
+        violations: vec![violation],
+        stage_progress: GateStageProgress::new(GateStage::StaticAudit {}, 1),
+        progress_delta: None,
+        amdahl_summary: None,
+        benchmarks: Vec::new(),
+        skipped_benchmarks: Vec::new(),
+        executed_stages: Vec::new(),
+        allow_large_pr: opts.allow_large_pr,
+    };
+    emit_ab_outputs(opts, &report, None, name)
 }
 
 /// Build the canonical [`AbReport`] from the gathered A/B state.
 #[allow(clippy::too_many_arguments)]
 fn build_ab_report(
     opts: &VerifyCliOpts,
+    prev_progress: Option<GateStageProgress>,
     base_ref: &str,
     base_sha: &str,
     head_sha: &str,
@@ -1275,11 +1294,7 @@ fn build_ab_report(
     skipped_benchmarks: Vec<String>,
     executed_stages: Vec<StageLine>,
 ) -> AbReport {
-    let delta = opts
-        .prev_verdict
-        .as_deref()
-        .and_then(load_prev_progress)
-        .map(|prev| progress.compare(prev));
+    let delta = prev_progress.map(|prev| progress.compare(prev));
     let amdahl_summary = build_amdahl_summary(&benchmarks);
     let rejected = progress.rank < GateStage::Accepted {}.rank();
     AbReport {
@@ -1311,6 +1326,7 @@ struct AbCtx {
     head_sha: String,
     policy: AbPolicy,
     stats: DiffStats,
+    prev_progress: Option<GateStageProgress>,
     /// Manifest-declared `paired_ab` stages excluded from the compiled IR by
     /// `--profile`/`--only` selection.
     excluded_paired: Vec<String>,
@@ -1610,6 +1626,7 @@ fn run_ab_phase(
 
     let report = build_ab_report(
         opts,
+        ctx.prev_progress,
         &ctx.base,
         &ctx.base_sha,
         &ctx.head_sha,
@@ -1663,6 +1680,21 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
         }
     };
 
+    // Read --prev-verdict before clearing stale output paths so callers that
+    // reuse one path for both --prev-verdict and --verdict-out keep their
+    // progress delta while still guaranteeing stale ACCEPTED artifacts never
+    // survive an early exit-2/3/6 or --dry-run.
+    let prev_progress = opts.prev_verdict.as_deref().and_then(load_prev_progress);
+    for stale_path in [opts.verdict_out.as_deref(), opts.md_out.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if let Err(message) = clear_stale_output_artifact(stale_path) {
+            eprintln!("verify: {message}");
+            return ExitCode::from(3);
+        }
+    }
+
     let workspace = match resolve_workspace_dir(opts.workspace.as_deref()) {
         Ok(workspace) => workspace,
         Err(message) => {
@@ -1670,6 +1702,11 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+
+    if let Err(message) = ab::reject_hidden_index_flags_if_git_worktree(&workspace) {
+        eprintln!("verify: {message}");
+        return ExitCode::from(2);
+    }
 
     // Pin --git-base to a resolved SHA once up front so every git diff/log/
     // rev-list/worktree call sees the same base commit.
@@ -2048,6 +2085,7 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
             let progress = GateStageProgress::new(GateStage::ContractHygiene {}, hygiene.len());
             let report = build_ab_report(
                 &opts,
+                prev_progress,
                 base,
                 &base_sha,
                 &head_sha,
@@ -2089,6 +2127,7 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
             let progress = GateStageProgress::new(GateStage::StaticAudit {}, 1);
             let report = build_ab_report(
                 &opts,
+                prev_progress,
                 base,
                 &base_sha,
                 &head_sha,
@@ -2148,6 +2187,7 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
             head_sha,
             policy,
             stats,
+            prev_progress,
             excluded_paired,
             base_paired_ids,
         });
@@ -2390,6 +2430,232 @@ cmd = ["/bin/true"]
             code,
             ExitCode::from(1),
             "replacing a base-tracked manifest directory with a symlink must not skip base anchoring"
+        );
+    }
+
+    #[test]
+    fn audit150_p1_3_skip_worktree_rejected_for_changed_pipeline_run_and_static_check() {
+        let fx = Repo::new("p1-3-skip-wt");
+        let manifest = r#"schema = "spawn.gate.v1"
+pipeline = "p"
+[[stage]]
+id = "ok"
+cmd = ["/bin/true"]
+"#;
+        fx.write("gate.toml", manifest);
+        fx.write("src/lib.rs", "pub fn ok() {}\n");
+        fx.commit("base");
+
+        // Mark a tracked file skip-worktree in the git index.
+        fx.git(&["update-index", "--skip-worktree", "src/lib.rs"]);
+
+        let changed = fx.root.join("changed.txt");
+        fs::write(&changed, "src/lib.rs\n").unwrap();
+        let changed_nul = fx.root.join("changed.nul");
+        fs::write(&changed_nul, b"src/lib.rs\0").unwrap();
+        let floor = fx.root.join("floor.json");
+        fs::write(
+            &floor,
+            r#"{"protected_paths":[],"min_sandbox":"none","require_static_audit":false,"forbid_empty_tests":false,"max_timeout_s":3600}"#,
+        )
+        .unwrap();
+
+        let verify_changed = cmd_verify(&[
+            "--workspace".to_string(),
+            fx.repo.to_string_lossy().into_owned(),
+            "--manifest".to_string(),
+            fx.path("gate.toml").to_string_lossy().into_owned(),
+            "--trust-floor".to_string(),
+            floor.to_string_lossy().into_owned(),
+            "--changed".to_string(),
+            changed.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(
+            verify_changed,
+            ExitCode::from(2),
+            "verify --changed must fail closed on skip-worktree"
+        );
+
+        let verify_changed_nul = cmd_verify(&[
+            "--workspace".to_string(),
+            fx.repo.to_string_lossy().into_owned(),
+            "--manifest".to_string(),
+            fx.path("gate.toml").to_string_lossy().into_owned(),
+            "--trust-floor".to_string(),
+            floor.to_string_lossy().into_owned(),
+            "--changed-nul".to_string(),
+            changed_nul.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(
+            verify_changed_nul,
+            ExitCode::from(2),
+            "verify --changed-nul must fail closed on skip-worktree"
+        );
+
+        let pipe_code = super::cmd_pipeline_run(&[
+            "--manifest".to_string(),
+            fx.path("gate.toml").to_string_lossy().into_owned(),
+            "--workspace".to_string(),
+            fx.repo.to_string_lossy().into_owned(),
+            "--trust-floor".to_string(),
+            floor.to_string_lossy().into_owned(),
+            "--changed".to_string(),
+            changed.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(
+            pipe_code,
+            ExitCode::from(2),
+            "pipeline-run must fail closed on skip-worktree"
+        );
+
+        let static_err = crate::static_checks::run_static_checks(
+            crate::static_checks::StaticCheckStage::BuildKeys,
+            &crate::static_checks::StaticCheckInput {
+                candidate_dir: Some(&fx.repo),
+                ..crate::static_checks::StaticCheckInput::default()
+            },
+        )
+        .expect_err("static-check must fail closed on skip-worktree");
+        assert!(
+            static_err.contains("skip-worktree"),
+            "unexpected static-check error: {static_err}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn audit150_p2_2_stale_accepted_artifacts_do_not_survive_early_exits() {
+        let fx = Repo::new("p2-2-stale-artifacts");
+        let stale_verdict = r#"{"ab_verdict":"accepted","overall":"passed"}"#;
+        let stale_md = "# Spawn A/B PR Gate — ✅ **ACCEPTED**\n";
+        let verdict = fx.root.join("verdict.json");
+        let md = fx.root.join("scorecard.md");
+
+        // 1. Invalid manifest (exit 2) must clear pre-existing ACCEPTED files.
+        fx.write("gate.toml", "not valid toml = = =\n");
+        fx.commit("bad manifest");
+        fs::write(&verdict, stale_verdict).unwrap();
+        fs::write(&md, stale_md).unwrap();
+        let code = cmd_verify(&[
+            "--workspace".to_string(),
+            fx.repo.to_string_lossy().into_owned(),
+            "--manifest".to_string(),
+            fx.path("gate.toml").to_string_lossy().into_owned(),
+            "--verdict-out".to_string(),
+            verdict.to_string_lossy().into_owned(),
+            "--md-out".to_string(),
+            md.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(code, ExitCode::from(2));
+        assert!(
+            !verdict.exists(),
+            "stale ACCEPTED verdict must not survive invalid-manifest exit 2"
+        );
+        assert!(
+            !md.exists(),
+            "stale ACCEPTED md must not survive invalid-manifest exit 2"
+        );
+
+        // 2. Missing --changed file (`load_verify_changed` exit 2) must clear
+        // pre-existing ACCEPTED files.
+        let valid_manifest = r#"schema = "spawn.gate.v1"
+pipeline = "p"
+[[stage]]
+id = "ok"
+cmd = ["/bin/true"]
+"#;
+        fx.write("gate.toml", valid_manifest);
+        fx.commit("valid manifest");
+        let floor = fx.root.join("floor.json");
+        fs::write(
+            &floor,
+            r#"{"protected_paths":[],"min_sandbox":"none","require_static_audit":false,"forbid_empty_tests":false,"max_timeout_s":3600}"#,
+        )
+        .unwrap();
+        fs::write(&verdict, stale_verdict).unwrap();
+        fs::write(&md, stale_md).unwrap();
+        let missing_changed = fx.root.join("does-not-exist.txt");
+        let code = cmd_verify(&[
+            "--workspace".to_string(),
+            fx.repo.to_string_lossy().into_owned(),
+            "--manifest".to_string(),
+            fx.path("gate.toml").to_string_lossy().into_owned(),
+            "--trust-floor".to_string(),
+            floor.to_string_lossy().into_owned(),
+            "--changed".to_string(),
+            missing_changed.to_string_lossy().into_owned(),
+            "--verdict-out".to_string(),
+            verdict.to_string_lossy().into_owned(),
+            "--md-out".to_string(),
+            md.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(code, ExitCode::from(2));
+        assert!(
+            !verdict.exists(),
+            "stale ACCEPTED verdict must not survive load_verify_changed exit 2"
+        );
+        assert!(
+            !md.exists(),
+            "stale ACCEPTED md must not survive load_verify_changed exit 2"
+        );
+
+        // 3. `--dry-run` must also clear pre-existing ACCEPTED files.
+        fs::write(&verdict, stale_verdict).unwrap();
+        fs::write(&md, stale_md).unwrap();
+        let code = cmd_verify(&[
+            "--workspace".to_string(),
+            fx.repo.to_string_lossy().into_owned(),
+            "--manifest".to_string(),
+            fx.path("gate.toml").to_string_lossy().into_owned(),
+            "--dry-run".to_string(),
+            "--verdict-out".to_string(),
+            verdict.to_string_lossy().into_owned(),
+            "--md-out".to_string(),
+            md.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(
+            !verdict.exists(),
+            "stale ACCEPTED verdict must not survive --dry-run"
+        );
+        assert!(!md.exists(), "stale ACCEPTED md must not survive --dry-run");
+
+        // 4. Early exit-1 rejection (`emit_early_rejection`) writes
+        // schema-complete AbReport fields into --verdict-out.
+        let strict_floor = fx.root.join("strict-floor.json");
+        fs::write(
+            &strict_floor,
+            r#"{"protected_paths":[],"min_sandbox":"strict","require_static_audit":false,"forbid_empty_tests":false,"max_timeout_s":3600}"#,
+        )
+        .unwrap();
+        fs::write(&verdict, stale_verdict).unwrap();
+        fs::write(&md, stale_md).unwrap();
+        let code = cmd_verify(&[
+            "--workspace".to_string(),
+            fx.repo.to_string_lossy().into_owned(),
+            "--manifest".to_string(),
+            fx.path("gate.toml").to_string_lossy().into_owned(),
+            "--trust-floor".to_string(),
+            strict_floor.to_string_lossy().into_owned(),
+            "--verdict-out".to_string(),
+            verdict.to_string_lossy().into_owned(),
+            "--md-out".to_string(),
+            md.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(code, ExitCode::from(1));
+        let json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&verdict).expect("read verdict"))
+                .expect("valid json");
+        assert_eq!(json["overall"], "rejected");
+        assert_eq!(json["ab_verdict"], "rejected");
+        assert!(json["ab_policy"].is_object());
+        assert!(json["stage_progress"].is_object());
+        assert!(json["diff_stats"].is_object());
+        assert!(json["benchmarks"].is_array());
+        assert!(
+            json["violations"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
         );
     }
 }
