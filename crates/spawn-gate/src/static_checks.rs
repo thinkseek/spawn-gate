@@ -451,53 +451,11 @@ fn is_watched_input_name(name: &str) -> bool {
         || Path::new(name).extension().is_some_and(|ext| ext == "rs")
 }
 
-fn load_root_gitignore_patterns(root: &Path) -> Vec<String> {
-    let path = root.join(".gitignore");
-    let Ok(bytes) = read_protocol_file_bounded(&path, ".gitignore") else {
-        return Vec::new();
-    };
-    let Ok(text) = String::from_utf8(bytes) else {
-        return Vec::new();
-    };
-    let mut patterns = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
-            continue;
-        }
-        let pattern = normalize_workspace_pattern(line);
-        if !pattern.is_empty() {
-            patterns.push(pattern);
-        }
-    }
-    patterns
-}
-
-fn directory_is_gitignored(rel: &str, patterns: &[String]) -> bool {
-    let comps: Vec<&str> = rel.split('/').filter(|part| !part.is_empty()).collect();
-    patterns.iter().any(|pattern| {
-        if pattern.contains('/') {
-            glob_matches_path(pattern, rel)
-        } else {
-            comps
-                .iter()
-                .any(|component| segment_glob_matches(pattern, component))
-        }
-    })
-}
-
-fn path_has_fixture_component(rel: &str) -> bool {
-    rel.split('/').any(|part| {
-        matches!(
-            part,
-            "fixtures" | "testdata" | "test_data" | "test_fixtures" | "__fixtures__"
-        )
-    })
-}
-
 fn dir_contains_watched_input(path: &Path, depth: usize) -> bool {
     if depth == 0 {
-        return false;
+        // Fail closed: a directory symlink target nested deeper than the scan
+        // bound could still hide a watched input, so treat the bound as a hit.
+        return true;
     }
     let Ok(entries) = fs::read_dir(path) else {
         return false;
@@ -518,10 +476,10 @@ fn dir_contains_watched_input(path: &Path, depth: usize) -> bool {
 }
 
 /// Return sorted `./relative` paths of watched gate inputs that are symlinks,
-/// plus directory symlinks that shadow watched source/package paths. `.git`,
-/// build (`target`), and root-`.gitignore`d directories are skipped by the
-/// walk, and symlinks inside committed fixture-like directories do not reject
-/// unrelated trees unless they use a watched input leaf name. A directory
+/// plus directory symlinks that shadow watched source/package paths. Only
+/// `.git` and the repository-root `target` directory are skipped by the walk;
+/// candidate-controlled `.gitignore` files never suppress audit traversal, and
+/// fixture-like directory names grant no symlink exemption. A directory
 /// symlink such as `src -> real_src` (or a symlinked package directory whose
 /// target contains a watched input) is rejected fail-closed because the real
 /// directory would otherwise be audited under the wrong module path while the
@@ -537,12 +495,11 @@ fn watched_symlink_hits(root: &Path) -> Result<Vec<String>, String> {
         }
         let stripped = rel.strip_prefix("./").unwrap_or(rel);
         let is_directory_link = fs::metadata(root.join(stripped)).is_ok_and(|meta| meta.is_dir());
-        let watches_watched_input_name = is_watched_input_name(name);
-        if watches_watched_input_name {
+        if is_watched_input_name(name) {
             hits.push(rel.to_string());
             return;
         }
-        if !is_directory_link || path_has_fixture_component(stripped) {
+        if !is_directory_link {
             return;
         }
         let structural_dir = matches!(name, "src" | "tests" | "examples" | "benches" | "bin");
@@ -973,10 +930,21 @@ struct CrateLayout {
 
 impl CrateLayout {
     /// Return the package root directory (relative to the audited repository
-    /// root, `""` for the root package) that owns `rel`: the longest
-    /// `package_dirs` entry that is a path-component prefix of `rel`.
+    /// root, `""` for the root package) that owns `rel`. An exact manifest
+    /// target key in `crate_roots` wins first (its stored value is the owning
+    /// package directory), so a nested package directory cannot hijack the
+    /// `CARGO_MANIFEST_DIR` ownership of an enclosing package's explicit or
+    /// default target. Otherwise use the longest `package_dirs` entry that is
+    /// a path-component prefix of `rel`.
     fn manifest_dir_for(&self, rel: &str) -> String {
+        if let Some(pkg_dir) = self.crate_roots.get(rel) {
+            return pkg_dir.clone();
+        }
         let stripped = rel.strip_prefix("./").unwrap_or(rel);
+        let normalized = format!("./{stripped}");
+        if let Some(pkg_dir) = self.crate_roots.get(&normalized) {
+            return pkg_dir.clone();
+        }
         let mut best = "";
         for dir in &self.package_dirs {
             if dir.is_empty() {
@@ -1085,19 +1053,34 @@ fn segment_glob_matches(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+/// Iterative O(pattern * text) segment matcher; `**` matches zero or more
+/// segments. Consecutive `**` segments are collapsed first so adversarial
+/// patterns cannot trigger exponential backtracking.
 fn glob_segments_match(pat_parts: &[&str], txt_parts: &[&str]) -> bool {
-    match pat_parts.first() {
-        None => txt_parts.is_empty(),
-        Some(&"**") => {
-            glob_segments_match(&pat_parts[1..], txt_parts)
-                || (!txt_parts.is_empty() && glob_segments_match(pat_parts, &txt_parts[1..]))
+    let mut collapsed: Vec<&str> = Vec::with_capacity(pat_parts.len());
+    for &part in pat_parts {
+        if part == "**" && collapsed.last().is_some_and(|last| *last == "**") {
+            continue;
         }
-        Some(segment) => {
-            !txt_parts.is_empty()
-                && segment_glob_matches(segment, txt_parts[0])
-                && glob_segments_match(&pat_parts[1..], &txt_parts[1..])
+        collapsed.push(part);
+    }
+    let p_len = collapsed.len();
+    let t_len = txt_parts.len();
+    let mut dp = vec![vec![false; t_len + 1]; p_len + 1];
+    dp[0][0] = true;
+    for i in 1..=p_len {
+        if collapsed[i - 1] == "**" {
+            dp[i][0] = dp[i - 1][0];
+        }
+        for j in 1..=t_len {
+            dp[i][j] = if collapsed[i - 1] == "**" {
+                dp[i - 1][j] || dp[i][j - 1]
+            } else {
+                dp[i - 1][j - 1] && segment_glob_matches(collapsed[i - 1], txt_parts[j - 1])
+            };
         }
     }
+    dp[p_len][t_len]
 }
 
 fn glob_matches_path(pattern: &str, text: &str) -> bool {
@@ -1118,25 +1101,47 @@ fn dir_matches_any_pattern(dir: &str, patterns: &[String]) -> bool {
         .any(|pattern| glob_matches_path(pattern, dir))
 }
 
-fn collect_dep_table_paths(deps: &toml::Table, pkg_dir: &str, out: &mut Vec<String>) {
-    for dep in deps.values() {
+fn manifest_is_package(table: &toml::Table) -> bool {
+    table.get("package").is_some_and(toml::Value::is_table)
+}
+
+fn collect_dep_table_paths(
+    deps: &toml::Table,
+    pkg_dir: &str,
+    workspace_deps: Option<&toml::Table>,
+    out: &mut Vec<String>,
+) {
+    for (name, dep) in deps {
         let Some(dep_table) = dep.as_table() else {
             continue;
         };
-        let Some(path) = dep_table.get("path").and_then(toml::Value::as_str) else {
+        if let Some(path) = dep_table.get("path").and_then(toml::Value::as_str) {
+            if let Some(key) = manifest_target_key(pkg_dir, path) {
+                out.push(key.strip_prefix("./").unwrap_or(&key).to_string());
+            }
             continue;
-        };
-        if let Some(key) = manifest_target_key(pkg_dir, path) {
+        }
+        let inherited = dep_table.get("workspace") == Some(&toml::Value::Boolean(true));
+        if inherited
+            && let Some(ws_deps) = workspace_deps
+            && let Some(ws_dep) = ws_deps.get(name).and_then(toml::Value::as_table)
+            && let Some(path) = ws_dep.get("path").and_then(toml::Value::as_str)
+            && let Some(key) = manifest_target_key("", path)
+        {
             out.push(key.strip_prefix("./").unwrap_or(&key).to_string());
         }
     }
 }
 
-fn dependency_path_targets(table: &toml::Table, pkg_dir: &str) -> Vec<String> {
+fn dependency_path_targets(
+    table: &toml::Table,
+    pkg_dir: &str,
+    workspace_deps: Option<&toml::Table>,
+) -> Vec<String> {
     let mut out = Vec::new();
     for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
         if let Some(deps) = table.get(section).and_then(toml::Value::as_table) {
-            collect_dep_table_paths(deps, pkg_dir, &mut out);
+            collect_dep_table_paths(deps, pkg_dir, workspace_deps, &mut out);
         }
     }
     if let Some(targets) = table.get("target").and_then(toml::Value::as_table) {
@@ -1146,8 +1151,53 @@ fn dependency_path_targets(table: &toml::Table, pkg_dir: &str) -> Vec<String> {
             };
             for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
                 if let Some(deps) = target_table.get(section).and_then(toml::Value::as_table) {
-                    collect_dep_table_paths(deps, pkg_dir, &mut out);
+                    collect_dep_table_paths(deps, pkg_dir, workspace_deps, &mut out);
                 }
+            }
+        }
+    }
+    out
+}
+
+/// True when `candidate` lies inside one of the reserved Cargo source
+/// directories (`src`, `tests`, `examples`, `benches`) of an accepted ancestor
+/// package, rejecting decoy manifests such as `src/Cargo.toml`.
+fn lies_in_reserved_source_dir(candidate: &str, accepted_ancestors: &[String]) -> bool {
+    accepted_ancestors.iter().any(|ancestor| {
+        let rel = if ancestor.is_empty() {
+            candidate
+        } else {
+            let Some(rest) = candidate
+                .strip_prefix(ancestor.as_str())
+                .and_then(|rest| rest.strip_prefix('/'))
+            else {
+                return false;
+            };
+            rest
+        };
+        matches!(
+            rel.split('/').next().unwrap_or(""),
+            "src" | "tests" | "examples" | "benches"
+        )
+    })
+}
+
+/// Collect path targets declared by the root workspace's
+/// `[workspace.dependencies]` and `[patch.*]` tables; paths are relative to
+/// the workspace root manifest.
+fn workspace_root_path_targets(root_table: &toml::Table) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(workspace) = root_table.get("workspace").and_then(toml::Value::as_table)
+        && let Some(deps) = workspace
+            .get("dependencies")
+            .and_then(toml::Value::as_table)
+    {
+        collect_dep_table_paths(deps, "", None, &mut out);
+    }
+    if let Some(patches) = root_table.get("patch").and_then(toml::Value::as_table) {
+        for patch_group in patches.values() {
+            if let Some(deps) = patch_group.as_table() {
+                collect_dep_table_paths(deps, "", None, &mut out);
             }
         }
     }
@@ -1157,10 +1207,13 @@ fn dependency_path_targets(table: &toml::Table, pkg_dir: &str) -> Vec<String> {
 /// Determine which directories containing a `Cargo.toml` are real Cargo
 /// package owners. A root `[workspace]` manifest restricts nested owners to
 /// its declared members (including glob patterns and workspace excludes) plus
-/// transitive path dependencies; without a root workspace, nested manifests
-/// are accepted only when they declare `[package]` and do not sit inside an
-/// outer package's reserved Cargo source directories (`src`, `tests`,
-/// `examples`, `benches`), which rejects stray decoys such as `src/Cargo.toml`.
+/// transitive path dependencies (including `{ workspace = true }` resolved
+/// through `[workspace.dependencies]`), `[workspace.dependencies]` path
+/// targets, and `[patch.*]` path targets; non-root owners must declare
+/// `[package]` and must not sit inside an enclosing package's reserved Cargo
+/// source directories (`src`, `tests`, `examples`, `benches`). Without a root
+/// workspace, nested manifests are accepted only when they declare `[package]`
+/// and are not reserved decoys such as `src/Cargo.toml`.
 #[allow(clippy::too_many_lines)]
 fn resolve_real_package_dirs(manifest_tables: &BTreeMap<String, toml::Table>) -> BTreeSet<String> {
     let mut dirs = BTreeSet::new();
@@ -1182,7 +1235,13 @@ fn resolve_real_package_dirs(manifest_tables: &BTreeMap<String, toml::Table>) ->
                     .collect()
             })
             .unwrap_or_default();
-        let mut seed: Vec<String> = Vec::new();
+        let workspace_deps = workspace
+            .get("dependencies")
+            .and_then(toml::Value::as_table);
+        let mut queue: VecDeque<String> = VecDeque::new();
+        if root_table.is_some_and(manifest_is_package) {
+            queue.push_back(String::new());
+        }
         if let Some(members) = workspace.get("members").and_then(toml::Value::as_array) {
             for raw_pattern in members.iter().filter_map(toml::Value::as_str) {
                 let pattern = normalize_workspace_pattern(raw_pattern);
@@ -1195,24 +1254,29 @@ fn resolve_real_package_dirs(manifest_tables: &BTreeMap<String, toml::Table>) ->
                             && glob_matches_path(&pattern, candidate)
                             && !dir_matches_any_pattern(candidate, &excludes)
                         {
-                            seed.push(candidate.clone());
+                            queue.push_back(candidate.clone());
                         }
                     }
                 } else if manifest_tables.contains_key(&pattern)
                     && !dir_matches_any_pattern(&pattern, &excludes)
                 {
-                    seed.push(pattern);
+                    queue.push_back(pattern);
                 }
             }
         }
-        let mut queue: VecDeque<String> = VecDeque::new();
-        if root_table.is_some_and(|table| table.get("package").is_some()) {
-            queue.push_back(String::new());
-        }
-        for dir in seed {
-            queue.push_back(dir);
+        if let Some(root_table) = root_table {
+            for target in workspace_root_path_targets(root_table) {
+                if target.is_empty()
+                    || dir_matches_any_pattern(&target, &excludes)
+                    || !manifest_tables.contains_key(&target)
+                {
+                    continue;
+                }
+                queue.push_back(target);
+            }
         }
         let mut processed: BTreeSet<String> = BTreeSet::new();
+        let mut candidates: BTreeSet<String> = BTreeSet::new();
         while let Some(pkg_dir) = queue.pop_front() {
             if !processed.insert(pkg_dir.clone()) {
                 continue;
@@ -1220,13 +1284,20 @@ fn resolve_real_package_dirs(manifest_tables: &BTreeMap<String, toml::Table>) ->
             let Some(table) = manifest_tables.get(&pkg_dir) else {
                 continue;
             };
-            if pkg_dir.is_empty() && table.get("package").is_none() {
-                // Virtual workspace roots still own root-relative source
-                // fallbacks through the default `""` entry.
+            if pkg_dir.is_empty() {
+                if !manifest_is_package(table) {
+                    // Virtual workspace roots still own root-relative source
+                    // fallbacks through the default `""` entry.
+                    continue;
+                }
             } else {
-                dirs.insert(pkg_dir.clone());
+                if !manifest_is_package(table) {
+                    // Non-root package owners must declare `[package]`.
+                    continue;
+                }
+                candidates.insert(pkg_dir.clone());
             }
-            for dep_dir in dependency_path_targets(table, &pkg_dir) {
+            for dep_dir in dependency_path_targets(table, &pkg_dir, workspace_deps) {
                 if dep_dir.is_empty()
                     || dir_matches_any_pattern(&dep_dir, &excludes)
                     || !manifest_tables.contains_key(&dep_dir)
@@ -1238,13 +1309,26 @@ fn resolve_real_package_dirs(manifest_tables: &BTreeMap<String, toml::Table>) ->
                 }
             }
         }
+        let mut ordered: Vec<String> = candidates.into_iter().collect();
+        ordered.sort_by(|a, b| {
+            a.matches('/')
+                .count()
+                .cmp(&b.matches('/').count())
+                .then_with(|| a.cmp(b))
+        });
+        let mut accepted: Vec<String> = vec![String::new()];
+        for candidate in ordered {
+            if lies_in_reserved_source_dir(&candidate, &accepted) {
+                continue;
+            }
+            accepted.push(candidate.clone());
+            dirs.insert(candidate);
+        }
         return dirs;
     }
     let mut candidates: Vec<String> = manifest_tables
         .iter()
-        .filter(|(dir, table)| {
-            !dir.is_empty() && table.get("package").is_some_and(toml::Value::is_table)
-        })
+        .filter(|(dir, table)| !dir.is_empty() && manifest_is_package(table))
         .map(|(dir, _)| dir.clone())
         .collect();
     candidates.sort_by(|a, b| {
@@ -1255,24 +1339,7 @@ fn resolve_real_package_dirs(manifest_tables: &BTreeMap<String, toml::Table>) ->
     });
     let mut accepted: Vec<String> = vec![String::new()];
     for candidate in candidates {
-        let reserved = accepted.iter().any(|ancestor| {
-            let rel = if ancestor.is_empty() {
-                candidate.as_str()
-            } else {
-                let Some(rest) = candidate
-                    .strip_prefix(ancestor.as_str())
-                    .and_then(|rest| rest.strip_prefix('/'))
-                else {
-                    return false;
-                };
-                rest
-            };
-            matches!(
-                rel.split('/').next().unwrap_or(""),
-                "src" | "tests" | "examples" | "benches"
-            )
-        });
-        if reserved {
+        if lies_in_reserved_source_dir(&candidate, &accepted) {
             continue;
         }
         accepted.push(candidate.clone());
@@ -1423,6 +1490,7 @@ fn mark_explicit_target(
 /// reached. The main walk still enforces all missing-target/symlink/
 /// cfg-gating errors; this pass only classifies states and uses a worklist of
 /// newly discovered / state-changed `(rel, origin, manifest_dir)` entries.
+#[allow(clippy::too_many_lines)]
 fn prepass_source_origins(
     root: &Path,
     initial: &[(String, String)],
@@ -1443,6 +1511,25 @@ fn prepass_source_origins(
             SourceOrigin::DefaultModResolution,
             manifest_dir,
         ));
+    }
+    for (key, pkg_dir) in &layout.crate_roots {
+        let stripped = key.strip_prefix("./").unwrap_or(key);
+        if known.contains_key(key) || known.contains_key(stripped) {
+            continue;
+        }
+        if let Ok(Some(content)) = read_path_module_target(root, key) {
+            let manifest_dir = pkg_dir.clone();
+            origins
+                .entry(key.clone())
+                .or_default()
+                .insert((SourceOrigin::DefaultModResolution, manifest_dir.clone()));
+            known.insert(key.clone(), content);
+            queue.push_back((
+                key.clone(),
+                SourceOrigin::DefaultModResolution,
+                manifest_dir,
+            ));
+        }
     }
     let mut processed: BTreeSet<(String, SourceOrigin, String)> = BTreeSet::new();
     while let Some((rel, origin, manifest_dir)) = queue.pop_front() {
@@ -1534,10 +1621,24 @@ fn collect_crate_lints(root: &Path) -> Result<BTreeSet<String>, String> {
     let mut queue: VecDeque<(String, SourceOrigin, String)> = VecDeque::new();
     let layout = collect_crate_roots(root)?;
     let mut initial: Vec<(String, String)> = Vec::new();
+    let mut seeded_rels: BTreeSet<String> = BTreeSet::new();
     for rel in collect_rs_files(root)? {
         let full = root.join(rel.strip_prefix("./").unwrap_or(&rel));
         let content = read_protocol_utf8_bounded(&full, "Rust source")?;
+        seeded_rels.insert(rel.clone());
         initial.push((rel, content));
+    }
+    // Seed every existing manifest-declared crate target (including explicit
+    // non-`.rs` target paths such as `[lib] path = "src/evil.inc"`), not just
+    // `.rs` files found by the directory walk.
+    for key in layout.crate_roots.keys() {
+        if seeded_rels.contains(key) {
+            continue;
+        }
+        if let Some(content) = read_path_module_target(root, key)? {
+            seeded_rels.insert(key.clone());
+            initial.push((key.clone(), content));
+        }
     }
     let origins = prepass_source_origins(root, &initial, &layout);
     for (rel, content) in initial {
@@ -1962,9 +2063,102 @@ fn parse_path_attribute(attr_inner: &str) -> Result<Vec<(String, bool)>, String>
     Ok(paths)
 }
 
+/// Three-valued evaluation of a `cfg` predicate for the trivial
+/// `all()`/`any()`/`not(...)` fragment. Unknown atoms (features, targets,
+/// `unix`, ...) stay `Unknown` so callers fail closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CfgEval {
+    True,
+    False,
+    Unknown,
+}
+
+fn cfg_call_arguments<'a>(bytes: &'a [u8], pos: usize, keyword: &[u8]) -> Option<&'a [u8]> {
+    let ident_pos = skip_raw_ident_prefix(bytes, pos);
+    if !(is_ident_start_boundary(bytes, pos)
+        && keyword_matches_at(bytes, ident_pos, keyword)
+        && is_ident_end_boundary(bytes, ident_pos + keyword.len()))
+    {
+        return None;
+    }
+    let after = skip_trivia(bytes, ident_pos + keyword.len());
+    if bytes.get(after) != Some(&b'(') {
+        return None;
+    }
+    let close = scan_balanced_delimiter(bytes, after, b'(', b')')?;
+    if skip_trivia(bytes, close + 1) != bytes.len() {
+        return None;
+    }
+    Some(&bytes[after + 1..close])
+}
+
+fn eval_cfg_predicate(bytes: &[u8], depth: usize) -> Result<CfgEval, String> {
+    if depth > MAX_CFG_ATTR_DEPTH {
+        return Err(format!(
+            "malformed cfg_attr attribute (nesting depth exceeds {MAX_CFG_ATTR_DEPTH}): {}",
+            String::from_utf8_lossy(bytes)
+        ));
+    }
+    let pos = skip_trivia(bytes, 0);
+    if pos >= bytes.len() {
+        return Ok(CfgEval::Unknown);
+    }
+    if let Some(inside) = cfg_call_arguments(bytes, pos, b"all") {
+        let mut result = CfgEval::True;
+        for item in split_meta_items(inside)? {
+            if skip_trivia(item, 0) >= item.len() {
+                continue;
+            }
+            match eval_cfg_predicate(item, depth + 1)? {
+                CfgEval::False => return Ok(CfgEval::False),
+                CfgEval::Unknown => result = CfgEval::Unknown,
+                CfgEval::True => {}
+            }
+        }
+        return Ok(result);
+    }
+    if let Some(inside) = cfg_call_arguments(bytes, pos, b"any") {
+        let mut result = CfgEval::False;
+        for item in split_meta_items(inside)? {
+            if skip_trivia(item, 0) >= item.len() {
+                continue;
+            }
+            match eval_cfg_predicate(item, depth + 1)? {
+                CfgEval::True => return Ok(CfgEval::True),
+                CfgEval::Unknown => result = CfgEval::Unknown,
+                CfgEval::False => {}
+            }
+        }
+        return Ok(result);
+    }
+    if let Some(inside) = cfg_call_arguments(bytes, pos, b"not") {
+        let mut predicate: Option<&[u8]> = None;
+        for item in split_meta_items(inside)? {
+            if skip_trivia(item, 0) >= item.len() {
+                continue;
+            }
+            if predicate.replace(item).is_some() {
+                return Ok(CfgEval::Unknown);
+            }
+        }
+        let Some(predicate) = predicate else {
+            return Ok(CfgEval::Unknown);
+        };
+        return Ok(match eval_cfg_predicate(predicate, depth + 1)? {
+            CfgEval::True => CfgEval::False,
+            CfgEval::False => CfgEval::True,
+            CfgEval::Unknown => CfgEval::Unknown,
+        });
+    }
+    Ok(CfgEval::Unknown)
+}
+
 /// Whether an outer attribute is a `#[cfg(...)]` gate, including a `cfg(...)`
 /// nested inside a `cfg_attr(...)` attribute payload (raw `r#` spellings
-/// included).
+/// included). Trivial always-true predicates such as `cfg(all())`,
+/// `cfg(not(any()))`, and `cfg_attr(any(), cfg(...))` are not gates because
+/// they never disable the annotated item; unknown predicates remain gates so
+/// callers preserve their fail-closed behavior.
 fn attribute_is_cfg_gate(attr_inner: &str) -> Result<bool, String> {
     meta_contains_cfg_gate(attr_inner.as_bytes(), 0)
 }
@@ -1976,7 +2170,17 @@ fn meta_contains_cfg_gate(bytes: &[u8], depth: usize) -> Result<bool, String> {
             String::from_utf8_lossy(bytes)
         ));
     }
-    for item in split_meta_items(bytes)? {
+    let items = split_meta_items(bytes)?;
+    meta_items_can_disable(&items, depth)
+}
+
+fn meta_items_can_disable(items: &[&[u8]], depth: usize) -> Result<bool, String> {
+    if depth > MAX_CFG_ATTR_DEPTH {
+        return Err(format!(
+            "malformed cfg_attr attribute (nesting depth exceeds {MAX_CFG_ATTR_DEPTH})"
+        ));
+    }
+    for &item in items {
         let pos = skip_trivia(item, 0);
         if pos >= item.len() {
             continue;
@@ -1988,7 +2192,13 @@ fn meta_contains_cfg_gate(bytes: &[u8], depth: usize) -> Result<bool, String> {
         {
             let after = skip_trivia(item, ident_pos + 3);
             if item.get(after) == Some(&b'(') {
-                return Ok(true);
+                let Some(close) = scan_balanced_delimiter(item, after, b'(', b')') else {
+                    return Ok(true);
+                };
+                let value = eval_cfg_predicate(&item[after + 1..close], depth + 1)?;
+                if value != CfgEval::True {
+                    return Ok(true);
+                }
             }
         }
         if keyword_matches_at(item, ident_pos, b"cfg_attr")
@@ -1999,19 +2209,35 @@ fn meta_contains_cfg_gate(bytes: &[u8], depth: usize) -> Result<bool, String> {
             if item.get(after) != Some(&b'(') {
                 return Err(format!(
                     "malformed cfg_attr attribute (missing `(`): {}",
-                    String::from_utf8_lossy(bytes)
+                    String::from_utf8_lossy(item)
                 ));
             }
             let Some(close) = scan_balanced_delimiter(item, after, b'(', b')') else {
                 return Err(format!(
                     "malformed cfg_attr attribute (unterminated meta list): {}",
-                    String::from_utf8_lossy(bytes)
+                    String::from_utf8_lossy(item)
                 ));
             };
-            for nested in split_meta_items(&item[after + 1..close])? {
-                if meta_contains_cfg_gate(nested, depth + 1)? {
-                    return Ok(true);
-                }
+            if skip_trivia(item, close + 1) != item.len() {
+                return Err(format!(
+                    "malformed cfg_attr attribute (trailing tokens): {}",
+                    String::from_utf8_lossy(item)
+                ));
+            }
+            let parts = split_meta_items(&item[after + 1..close])?;
+            let mut parts_iter = parts.into_iter();
+            let condition = parts_iter.next().unwrap_or(&[]);
+            let condition_value = if skip_trivia(condition, 0) >= condition.len() {
+                CfgEval::Unknown
+            } else {
+                eval_cfg_predicate(condition, depth + 1)?
+            };
+            if condition_value == CfgEval::False {
+                continue;
+            }
+            let payloads: Vec<&[u8]> = parts_iter.collect();
+            if meta_items_can_disable(&payloads, depth + 1)? {
+                return Ok(true);
             }
         }
     }
@@ -2143,7 +2369,8 @@ fn extract_module_targets(
     let mut targets = Vec::new();
     let mut plain_targets = Vec::new();
     let mut pending_paths: Vec<(String, bool)> = Vec::new();
-    let mut pending_cfg_gated = false;
+    let mut pending_cfg_gated: Vec<bool> = vec![false];
+    let mut root_cfg_gated = false;
     let mut pending_mod: Option<PendingMod> = None;
     let mut brace_stack: Vec<BraceFrame> = Vec::new();
     let mut pos = 0usize;
@@ -2161,6 +2388,14 @@ fn extract_module_targets(
                     && bytes[after_bang] == b'['
                     && let Some(end) = scan_balanced_attr(bytes, after_bang)
                 {
+                    let inner = &content[after_bang + 1..end];
+                    if attribute_is_cfg_gate(inner)? {
+                        if let Some(top) = brace_stack.last_mut() {
+                            top.cfg_gated = true;
+                        } else {
+                            root_cfg_gated = true;
+                        }
+                    }
                     pos = end + 1;
                     continue;
                 }
@@ -2176,8 +2411,10 @@ fn extract_module_targets(
                 if !paths.is_empty() {
                     pending_paths = paths;
                 }
-                if attribute_is_cfg_gate(inner)? {
-                    pending_cfg_gated = true;
+                if attribute_is_cfg_gate(inner)?
+                    && let Some(last) = pending_cfg_gated.last_mut()
+                {
+                    *last = true;
                 }
                 pos = end + 1;
                 continue;
@@ -2192,7 +2429,8 @@ fn extract_module_targets(
             && matches!(bytes.get(terminator), Some(b'{' | b';'))
         {
             let attr_paths = std::mem::take(&mut pending_paths);
-            let cfg_gated = std::mem::replace(&mut pending_cfg_gated, false);
+            let cfg_gated = pending_cfg_gated.iter().any(|&gated| gated);
+            pending_cfg_gated.fill(false);
             pending_mod = Some(PendingMod {
                 name: path,
                 attr_paths,
@@ -2203,10 +2441,11 @@ fn extract_module_targets(
         }
         match byte {
             b'{' => {
-                let parent_cfg_gated = brace_stack.last().is_some_and(|frame| frame.cfg_gated);
+                let parent_cfg_gated =
+                    root_cfg_gated || brace_stack.last().is_some_and(|frame| frame.cfg_gated);
                 let parent_module_depth = brace_stack.last().map_or(0, |frame| frame.module_depth);
                 let pending = pending_mod.take();
-                let pending_cfg = std::mem::replace(&mut pending_cfg_gated, false);
+                let pending_cfg = pending_cfg_gated.iter().any(|&gated| gated);
                 let is_inline_module = pending.is_some();
                 let module_depth = if is_inline_module {
                     let next = parent_module_depth + 1;
@@ -2252,7 +2491,10 @@ fn extract_module_targets(
                         if alternatives.is_empty() {
                             alternatives.push(Vec::new());
                         }
-                        (alternatives, pending.cfg_gated || conditional_path)
+                        (
+                            alternatives,
+                            pending.cfg_gated || conditional_path || pending_cfg,
+                        )
                     }
                     None => (vec![Vec::new()], pending_cfg),
                 };
@@ -2262,7 +2504,8 @@ fn extract_module_targets(
                     module_depth,
                 });
                 pending_paths.clear();
-                pending_cfg_gated = false;
+                pending_cfg_gated.fill(false);
+                pending_cfg_gated.push(false);
                 pos += 1;
             }
             b'}' => {
@@ -2271,53 +2514,75 @@ fn extract_module_targets(
                 }
                 pending_mod = None;
                 pending_paths.clear();
-                pending_cfg_gated = false;
+                if pending_cfg_gated.len() > 1 {
+                    pending_cfg_gated.pop();
+                }
+                if let Some(last) = pending_cfg_gated.last_mut() {
+                    *last = false;
+                }
                 pos += 1;
             }
-            b';' => {
-                let frame_cfg_gated = brace_stack.last().is_some_and(|frame| frame.cfg_gated);
-                if let Some(pending) = pending_mod.take() {
-                    let mut inline_alternatives: Vec<Vec<String>> = vec![Vec::new()];
-                    for frame in &brace_stack {
-                        let mut next: Vec<Vec<String>> = Vec::new();
-                        let mut seen: BTreeSet<Vec<String>> = BTreeSet::new();
-                        for combo in &inline_alternatives {
-                            for alt in &frame.components {
-                                let mut merged = combo.clone();
-                                merged.extend(alt.iter().cloned());
-                                if seen.insert(merged.clone()) {
-                                    if next.len() >= MAX_INLINE_PATH_ALTERNATIVES {
-                                        return Err(format!(
-                                            "inline module path alternatives exceed {MAX_INLINE_PATH_ALTERNATIVES}: {}",
-                                            String::from_utf8_lossy(bytes)
-                                        ));
+            b'(' | b'[' => {
+                pending_cfg_gated.push(false);
+                pos += 1;
+            }
+            b')' | b']' => {
+                if pending_cfg_gated.len() > 1 {
+                    pending_cfg_gated.pop();
+                }
+                pos += 1;
+            }
+            b',' | b';' => {
+                if let Some(last) = pending_cfg_gated.last_mut() {
+                    *last = false;
+                }
+                if byte == b';' {
+                    let frame_cfg_gated =
+                        root_cfg_gated || brace_stack.last().is_some_and(|frame| frame.cfg_gated);
+                    if let Some(pending) = pending_mod.take() {
+                        let mut inline_alternatives: Vec<Vec<String>> = vec![Vec::new()];
+                        for frame in &brace_stack {
+                            let mut next: Vec<Vec<String>> = Vec::new();
+                            let mut seen: BTreeSet<Vec<String>> = BTreeSet::new();
+                            for combo in &inline_alternatives {
+                                for alt in &frame.components {
+                                    let mut merged = combo.clone();
+                                    merged.extend(alt.iter().cloned());
+                                    if seen.insert(merged.clone()) {
+                                        if next.len() >= MAX_INLINE_PATH_ALTERNATIVES {
+                                            return Err(format!(
+                                                "inline module path alternatives exceed {MAX_INLINE_PATH_ALTERNATIVES}: {}",
+                                                String::from_utf8_lossy(bytes)
+                                            ));
+                                        }
+                                        next.push(merged);
                                     }
-                                    next.push(merged);
                                 }
                             }
+                            inline_alternatives = next;
                         }
-                        inline_alternatives = next;
-                    }
-                    if inline_alternatives.is_empty() {
-                        inline_alternatives.push(Vec::new());
-                    }
-                    if pending.attr_paths.is_empty() {
-                        plain_targets.push(PlainModTarget {
-                            name: pending.name,
-                            inline_modules: inline_alternatives,
-                        });
-                    } else {
-                        for (target_path, conditional_path) in pending.attr_paths {
-                            targets.push(PathModuleTarget {
-                                path: target_path,
-                                inline_modules: inline_alternatives.clone(),
-                                cfg_gated: pending.cfg_gated || frame_cfg_gated || conditional_path,
+                        if inline_alternatives.is_empty() {
+                            inline_alternatives.push(Vec::new());
+                        }
+                        if pending.attr_paths.is_empty() {
+                            plain_targets.push(PlainModTarget {
+                                name: pending.name,
+                                inline_modules: inline_alternatives,
                             });
+                        } else {
+                            for (target_path, conditional_path) in pending.attr_paths {
+                                targets.push(PathModuleTarget {
+                                    path: target_path,
+                                    inline_modules: inline_alternatives.clone(),
+                                    cfg_gated: pending.cfg_gated
+                                        || frame_cfg_gated
+                                        || conditional_path,
+                                });
+                            }
                         }
                     }
+                    pending_paths.clear();
                 }
-                pending_paths.clear();
-                pending_cfg_gated = false;
                 pos += 1;
             }
             _ => pos += 1,
@@ -2380,6 +2645,9 @@ enum StringifyTokenKind {
 struct StringifyToken {
     kind: StringifyTokenKind,
     space_after: bool,
+    /// True for synthesized doc-comment attribute tokens: rustc's token
+    /// stream always separates a doc attribute from the following token.
+    force_space_after: bool,
 }
 
 fn stringify_literal_span(bytes: &[u8], pos: usize) -> Option<usize> {
@@ -2421,7 +2689,7 @@ fn is_stringify_doc_comment(bytes: &[u8], pos: usize) -> bool {
     rest.starts_with(b"/**") && !rest.starts_with(b"/**/") && !rest.starts_with(b"/***")
 }
 
-fn skip_stringify_trivia(bytes: &[u8], mut pos: usize) -> Result<usize, String> {
+fn skip_stringify_trivia(bytes: &[u8], mut pos: usize) -> usize {
     let n = bytes.len();
     loop {
         while pos < n {
@@ -2433,17 +2701,155 @@ fn skip_stringify_trivia(bytes: &[u8], mut pos: usize) -> Result<usize, String> 
         }
         if pos + 1 < n && bytes[pos] == b'/' && (bytes[pos + 1] == b'/' || bytes[pos + 1] == b'*') {
             if is_stringify_doc_comment(bytes, pos) {
-                return Err(format!(
-                    "malformed include! stringify! macro (doc comments are not statically renderable): {}",
-                    String::from_utf8_lossy(bytes)
-                ));
+                // Doc comments are tokens (`#[doc = ...]`), not trivia.
+                break;
             }
             pos = skip_lexed_token(bytes, pos).unwrap_or(n);
             continue;
         }
         break;
     }
-    Ok(pos)
+    pos
+}
+
+/// Render the raw string literal rustc's doc-comment expansion uses:
+/// `r"..."`, with enough `#` delimiters to exclude any `"`/`"#` sequence in
+/// the payload.
+fn stringify_doc_raw_literal(content: &str) -> String {
+    let mut hashes = 0usize;
+    if content.contains('"') {
+        hashes = 1;
+        let bytes = content.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                let mut run = 0usize;
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j] == b'#' {
+                    run += 1;
+                    j += 1;
+                }
+                if run + 1 > hashes {
+                    hashes = run + 1;
+                }
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    let fence = "#".repeat(hashes);
+    format!("r{fence}\"{content}\"{fence}")
+}
+
+/// Build the token sequence rustc synthesizes for a doc comment inside
+/// `stringify!`: `#[doc = r"..."]` for outer docs and `#![doc = r"..."]` for
+/// inner docs.
+fn stringify_doc_attr_tokens(content: &str, inner_doc: bool) -> Vec<StringifyToken> {
+    let document = StringifyToken {
+        kind: StringifyTokenKind::Word {
+            text: "doc".to_string(),
+            kind: StringifyWordKind::Ident { raw: false },
+        },
+        space_after: true,
+        force_space_after: false,
+    };
+    let equals = StringifyToken {
+        kind: StringifyTokenKind::Punct {
+            text: "=".to_string(),
+            kind: StringifyPunctKind::Other,
+        },
+        space_after: true,
+        force_space_after: false,
+    };
+    let literal = StringifyToken {
+        kind: StringifyTokenKind::Word {
+            text: stringify_doc_raw_literal(content),
+            kind: StringifyWordKind::Literal,
+        },
+        space_after: false,
+        force_space_after: false,
+    };
+    let group = StringifyToken {
+        kind: StringifyTokenKind::Group {
+            delim: b'[',
+            inner: vec![document, equals, literal],
+            open_alone: false,
+        },
+        space_after: false,
+        force_space_after: true,
+    };
+    let mut tokens = vec![StringifyToken {
+        kind: StringifyTokenKind::Punct {
+            text: "#".to_string(),
+            kind: StringifyPunctKind::Pound,
+        },
+        space_after: false,
+        force_space_after: false,
+    }];
+    if inner_doc {
+        tokens.push(StringifyToken {
+            kind: StringifyTokenKind::Punct {
+                text: "!".to_string(),
+                kind: StringifyPunctKind::Bang,
+            },
+            space_after: false,
+            force_space_after: false,
+        });
+    }
+    tokens.push(group);
+    tokens
+}
+
+fn stringify_doc_comment_tokens(
+    bytes: &[u8],
+    pos: usize,
+) -> Result<(Vec<StringifyToken>, usize), String> {
+    let n = bytes.len();
+    let rest = &bytes[pos..];
+    let (inner_doc, content_start, content_end, end) = if rest.starts_with(b"///") {
+        let mut line_end = pos + 3;
+        while line_end < n && bytes[line_end] != b'\n' && bytes[line_end] != b'\r' {
+            line_end += 1;
+        }
+        (false, pos + 3, line_end, line_end)
+    } else if rest.starts_with(b"//!") {
+        let mut line_end = pos + 3;
+        while line_end < n && bytes[line_end] != b'\n' && bytes[line_end] != b'\r' {
+            line_end += 1;
+        }
+        (true, pos + 3, line_end, line_end)
+    } else {
+        let inner_doc = rest.starts_with(b"/*!");
+        let mut depth = 1usize;
+        let mut cursor = pos + 2;
+        let close_start;
+        loop {
+            if cursor + 1 >= n {
+                return Err(format!(
+                    "malformed include! stringify! macro (unterminated doc comment): {}",
+                    String::from_utf8_lossy(bytes)
+                ));
+            }
+            if bytes[cursor] == b'/' && bytes[cursor + 1] == b'*' {
+                depth += 1;
+                cursor += 2;
+            } else if bytes[cursor] == b'*' && bytes[cursor + 1] == b'/' {
+                depth -= 1;
+                if depth == 0 {
+                    close_start = cursor;
+                    break;
+                }
+                cursor += 2;
+            } else {
+                cursor += 1;
+            }
+        }
+        (inner_doc, pos + 3, close_start, close_start + 2)
+    };
+    let content = std::str::from_utf8(&bytes[content_start..content_end])
+        .map_err(|err| format!("include! stringify! doc comment is not valid UTF-8: {err}"))?;
+    Ok((stringify_doc_attr_tokens(content, inner_doc), end))
 }
 
 fn stringify_punct_len(bytes: &[u8], pos: usize) -> usize {
@@ -2525,12 +2931,12 @@ fn parse_stringify_stream(
 ) -> Result<(Vec<StringifyToken>, bool), String> {
     let n = bytes.len();
     let content_start = *pos;
-    let mut cursor = skip_stringify_trivia(bytes, *pos)?;
+    let mut cursor = skip_stringify_trivia(bytes, *pos);
     let open_alone = cursor > content_start;
     let mut tokens: Vec<StringifyToken> = Vec::new();
     loop {
         let gap_start = cursor;
-        cursor = skip_stringify_trivia(bytes, cursor)?;
+        cursor = skip_stringify_trivia(bytes, cursor);
         let gap = cursor > gap_start;
         if let Some(last) = tokens.last_mut() {
             last.space_after = gap;
@@ -2564,6 +2970,12 @@ fn parse_stringify_stream(
         }
         let start = cursor;
         let b = bytes[cursor];
+        if is_stringify_doc_comment(bytes, cursor) {
+            let (doc_tokens, end) = stringify_doc_comment_tokens(bytes, cursor)?;
+            cursor = end;
+            tokens.extend(doc_tokens);
+            continue;
+        }
         if matches!(b, b'(' | b'[' | b'{') {
             let close = match b {
                 b'(' => b')',
@@ -2581,6 +2993,7 @@ fn parse_stringify_stream(
                     open_alone: inner_open_alone,
                 },
                 space_after: false,
+                force_space_after: false,
             });
             continue;
         }
@@ -2595,6 +3008,7 @@ fn parse_stringify_stream(
                     kind: StringifyWordKind::Literal,
                 },
                 space_after: false,
+                force_space_after: false,
             });
             continue;
         }
@@ -2636,6 +3050,7 @@ fn parse_stringify_stream(
                         kind: StringifyWordKind::Ident { raw: raw_ident },
                     },
                     space_after: false,
+                    force_space_after: false,
                 });
                 continue;
             }
@@ -2645,10 +3060,23 @@ fn parse_stringify_stream(
             while end < n && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
                 end += 1;
             }
-            if bytes.get(end) == Some(&b'.') && bytes.get(end + 1).is_some_and(u8::is_ascii_digit) {
-                end += 1;
-                while end < n && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
-                    end += 1;
+            if bytes.get(end) == Some(&b'.') {
+                let after_dot = end + 1;
+                let after_byte = bytes.get(after_dot).copied();
+                let followed_by_digit_or_underscore =
+                    matches!(after_byte, Some(b'0'..=b'9' | b'_'));
+                let followed_by_ident_start =
+                    char_at(bytes, after_dot).is_some_and(|(ch, _)| is_rust_xid_start(ch));
+                let followed_by_dot = after_byte == Some(b'.');
+                if followed_by_digit_or_underscore {
+                    end = after_dot;
+                    while end < n && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                        end += 1;
+                    }
+                } else if !followed_by_ident_start && !followed_by_dot {
+                    // Trailing-dot decimal float (`1.` followed by whitespace,
+                    // punctuation, or EOF).
+                    end = after_dot;
                 }
             }
             let text = std::str::from_utf8(&bytes[start..end])
@@ -2661,6 +3089,7 @@ fn parse_stringify_stream(
                     kind: StringifyWordKind::Literal,
                 },
                 space_after: false,
+                force_space_after: false,
             });
             continue;
         }
@@ -2698,6 +3127,7 @@ fn parse_stringify_stream(
             tokens.push(StringifyToken {
                 kind,
                 space_after: false,
+                force_space_after: false,
             });
             continue;
         }
@@ -2717,6 +3147,7 @@ fn parse_stringify_stream(
         tokens.push(StringifyToken {
             kind: StringifyTokenKind::Punct { text, kind },
             space_after: false,
+            force_space_after: false,
         });
     }
 }
@@ -2803,7 +3234,7 @@ fn stringify_space_between(first: &StringifyToken, second: &StringifyToken) -> b
         (
             StringifyTokenKind::Word {
                 text,
-                kind: Ident { raw: false },
+                kind: Ident { .. },
             },
             StringifyTokenKind::Punct { kind: Bang, .. },
         ) if !stringify_ident_is_reserved(text) => false,
@@ -2861,7 +3292,7 @@ fn render_stringify_tokens(tokens: &[StringifyToken], out: &mut String) {
                 out.push(close);
             }
         }
-        if token.space_after
+        if (token.space_after || token.force_space_after)
             && let Some(next) = tokens.get(idx + 1)
             && stringify_space_between(token, next)
         {
@@ -3259,8 +3690,13 @@ fn extract_include_targets(
     let bytes = content.as_bytes();
     let n = bytes.len();
     let mut targets = Vec::new();
-    let mut pending_cfg_gated = false;
+    // Per-delimiter-scope pending outer `#[cfg]` gate flags: index 0 is the
+    // file/root scope, each open `(`/`[`/`{` pushes a nested scope so a
+    // parameter-list attribute is cleared when its delimiter closes and can
+    // never leak into a function body.
+    let mut pending_cfg_gated: Vec<bool> = vec![false];
     let mut brace_stack: Vec<bool> = Vec::new();
+    let mut root_cfg_gated = false;
     let mut pos = 0usize;
     while pos < n {
         if let Some(next) = skip_lexed_token(bytes, pos) {
@@ -3276,6 +3712,14 @@ fn extract_include_targets(
                     && bytes[after_bang] == b'['
                     && let Some(end) = scan_balanced_attr(bytes, after_bang)
                 {
+                    let inner = &content[after_bang + 1..end];
+                    if attribute_is_cfg_gate(inner)? {
+                        if let Some(top) = brace_stack.last_mut() {
+                            *top = true;
+                        } else {
+                            root_cfg_gated = true;
+                        }
+                    }
                     pos = end + 1;
                     continue;
                 }
@@ -3287,8 +3731,10 @@ fn extract_include_targets(
                 && let Some(end) = scan_balanced_attr(bytes, after_hash)
             {
                 let inner = &content[after_hash + 1..end];
-                if attribute_is_cfg_gate(inner)? {
-                    pending_cfg_gated = true;
+                if attribute_is_cfg_gate(inner)?
+                    && let Some(last) = pending_cfg_gated.last_mut()
+                {
+                    *last = true;
                 }
                 pos = end + 1;
                 continue;
@@ -3297,21 +3743,39 @@ fn extract_include_targets(
             continue;
         }
         match byte {
+            b'(' | b'[' => {
+                pending_cfg_gated.push(false);
+                pos += 1;
+                continue;
+            }
+            b')' | b']' => {
+                if pending_cfg_gated.len() > 1 {
+                    pending_cfg_gated.pop();
+                }
+                pos += 1;
+                continue;
+            }
             b'{' => {
-                let parent_gated = brace_stack.last().copied().unwrap_or(false);
-                brace_stack.push(parent_gated || pending_cfg_gated);
-                pending_cfg_gated = false;
+                let parent_gated = root_cfg_gated || brace_stack.last().copied().unwrap_or(false);
+                let pending_gated = pending_cfg_gated.iter().any(|&gated| gated);
+                brace_stack.push(parent_gated || pending_gated);
+                pending_cfg_gated.fill(false);
+                pending_cfg_gated.push(false);
                 pos += 1;
                 continue;
             }
             b'}' => {
                 brace_stack.pop();
-                pending_cfg_gated = false;
+                if pending_cfg_gated.len() > 1 {
+                    pending_cfg_gated.pop();
+                }
                 pos += 1;
                 continue;
             }
-            b';' => {
-                pending_cfg_gated = false;
+            b';' | b',' => {
+                if let Some(last) = pending_cfg_gated.last_mut() {
+                    *last = false;
+                }
                 pos += 1;
                 continue;
             }
@@ -3329,13 +3793,13 @@ fn extract_include_targets(
                     if let Some((decoded, end)) =
                         evaluate_include_argument(bytes, value_pos, 0, manifest_dir)?
                     {
-                        let cfg_gated =
-                            pending_cfg_gated || brace_stack.last().copied().unwrap_or(false);
+                        let cfg_gated = root_cfg_gated
+                            || brace_stack.last().copied().unwrap_or(false)
+                            || pending_cfg_gated.iter().any(|&gated| gated);
                         targets.push(IncludeTarget {
                             argument: decoded,
                             cfg_gated,
                         });
-                        pending_cfg_gated = false;
                         pos = end;
                         continue;
                     }
@@ -5010,22 +5474,20 @@ fn collect_rs_files(root: &Path) -> Result<Vec<String>, String> {
 /// from [`std::fs::DirEntry::file_type`] (an lstat-style call that does not
 /// follow symlinks): directories are recursed into only when that reports a
 /// real directory; symlinks are reported as [`WalkEntryKind::Symlink`] and
-/// never followed. `.git`, Cargo build (`target`) directories, and directories
-/// ignored by the root `.gitignore` are skipped so metadata/build/fixture
-/// content cannot affect audit or symlink rejection.
+/// never followed. Only `.git` directories and the repository-root Cargo build
+/// (`target`) directory are skipped; candidate-controlled `.gitignore` files
+/// are never consulted by security walks.
 fn walk_tree(
     root: &Path,
     dir: &Path,
     visit: &mut impl FnMut(&str, &str, WalkEntryKind),
 ) -> Result<(), String> {
-    let ignore_patterns = load_root_gitignore_patterns(root);
-    walk_tree_filtered(root, dir, &ignore_patterns, visit)
+    walk_tree_filtered(root, dir, visit)
 }
 
 fn walk_tree_filtered(
     root: &Path,
     dir: &Path,
-    ignore_patterns: &[String],
     visit: &mut impl FnMut(&str, &str, WalkEntryKind),
 ) -> Result<(), String> {
     let mut entries: Vec<(String, PathBuf, fs::FileType)> = Vec::new();
@@ -5043,16 +5505,12 @@ fn walk_tree_filtered(
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (name, path, ft) in entries {
-        if matches!(name.as_str(), ".git" | "target") {
+        if name == ".git" || (dir == root && name == "target") {
             continue;
         }
         let rel_str = rel_path_string(root, &path)?;
-        let stripped_rel = rel_str.strip_prefix("./").unwrap_or(&rel_str);
         if ft.is_dir() {
-            if directory_is_gitignored(stripped_rel, ignore_patterns) {
-                continue;
-            }
-            walk_tree_filtered(root, &path, ignore_patterns, visit)?;
+            walk_tree_filtered(root, &path, visit)?;
         } else if ft.is_file() {
             visit(&rel_str, &name, WalkEntryKind::File);
         } else if ft.is_symlink() {
@@ -7991,6 +8449,15 @@ mod diff_audit_tests {
             ("stringify!(evil . /* c */ inc)", "evil.inc"),
             ("stringify!(#[ a ])", "#[a]"),
             ("stringify!(r#match . x)", "r#match.x"),
+            ("stringify!(1. x)", "1. x"),
+            ("stringify!(1. 0)", "1. 0"),
+            ("stringify!(1. ;)", "1.;"),
+            ("stringify!(1. .)", "1.."),
+            ("stringify!(1..)", "1.."),
+            ("stringify!(1..2)", "1..2"),
+            ("stringify!(2.)", "2."),
+            ("stringify!(r#foo ! (bar))", "r#foo! (bar)"),
+            ("stringify!(r#foo!(bar))", "r#foo!(bar)"),
         ] {
             let bytes = expr.as_bytes();
             let pos = skip_trivia(bytes, 0);
@@ -8050,17 +8517,296 @@ mod diff_audit_tests {
         collect_crate_lints(&root).expect("include! inside a cfg-gated module body is tolerated");
     }
 
+    #[test]
+    fn audit117_stringify_doc_comments_render_like_rustc() {
+        for (expr, expected) in [
+            ("stringify!(/// hi\n)", "#[doc = r\" hi\"]"),
+            ("stringify!(//! hi\n)", "#![doc = r\" hi\"]"),
+            ("stringify!(///hi\n)", "#[doc = r\"hi\"]"),
+            ("stringify!(/** hi */)", "#[doc = r\" hi \"]"),
+            ("stringify!(/*! hi */)", "#![doc = r\" hi \"]"),
+            ("stringify!(/**hi*/)", "#[doc = r\"hi\"]"),
+            ("stringify!(a /** hi */ b)", "a #[doc = r\" hi \"] b"),
+            ("stringify!(a/** hi */b)", "a#[doc = r\" hi \"] b"),
+            ("stringify!(a /*! hi */ b)", "a #![doc = r\" hi \"] b"),
+            (
+                "stringify!(/** h1 */ /** h2 */)",
+                "#[doc = r\" h1 \"] #[doc = r\" h2 \"]",
+            ),
+            (
+                "stringify!(/** a \"b\" c */)",
+                "#[doc = r#\" a \"b\" c \"#]",
+            ),
+            (
+                "stringify!(/** a \"#\" b */)",
+                "#[doc = r##\" a \"#\" b \"##]",
+            ),
+            ("stringify!(/** a\nb */)", "#[doc = r\" a\nb \"]"),
+            (
+                "stringify!(/// a\n/// b\n)",
+                "#[doc = r\" a\"] #[doc = r\" b\"]",
+            ),
+            ("stringify!(/*** hi */)", ""),
+            ("stringify!(/**/)", ""),
+            ("stringify!({/** hi */})", "{#[doc = r\" hi \"]}"),
+            ("stringify!({ /** hi */ })", "{ #[doc = r\" hi \"] }"),
+            ("stringify!(f(/// hi\n))", "f(#[doc = r\" hi\"])"),
+            ("stringify!(/** a */,b)", "#[doc = r\" a \"],b"),
+            ("stringify!(/** a */. b)", "#[doc = r\" a \"].b"),
+            ("stringify!(/** a */!b)", "#[doc = r\" a \"] !b"),
+        ] {
+            let bytes = expr.as_bytes();
+            let pos = skip_trivia(bytes, 0);
+            let (value, end) = evaluate_include_argument(bytes, pos, 0, "")
+                .unwrap_or_else(|err| panic!("{expr}: {err}"))
+                .unwrap_or_else(|| panic!("{expr}: not statically resolvable"));
+            assert_eq!(value.text, expected, "expr: {expr:?}");
+            assert_eq!(skip_trivia(bytes, end), bytes.len(), "expr: {expr:?}");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn audit117_manifest_dir_exact_crate_roots_and_workspace_dep_resolution() {
+        // (a) A nested workspace member under the enclosing package's `src`
+        // is a reserved decoy; the crate root stays owned by `crates/foo`.
+        let nested = scratch("audit117-nested-member-src");
+        write_cargo_toml(
+            &nested,
+            "[workspace]\nmembers = [\"crates/foo\", \"crates/foo/src\"]\n",
+        );
+        for (dir, name) in [("crates/foo", "foo"), ("crates/foo/src", "foo-src")] {
+            write_cargo_toml(
+                &nested.join(dir),
+                &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+            );
+        }
+        fs::create_dir_all(nested.join("crates/foo/src")).unwrap();
+        fs::write(nested.join("crates/foo/src/lib.rs"), "pub fn foo() {}\n").unwrap();
+        let layout = collect_crate_roots(&nested).expect("nested layout collected");
+        assert!(
+            !layout.package_dirs.contains("crates/foo/src"),
+            "reserved-dir guard must reject workspace member crates/foo/src: {:?}",
+            layout.package_dirs
+        );
+        assert_eq!(
+            layout.manifest_dir_for("./crates/foo/src/lib.rs"),
+            "crates/foo"
+        );
+        assert_eq!(
+            layout
+                .crate_roots
+                .get("./crates/foo/src/lib.rs")
+                .map(String::as_str),
+            Some("crates/foo")
+        );
+
+        // Exact crate-root ownership beats a nested package dir in the layout
+        // prefix fallback.
+        let mut manual = CrateLayout::default();
+        manual.package_dirs.insert(String::new());
+        manual.package_dirs.insert("crates/foo".to_string());
+        manual.package_dirs.insert("crates/foo/src".to_string());
+        manual.crate_roots.insert(
+            "./crates/foo/src/lib.rs".to_string(),
+            "crates/foo".to_string(),
+        );
+        assert_eq!(
+            manual.manifest_dir_for("./crates/foo/src/lib.rs"),
+            "crates/foo"
+        );
+
+        // (b) `{ workspace = true }` resolves through
+        // `[workspace.dependencies]`; direct workspace.dependencies and
+        // `[patch.*]` path targets are also real package owners.
+        let ws = scratch("audit117-workspace-dep-resolution");
+        write_cargo_toml(
+            &ws,
+            "[workspace]\n\
+             members = [\"crates/app\"]\n\
+             [workspace.dependencies]\n\
+             evil = { path = \"crates/evil\" }\n\
+             shared = { path = \"deps/shared\" }\n\
+             [patch.crates-io]\n\
+             patched = { path = \"crates/patched\" }\n",
+        );
+        write_cargo_toml(
+            &ws.join("crates/app"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\
+             [dependencies]\nevil = { workspace = true }\n",
+        );
+        for dir in ["crates/evil", "deps/shared", "crates/patched"] {
+            let name = dir.rsplit('/').next().unwrap();
+            write_cargo_toml(
+                &ws.join(dir),
+                &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+            );
+            fs::create_dir_all(ws.join(dir).join("src")).unwrap();
+            fs::write(
+                ws.join(dir).join("src/lib.rs"),
+                "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/evil.inc\"));\n",
+            )
+            .unwrap();
+            fs::write(
+                ws.join(dir).join("src/evil.inc"),
+                format!("#![allow({name}_ws_manifest_lint)]\npub fn evil() {{}}\n"),
+            )
+            .unwrap();
+        }
+        let layout = collect_crate_roots(&ws).expect("workspace layout collected");
+        for dir in ["crates/evil", "deps/shared", "crates/patched"] {
+            assert!(
+                layout.package_dirs.contains(dir),
+                "workspace path target {dir} must be a real package owner: {:?}",
+                layout.package_dirs
+            );
+            let rel = format!("./{dir}/src/lib.rs");
+            assert_eq!(layout.manifest_dir_for(&rel), dir);
+        }
+        let lints = collect_crate_lints(&ws).expect("workspace deps resolve manifest dirs");
+        for needle in [
+            "evil_ws_manifest_lint",
+            "shared_ws_manifest_lint",
+            "patched_ws_manifest_lint",
+        ] {
+            assert!(
+                lints.iter().any(|key| key.contains(needle)),
+                "manifest-dir include target for {needle} must be audited: {lints:?}"
+            );
+        }
+
+        // (c) Explicit non-`.rs` `[lib] path = "src/evil.inc"` target is
+        // seeded and its crate-level lint relaxation is audited.
+        let non_rs = scratch("audit117-nonrs-explicit-lib-target");
+        write_cargo_toml(
+            &non_rs,
+            "[package]\nname = \"x\"\nversion = \"0.1.0\"\n\n[lib]\npath = \"src/evil.inc\"\n",
+        );
+        fs::create_dir_all(non_rs.join("src")).unwrap();
+        fs::write(
+            non_rs.join("src/evil.inc"),
+            "#![allow(clippy::all)]\npub fn evil() {}\n",
+        )
+        .unwrap();
+        let lints = collect_crate_lints(&non_rs).expect("non-.rs lib target audited");
+        assert!(
+            lints
+                .iter()
+                .any(|key| key.contains("src/evil.inc") && key.contains("#![allow(clippy::all)]")),
+            "explicit non-.rs crate root must be seeded and lint-audited: {lints:?}"
+        );
+
+        // Stored crate-root pkg_dir is used as CARGO_MANIFEST_DIR even when
+        // the target lives outside the package directory.
+        let outside = scratch("audit117-outside-explicit-target");
+        write_cargo_toml(&outside, "[workspace]\nmembers = [\"crates/foo\"]\n");
+        write_cargo_toml(
+            &outside.join("crates/foo"),
+            "[package]\nname = \"foo\"\nversion = \"0.1.0\"\n\
+             [lib]\npath = \"../../shared/evil.inc\"\n",
+        );
+        fs::create_dir_all(outside.join("shared")).unwrap();
+        fs::write(
+            outside.join("shared/evil.inc"),
+            "#![allow(outside_target_lint)]\npub fn evil() {}\n",
+        )
+        .unwrap();
+        let layout = collect_crate_roots(&outside).expect("outside target layout collected");
+        assert_eq!(
+            layout.manifest_dir_for("./shared/evil.inc"),
+            "crates/foo",
+            "explicit crate-root key must carry its stored pkg_dir"
+        );
+        let lints = collect_crate_lints(&outside).expect("outside target lint audited");
+        assert!(
+            lints
+                .iter()
+                .any(|key| key.contains("shared/evil.inc") && key.contains("outside_target_lint")),
+            "outside explicit target must be lint-audited: {lints:?}"
+        );
+    }
+
+    #[test]
+    fn audit117_cfg_predicate_and_scope_tracking_fail_closed() {
+        assert!(!attribute_is_cfg_gate("cfg(all())").unwrap());
+        assert!(!attribute_is_cfg_gate("cfg(not(any()))").unwrap());
+        assert!(!attribute_is_cfg_gate("cfg_attr(any(), cfg(feature = \"x\"))").unwrap());
+        assert!(!attribute_is_cfg_gate("cfg_attr(all(), cfg(all()))").unwrap());
+        assert!(attribute_is_cfg_gate("cfg(any())").unwrap());
+        assert!(attribute_is_cfg_gate("cfg(feature = \"x\")").unwrap());
+        assert!(attribute_is_cfg_gate("cfg_attr(all(), cfg(feature = \"x\"))").unwrap());
+        assert!(!attribute_is_cfg_gate("cfg_attr(all(), allow(dead_code))").unwrap());
+
+        let rejected = [
+            "#[cfg(all())]\ninclude!(\"missing.inc\");\n",
+            "#[cfg(not(any()))]\ninclude!(\"missing.inc\");\n",
+            "#[cfg_attr(any(), cfg(feature = \"never\"))]\ninclude!(\"missing.inc\");\n",
+            "#![cfg(all())]\ninclude!(\"missing.inc\");\n",
+            "#[cfg(all())]\nmod m {\n    include!(\"missing.inc\");\n}\n",
+            "fn f(#[cfg(feature = \"never\")] x: u8) {\n    include!(\"missing.inc\");\n}\n",
+            "fn f(#[cfg(feature = \"never\")] x: u8, y: u8) {\n    include!(\"missing.inc\");\n}\n",
+        ];
+        for (idx, source) in rejected.iter().enumerate() {
+            let root = scratch(&format!("audit117-cfg-reject-{idx}"));
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::write(root.join("src/lib.rs"), source).unwrap();
+            let err = collect_crate_lints(&root)
+                .expect_err(&format!("source {idx} must fail closed: {source:?}"));
+            assert!(
+                err.contains("include! target `./src/missing.inc`"),
+                "source {idx} error: {err}"
+            );
+        }
+        for (idx, source) in [
+            "#[cfg(feature = \"never\")]\ninclude!(\"missing.inc\");\n",
+            "#[cfg(any())]\ninclude!(\"missing.inc\");\n",
+            "#[cfg_attr(all(), cfg(feature = \"never\"))]\ninclude!(\"missing.inc\");\n",
+            "#![cfg(feature = \"never\")]\ninclude!(\"missing.inc\");\n",
+            "mod m {\n    #![cfg(feature = \"never\")]\n    include!(\"missing.inc\");\n}\n",
+            "#[cfg(feature = \"never\")]\nfn f() {\n    include!(\"missing.inc\");\n}\n",
+            "fn f() {\n    #![cfg(feature = \"never\")]\n    include!(\"missing.inc\");\n}\n",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let root = scratch(&format!("audit117-cfg-allow-{idx}"));
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::write(root.join("src/lib.rs"), source).unwrap();
+            collect_crate_lints(&root)
+                .unwrap_or_else(|err| panic!("source {idx} must be gated: {err} / {source:?}"));
+        }
+    }
+
+    #[test]
+    fn audit117_glob_segments_match_is_iterative_and_bounded() {
+        assert!(glob_matches_path("**/**/**/src/*.rs", "a/b/c/src/x.rs"));
+        assert!(glob_matches_path("a/**/b", "a/b"));
+        assert!(!glob_matches_path("a/**/b", "a/c/d"));
+        let pattern = format!("{}/src/lib.rs", vec!["**"; 40].join("/"));
+        let start = std::time::Instant::now();
+        assert!(glob_matches_path(&pattern, "a/b/c/src/lib.rs"));
+        assert!(!glob_matches_path(
+            &format!("{}x", "**/".repeat(40)),
+            &"a/".repeat(200)
+        ));
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(5),
+            "glob matching must be iterative/bounded, took {elapsed:?}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
-    fn audit105_symlinks_inside_git_target_ignored_and_fixture_dirs_do_not_block() {
-        let root = scratch("audit105-symlink-ignored-dirs");
+    fn audit117_git_and_root_target_skipped_while_vendor_and_fixture_symlinks_reject() {
+        let root = scratch("audit117-symlink-ignored-dirs");
         let base = root.join("base");
         let cand = root.join("cand");
         for side in [base.as_path(), cand.as_path()] {
             fs::create_dir_all(side.join("src")).unwrap();
             fs::write(side.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
         }
-        fs::write(cand.join(".gitignore"), "ignored_dir/\n").unwrap();
+        fs::write(cand.join(".gitignore"), "vendor/\nignored_dir/\n").unwrap();
         let watched_target = root.join("watched_target");
         fs::create_dir_all(&watched_target).unwrap();
         fs::write(watched_target.join("lib.rs"), "pub fn hidden() {}\n").unwrap();
@@ -8070,22 +8816,87 @@ mod diff_audit_tests {
         )
         .unwrap();
 
-        for link_parent in [".git/objects", "target/debug", "ignored_dir"] {
+        // `.git` and the repository-root `target` directory stay skipped.
+        for link_parent in [".git/objects", "target/debug"] {
             fs::create_dir_all(cand.join(link_parent)).unwrap();
             std::os::unix::fs::symlink(&watched_target, cand.join(link_parent).join("link"))
                 .unwrap();
         }
-        // Committed fixture-like directory symlink also does not reject.
-        fs::create_dir_all(cand.join("tests/fixtures")).unwrap();
-        std::os::unix::fs::symlink(&watched_target, cand.join("tests/fixtures/link")).unwrap();
-
         let input = lint_input(Some(&base), Some(&cand));
         let outcome = run_static_checks(StaticCheckStage::LintsAndTests, &input)
-            .expect("ignored/fixture symlinks must not be a harness error");
+            .expect("skipped symlinks must not be a harness error");
         assert!(
             outcome.is_none(),
-            "symlinks in .git/target/ignored/fixture dirs must not reject: {:?}",
+            "symlinks inside .git and root target must not reject: {:?}",
             outcome.map(|rej| rej.reason)
         );
+
+        // A fixture-like directory symlink is no longer exempt.
+        fs::create_dir_all(cand.join("tests/fixtures")).unwrap();
+        std::os::unix::fs::symlink(&watched_target, cand.join("tests/fixtures/link")).unwrap();
+        let rej = expect_lint_rejection(&input, "fixture directory symlink must reject");
+        assert_reason_contains(&rej, "symlink");
+        assert_stdout0_contains(&rej, "tests/fixtures/link");
+        fs::remove_file(cand.join("tests/fixtures/link")).unwrap();
+
+        // A candidate `.gitignore`d directory is still walked and audited.
+        fs::create_dir_all(cand.join("vendor/evil")).unwrap();
+        std::os::unix::fs::symlink(&watched_target, cand.join("vendor/evil/link")).unwrap();
+        let rej = expect_lint_rejection(&input, "gitignored vendor symlink must reject");
+        assert_reason_contains(&rej, "symlink");
+        assert_stdout0_contains(&rej, "vendor/evil/link");
+        fs::remove_file(cand.join("vendor/evil/link")).unwrap();
+
+        fs::write(
+            cand.join("vendor/evil/Cargo.toml"),
+            "[package]\nname = \"evil\"\nversion = \"0.1.0\"\nbuild = \"custom_build.rs\"\n",
+        )
+        .unwrap();
+        let build_input = StaticCheckInput {
+            candidate_dir: Some(&cand),
+            ..StaticCheckInput::default()
+        };
+        let rej = run_static_checks(StaticCheckStage::BuildKeys, &build_input)
+            .expect("build-key scan must not be a harness error")
+            .expect("gitignored vendor build key must reject");
+        assert!(
+            rej.reason.contains("build-time code"),
+            "reason: {}",
+            rej.reason
+        );
+        assert!(
+            rej.stdout_lines
+                .iter()
+                .any(|line| line.contains("vendor/evil/Cargo.toml")),
+            "stdout: {:?}",
+            rej.stdout_lines
+        );
+
+        // Deep directory symlink targets fail closed at the 32-layer bound
+        // instead of silently returning false.
+        let deep_root = scratch("audit117-symlink-depth-cap");
+        let deep_base = deep_root.join("base");
+        let deep_cand = deep_root.join("cand");
+        for side in [deep_base.as_path(), deep_cand.as_path()] {
+            fs::create_dir_all(side.join("src")).unwrap();
+            fs::write(side.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        }
+        let mut deep_target = deep_root.join("deep_target");
+        fs::create_dir_all(&deep_target).unwrap();
+        for idx in 0..40 {
+            deep_target = deep_target.join(format!("d{idx}"));
+            fs::create_dir_all(&deep_target).unwrap();
+        }
+        fs::write(deep_target.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        fs::create_dir_all(deep_cand.join("tests/fixtures")).unwrap();
+        std::os::unix::fs::symlink(
+            deep_root.join("deep_target"),
+            deep_cand.join("tests/fixtures/deep"),
+        )
+        .unwrap();
+        let deep_input = lint_input(Some(&deep_base), Some(&deep_cand));
+        let rej = expect_lint_rejection(&deep_input, "deep directory symlink must fail closed");
+        assert_reason_contains(&rej, "symlink");
+        assert_stdout0_contains(&rej, "tests/fixtures/deep");
     }
 }

@@ -973,6 +973,9 @@ const SECRET_ENTRY_NAMES: &[&str] = &[
     ".npmrc",
     ".pypirc",
     ".yarnrc.yml",
+    ".yarnrc",
+    ".curlrc",
+    ".wgetrc",
     ".terraformrc",
     ".vault-token",
     ".s3cfg",
@@ -1087,6 +1090,12 @@ const CONFIG_CREDENTIAL_CHILDREN: &[(&str, &str, &str)] = &[
     ("pip", "XDG_CONFIG_HOME/pip", ".config/pip"),
     ("doctl", "XDG_CONFIG_HOME/doctl", ".config/doctl"),
     ("heroku", "XDG_CONFIG_HOME/heroku", ".config/heroku"),
+    (
+        "containers",
+        "XDG_CONFIG_HOME/containers",
+        ".config/containers",
+    ),
+    ("helm", "XDG_CONFIG_HOME/helm", ".config/helm"),
 ];
 
 /// Known credential child directories under an XDG data root / default
@@ -1132,6 +1141,14 @@ const CREDENTIAL_ENV_PATH_VARS: &[&str] = &[
     "CURL_HOME",
     "WGETRC",
     "SSH_AUTH_SOCK",
+    "YARN_RC_FILENAME",
+    "NPM_CONFIG_GLOBALCONFIG",
+    "HUB_CONFIG",
+    "DOCKER_CERT_PATH",
+    "REGISTRY_AUTH_FILE",
+    "KRB5CCNAME",
+    "GLAB_CONFIG_DIR",
+    "HELM_CONFIG_HOME",
 ];
 
 fn lexical_normalize_absolute(path: &Path) -> Option<PathBuf> {
@@ -1164,20 +1181,15 @@ fn lexical_normalize_absolute(path: &Path) -> Option<PathBuf> {
     Some(normalized)
 }
 
-/// Resolve the current process UID's home directory without any `unsafe` code:
-/// first through the standard library's deprecated `env::home_dir()` (which
-/// uses NSS/`getpwuid_r` on Unix when `$HOME` is unset or empty), then from
-/// `/proc/self/status` + `/etc/passwd` as a last-resort fallback. Used as a
-/// fail-closed fallback when `include_process_home` is active but the
-/// supplied `HOME` lookup is unset, empty, or non-absolute (for example
-/// `env -i`), so default home credential roots (`~/.ssh`, `~/.aws`,
-/// `~/.config/gh`, ...) are still denied. Returns `None` when the lookup is
+/// Resolve the current process UID's home directory without any `unsafe` code
+/// or ambient `$HOME` read: parse the real UID from `/proc/self/status` and
+/// look it up in `/etc/passwd`. Used as a fail-closed fallback when
+/// `include_process_home` is active but the supplied `HOME` lookup is unset,
+/// empty, or non-absolute (for example `env -i`), so default home credential
+/// roots (`~/.ssh`, `~/.aws`, `~/.config/gh`, ...) are still denied without
+/// consulting the process environment. Returns `None` when the lookup is
 /// unavailable, malformed, or yields a non-absolute home path.
 fn current_uid_home_dir() -> Option<PathBuf> {
-    #[allow(deprecated)]
-    if let Some(home) = std::env::home_dir().and_then(|path| lexical_normalize_absolute(&path)) {
-        return Some(home);
-    }
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let uid = status.lines().find_map(|line| {
         let rest = line.strip_prefix("Uid:")?;
@@ -1185,6 +1197,23 @@ fn current_uid_home_dir() -> Option<PathBuf> {
     })?;
     let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
     passwd_home_for_uid(&passwd, uid)
+}
+
+/// `KRB5CCNAME` prefixes path-valued credential caches with `FILE:` or
+/// `DIR:`; strip that scheme before path normalization so the real cache path
+/// is denied.
+fn strip_krb5ccname_prefix(raw: Option<OsString>) -> Option<OsString> {
+    let raw = raw?;
+    let Some(text) = raw.to_str() else {
+        return Some(raw);
+    };
+    if let Some(rest) = text
+        .strip_prefix("FILE:")
+        .or_else(|| text.strip_prefix("DIR:"))
+    {
+        return Some(OsString::from(rest));
+    }
+    Some(raw)
 }
 
 /// Return the normalized absolute home directory for `uid` from `/etc/passwd`
@@ -1363,7 +1392,10 @@ impl CredentialEnvRoots {
         cwd: &Path,
     ) -> Self {
         let env_paths = |name: &str| -> Vec<PathBuf> {
-            let raw = env_get(name);
+            let mut raw = env_get(name);
+            if name == "KRB5CCNAME" {
+                raw = strip_krb5ccname_prefix(raw);
+            }
             env_root_spellings_from(raw.as_deref(), cwd)
         };
         let mut roots = Self {
@@ -3788,5 +3820,224 @@ alice2:x:1000:1000:Alice Duplicate:/srv/real-alice:/bin/sh\n";
             Some(std::path::PathBuf::from("/home/bob"))
         );
         assert_eq!(passwd_home_for_uid(passwd, 4242), None);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod audit117_profile_tests {
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+
+    use super::{
+        CredentialEnvRoots, current_uid_home_dir, passwd_home_for_uid, secret_entry_hit_with_roots,
+    };
+
+    fn expected_uid_home_from_passwd() -> Option<PathBuf> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let uid = status.lines().find_map(|line| {
+            let rest = line.strip_prefix("Uid:")?;
+            rest.split_whitespace().next()?.parse::<u32>().ok()
+        })?;
+        let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+        passwd_home_for_uid(&passwd, uid)
+    }
+
+    #[test]
+    fn audit117_new_credential_env_vars_are_denied() {
+        let lookup = |name: &str| -> Option<OsString> {
+            match name {
+                "YARN_RC_FILENAME" => Some(OsString::from("/srv/yarnrc")),
+                "NPM_CONFIG_GLOBALCONFIG" => Some(OsString::from("/srv/npm-global")),
+                "HUB_CONFIG" => Some(OsString::from("/srv/hub-config")),
+                "DOCKER_CERT_PATH" => Some(OsString::from("/srv/docker-certs")),
+                "REGISTRY_AUTH_FILE" => Some(OsString::from("/srv/registry-auth.json")),
+                "KRB5CCNAME" => Some(OsString::from("FILE:/srv/krb5cc")),
+                "GLAB_CONFIG_DIR" => Some(OsString::from("/srv/glab")),
+                "HELM_CONFIG_HOME" => Some(OsString::from("/srv/helm")),
+                _ => None,
+            }
+        };
+        let roots = CredentialEnvRoots::from_env_lookup(
+            Some(Path::new("/home/owner")),
+            false,
+            &lookup,
+            Path::new("/work"),
+        );
+        for (path, expected) in [
+            ("/srv/yarnrc", "YARN_RC_FILENAME"),
+            ("/srv/npm-global", "NPM_CONFIG_GLOBALCONFIG"),
+            ("/srv/hub-config", "HUB_CONFIG"),
+            ("/srv/docker-certs/cert.pem", "DOCKER_CERT_PATH"),
+            ("/srv/registry-auth.json", "REGISTRY_AUTH_FILE"),
+            ("/srv/krb5cc/ticket", "KRB5CCNAME"),
+            ("/srv/glab/config.yml", "GLAB_CONFIG_DIR"),
+            ("/srv/helm/repositories.yaml", "HELM_CONFIG_HOME"),
+        ] {
+            assert_eq!(
+                secret_entry_hit_with_roots(Path::new(path), false, &roots),
+                Some(expected),
+                "path {path} must be denied as {expected}"
+            );
+        }
+        assert_eq!(
+            secret_entry_hit_with_roots(Path::new("/work/FILE:/srv/krb5cc"), false, &roots),
+            None,
+            "KRB5CCNAME FILE: prefix must be stripped before normalization"
+        );
+
+        let dir_lookup = |name: &str| -> Option<OsString> {
+            if name == "KRB5CCNAME" {
+                Some(OsString::from("DIR:/srv/krb5dir"))
+            } else {
+                None
+            }
+        };
+        let dir_roots = CredentialEnvRoots::from_env_lookup(
+            Some(Path::new("/home/owner")),
+            false,
+            &dir_lookup,
+            Path::new("/work"),
+        );
+        assert_eq!(
+            secret_entry_hit_with_roots(Path::new("/srv/krb5dir/sub/ticket"), false, &dir_roots),
+            Some("KRB5CCNAME"),
+            "KRB5CCNAME DIR: prefix must be stripped before normalization"
+        );
+        assert_eq!(
+            secret_entry_hit_with_roots(
+                Path::new("/work/DIR:/srv/krb5dir/sub/ticket"),
+                false,
+                &dir_roots
+            ),
+            None
+        );
+        assert_eq!(
+            secret_entry_hit_with_roots(Path::new("/srv/unrelated/file"), false, &roots),
+            None
+        );
+    }
+
+    #[test]
+    fn audit117_secret_entry_names_and_config_children_are_denied() {
+        let defaults = CredentialEnvRoots::default();
+        for name in [".curlrc", ".wgetrc", ".yarnrc"] {
+            assert_eq!(
+                secret_entry_hit_with_roots(
+                    Path::new(&format!("/home/owner/{name}")),
+                    false,
+                    &defaults
+                ),
+                Some(name),
+                "secret entry {name} must be denied"
+            );
+        }
+
+        let roots = CredentialEnvRoots::from_env_lookup(
+            Some(Path::new("/home/owner")),
+            false,
+            &|_| None,
+            Path::new("/"),
+        );
+        for (path, expected) in [
+            (
+                "/home/owner/.config/containers/auth.json",
+                ".config/containers",
+            ),
+            (
+                "/home/owner/.config/containers/certs.d/registry/ca.crt",
+                ".config/containers",
+            ),
+            ("/home/owner/.config/helm/repositories.yaml", ".config/helm"),
+        ] {
+            assert_eq!(
+                secret_entry_hit_with_roots(Path::new(path), false, &roots),
+                Some(expected),
+                "default config child {path} must be denied"
+            );
+        }
+
+        let xdg_lookup = |name: &str| -> Option<OsString> {
+            if name == "XDG_CONFIG_HOME" {
+                Some(OsString::from("/srv/xdg"))
+            } else {
+                None
+            }
+        };
+        let xdg_roots = CredentialEnvRoots::from_env_lookup(
+            Some(Path::new("/home/owner")),
+            false,
+            &xdg_lookup,
+            Path::new("/"),
+        );
+        for (path, expected) in [
+            (
+                "/srv/xdg/containers/auth.json",
+                "XDG_CONFIG_HOME/containers",
+            ),
+            ("/srv/xdg/helm/repositories.yaml", "XDG_CONFIG_HOME/helm"),
+        ] {
+            assert_eq!(
+                secret_entry_hit_with_roots(Path::new(path), false, &xdg_roots),
+                Some(expected),
+                "XDG config child {path} must be denied"
+            );
+        }
+    }
+
+    #[test]
+    fn audit117_current_uid_home_dir_ignores_ambient_home() {
+        if std::env::var_os("SPAWN_GATE_AUDIT117_UID_CHILD").is_some() {
+            let expected = expected_uid_home_from_passwd();
+            assert_eq!(
+                current_uid_home_dir(),
+                expected,
+                "UID home must come from /proc/self/status + /etc/passwd"
+            );
+            let ambient = std::env::var_os("HOME").map(PathBuf::from);
+            assert!(ambient.is_some(), "child must set an ambient fake HOME");
+            assert_ne!(
+                ambient, expected,
+                "current_uid_home_dir must not read ambient $HOME"
+            );
+            let roots =
+                CredentialEnvRoots::from_env_lookup(None, true, &|_| None, Path::new("/work"));
+            match expected {
+                Some(home) => {
+                    assert!(
+                        roots
+                            .default_home_roots
+                            .iter()
+                            .any(|(path, _)| *path == home.join(".ssh")),
+                        "passwd-home credential roots missing: {:?}",
+                        roots.default_home_roots
+                    );
+                    assert!(
+                        roots
+                            .default_home_roots
+                            .iter()
+                            .all(|(path, _)| !path.starts_with(Path::new("/audit117-ambient"))),
+                        "ambient HOME root leaked: {:?}",
+                        roots.default_home_roots
+                    );
+                }
+                None => assert!(roots.default_home_roots.is_empty()),
+            }
+            return;
+        }
+        let exe = std::env::current_exe().expect("current test executable");
+        let fake_home = format!("/audit117-ambient-home-{}", std::process::id());
+        let output = std::process::Command::new(exe)
+            .arg("audit117_current_uid_home_dir_ignores_ambient_home")
+            .arg("--nocapture")
+            .env("HOME", &fake_home)
+            .env("SPAWN_GATE_AUDIT117_UID_CHILD", "1")
+            .output()
+            .expect("spawn child uid-home test");
+        assert!(
+            output.status.success(),
+            "child uid-home test failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
