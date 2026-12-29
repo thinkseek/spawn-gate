@@ -296,7 +296,23 @@ fn check_paths_stage(
                 reason: "the scenarios directory has no protected list".to_string(),
             }));
         }
-        _ => read_protocol_utf8_bounded(protected_path, "protected")?,
+        Err(err) => {
+            return Err(format!(
+                "cannot stat protected list `{}`: {err}",
+                protected_path.display()
+            ));
+        }
+        Ok(meta) if meta.file_type().is_symlink() => {
+            // Keep the shared no-follow reader's deterministic symlink error.
+            read_protocol_utf8_bounded(protected_path, "protected")?
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Ok(Some(StaticRejection {
+                stdout_lines: Vec::new(),
+                reason: "the scenarios directory protected list is not a regular file".to_string(),
+            }));
+        }
+        Ok(_) => read_protocol_utf8_bounded(protected_path, "protected")?,
     };
     let rules = ProtectedRules::parse(&rules_text);
     let refs: Vec<&str> = changed.iter().map(String::as_str).collect();
@@ -857,10 +873,26 @@ fn manifest_target_key(pkg_dir: &str, target: &str) -> Option<String> {
     }
 }
 
+/// Crate-root classification inputs: exact manifest-declared target keys plus
+/// the set of package directories (dirs containing a `Cargo.toml`, or the
+/// repository root `""`) used to keep the layout fallback strict.
+#[derive(Debug, Default)]
+struct CrateLayout {
+    crate_roots: BTreeSet<String>,
+    package_dirs: BTreeSet<String>,
+}
+
 /// Fallback crate-root classification by layout for paths not captured by a
-/// manifest table: `lib.rs`/`main.rs`/`mod.rs`, `src/bin/*.rs`, and direct
-/// `tests/*.rs` / `examples/*.rs` / `benches/*.rs` integration targets.
-fn is_crate_root_rel(rel: &str, crate_roots: &BTreeSet<String>) -> bool {
+/// manifest table: `lib.rs`/`main.rs`/`build.rs` at a package root or its
+/// `src/`, `src/bin/*.rs`, and direct package-level `tests/*.rs` /
+/// `examples/*.rs` / `benches/*.rs` integration targets. `mod.rs` is a
+/// no-stem root anywhere because its own directory is already the module
+/// directory.
+fn is_crate_root_rel(
+    rel: &str,
+    crate_roots: &BTreeSet<String>,
+    package_dirs: &BTreeSet<String>,
+) -> bool {
     if crate_roots.contains(rel) {
         return true;
     }
@@ -872,15 +904,38 @@ fn is_crate_root_rel(rel: &str, crate_roots: &BTreeSet<String>) -> bool {
     let Some(file) = comps.last().copied() else {
         return false;
     };
-    if matches!(file, "lib.rs" | "main.rs" | "mod.rs" | "build.rs") {
+    if file == "mod.rs" {
         return true;
+    }
+    let is_package_dir = |dir: &str| package_dirs.contains(dir);
+    let parent_dir = comps[..comps.len().saturating_sub(1)].join("/");
+    if matches!(file, "lib.rs" | "main.rs" | "build.rs") {
+        if is_package_dir(&parent_dir) {
+            return true;
+        }
+        if parent_dir == "src" {
+            if is_package_dir("") {
+                return true;
+            }
+        } else if let Some(pkg_dir) = parent_dir.strip_suffix("/src")
+            && is_package_dir(pkg_dir)
+        {
+            return true;
+        }
     }
     if Path::new(file).extension().is_some_and(|ext| ext == "rs") {
         let n = comps.len();
-        if n >= 3 && comps[n - 3] == "src" && comps[n - 2] == "bin" {
+        if n >= 3
+            && comps[n - 3] == "src"
+            && comps[n - 2] == "bin"
+            && is_package_dir(&comps[..n - 3].join("/"))
+        {
             return true;
         }
-        if n >= 2 && matches!(comps[n - 2], "tests" | "examples" | "benches") {
+        if n >= 2
+            && matches!(comps[n - 2], "tests" | "examples" | "benches")
+            && is_package_dir(&comps[..n - 2].join("/"))
+        {
             return true;
         }
     }
@@ -892,36 +947,52 @@ fn is_crate_root_rel(rel: &str, crate_roots: &BTreeSet<String>) -> bool {
 /// `tests/`, `examples/`, `benches/`, plus explicit `[lib]` / `[[bin]]` /
 /// `[[test]]` / `[[example]]` / `[[bench]]` `path` entries) and the layout
 /// fallbacks in [`is_crate_root_rel`].
-fn collect_crate_roots(root: &Path) -> Result<BTreeSet<String>, String> {
-    let mut roots = BTreeSet::new();
+fn collect_crate_roots(root: &Path) -> Result<CrateLayout, String> {
+    let mut layout = CrateLayout::default();
+    layout.package_dirs.insert(String::new());
     for rel in collect_files_named(root, &["Cargo.toml"])? {
         let stripped = rel.strip_prefix("./").unwrap_or(&rel);
         let pkg_dir = stripped
             .strip_suffix("Cargo.toml")
             .unwrap_or(stripped)
             .trim_end_matches('/');
+        layout.package_dirs.insert(pkg_dir.to_string());
         for suffix in ["src/lib.rs", "src/main.rs", "build.rs"] {
-            roots.insert(crate_root_key(pkg_dir, suffix));
+            layout.crate_roots.insert(crate_root_key(pkg_dir, suffix));
         }
         for dir in ["src/bin", "tests", "examples", "benches"] {
             let dir_rel = crate_root_key(pkg_dir, dir);
             let dir_full = root.join(dir_rel.strip_prefix("./").unwrap_or(&dir_rel));
+            // `symlink_metadata` is an lstat: a symlinked target directory is
+            // never traversed by crate-root discovery.
+            let Ok(dir_meta) = fs::symlink_metadata(&dir_full) else {
+                continue;
+            };
+            if !dir_meta.file_type().is_dir() {
+                continue;
+            }
             let Ok(entries) = fs::read_dir(&dir_full) else {
                 continue;
             };
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                let Ok(ft) = entry.file_type() else {
+                let Ok(meta) = fs::symlink_metadata(entry.path()) else {
                     continue;
                 };
+                let ft = meta.file_type();
                 if ft.is_dir() {
-                    if dir_full.join(&name).join("main.rs").is_file() {
-                        roots.insert(crate_root_key(&dir_rel[2..], &format!("{name}/main.rs")));
+                    let main_rs = entry.path().join("main.rs");
+                    if fs::symlink_metadata(&main_rs).is_ok_and(|m| m.file_type().is_file()) {
+                        layout
+                            .crate_roots
+                            .insert(crate_root_key(&dir_rel[2..], &format!("{name}/main.rs")));
                     }
                 } else if ft.is_file()
                     && Path::new(&name).extension().is_some_and(|ext| ext == "rs")
                 {
-                    roots.insert(crate_root_key(&dir_rel[2..], &name));
+                    layout
+                        .crate_roots
+                        .insert(crate_root_key(&dir_rel[2..], &name));
                 }
             }
         }
@@ -939,7 +1010,7 @@ fn collect_crate_roots(root: &Path) -> Result<BTreeSet<String>, String> {
             .and_then(toml::Value::as_str)
             && let Some(key) = manifest_target_key(pkg_dir, path)
         {
-            roots.insert(key);
+            layout.crate_roots.insert(key);
         }
         for target_key in ["bin", "test", "example", "bench"] {
             let Some(entries) = table.get(target_key).and_then(toml::Value::as_array) else {
@@ -949,93 +1020,92 @@ fn collect_crate_roots(root: &Path) -> Result<BTreeSet<String>, String> {
                 if let Some(path) = entry.get("path").and_then(toml::Value::as_str)
                     && let Some(key) = manifest_target_key(pkg_dir, path)
                 {
-                    roots.insert(key);
+                    layout.crate_roots.insert(key);
                 }
             }
         }
     }
-    Ok(roots)
+    Ok(layout)
 }
 
 /// Record an explicit `#[path]` / `include!` target as path-or-include origin
-/// and, when readable, add its content to the discovery prepass so its own
-/// outgoing edges participate in the fixpoint.
+/// without ever overwriting a default-mod-resolution origin, and enqueue the
+/// newly discovered / origin-changed `(rel, origin)` pair.
 fn mark_explicit_target(
     root: &Path,
     target_rel: &str,
-    origins: &mut BTreeMap<String, SourceOrigin>,
+    origins: &mut BTreeMap<String, BTreeSet<SourceOrigin>>,
     known: &mut BTreeMap<String, String>,
-    changed: &mut bool,
+    queue: &mut VecDeque<(String, SourceOrigin)>,
 ) {
-    if origins.get(target_rel).copied() != Some(SourceOrigin::PathAttrOrInclude) {
-        origins.insert(target_rel.to_string(), SourceOrigin::PathAttrOrInclude);
-        *changed = true;
-    }
+    let mut enqueue = origins
+        .entry(target_rel.to_string())
+        .or_default()
+        .insert(SourceOrigin::PathAttrOrInclude);
     if !known.contains_key(target_rel)
         && let Ok(Some(content)) = read_path_module_target(root, target_rel)
     {
         known.insert(target_rel.to_string(), content);
-        *changed = true;
+        enqueue = true;
+    }
+    if enqueue {
+        queue.push_back((target_rel.to_string(), SourceOrigin::PathAttrOrInclude));
     }
 }
 
-/// Fixed-point prepass that determines which initial `.rs` files are reached
-/// through explicit `#[path]`/`include!` edges (and therefore must not append
-/// their file stem to nested module paths). The main walk still enforces all
-/// missing-target/symlink/cfg-gating errors; this pass only classifies origin.
+/// Incremental fixed-point prepass that determines every origin (default
+/// module resolution and/or explicit `#[path]`/`include!`) through which each
+/// source file is reached. The main walk still enforces all missing-target/
+/// symlink/cfg-gating errors; this pass only classifies origins and uses a
+/// worklist of newly discovered / origin-changed `(rel, origin)` pairs.
 fn prepass_source_origins(
     root: &Path,
     initial: &[(String, String)],
-    crate_roots: &BTreeSet<String>,
-) -> BTreeMap<String, SourceOrigin> {
-    let mut origins: BTreeMap<String, SourceOrigin> = initial
-        .iter()
-        .map(|(rel, _)| (rel.clone(), SourceOrigin::DefaultModResolution))
-        .collect();
-    let mut known: BTreeMap<String, String> = initial.iter().cloned().collect();
-    loop {
-        let mut changed = false;
-        let snapshot: Vec<(String, String)> = known
-            .iter()
-            .map(|(rel, content)| (rel.clone(), content.clone()))
-            .collect();
-        for (rel, content) in snapshot {
-            let origin = origins
-                .get(&rel)
-                .copied()
-                .unwrap_or(SourceOrigin::DefaultModResolution);
-            let is_root = is_crate_root_rel(&rel, crate_roots);
-            if let Ok(targets) = extract_path_module_targets(&content) {
-                for target in targets {
-                    if let Ok(target_rel) =
-                        resolve_path_attribute_target(&rel, &target, origin, is_root)
-                    {
+    layout: &CrateLayout,
+) -> BTreeMap<String, BTreeSet<SourceOrigin>> {
+    let mut origins: BTreeMap<String, BTreeSet<SourceOrigin>> = BTreeMap::new();
+    let mut known: BTreeMap<String, String> = BTreeMap::new();
+    let mut queue: VecDeque<(String, SourceOrigin)> = VecDeque::new();
+    for (rel, content) in initial {
+        origins
+            .entry(rel.clone())
+            .or_default()
+            .insert(SourceOrigin::DefaultModResolution);
+        known.insert(rel.clone(), content.clone());
+        queue.push_back((rel.clone(), SourceOrigin::DefaultModResolution));
+    }
+    let mut processed: BTreeSet<(String, SourceOrigin)> = BTreeSet::new();
+    while let Some((rel, origin)) = queue.pop_front() {
+        if !processed.insert((rel.clone(), origin)) {
+            continue;
+        }
+        let Some(content) = known.get(&rel).cloned() else {
+            continue;
+        };
+        let is_root = is_crate_root_rel(&rel, &layout.crate_roots, &layout.package_dirs);
+        if let Ok(targets) = extract_path_module_targets(&content) {
+            for target in targets {
+                if let Ok(target_rels) =
+                    resolve_path_attribute_targets(&rel, &target, origin, is_root)
+                {
+                    for target_rel in target_rels {
                         mark_explicit_target(
                             root,
                             &target_rel,
                             &mut origins,
                             &mut known,
-                            &mut changed,
-                        );
-                    }
-                }
-            }
-            if let Ok(includes) = extract_include_targets(&content) {
-                for include in includes {
-                    if let Ok(target_rel) = resolve_include_target(&rel, &include) {
-                        mark_explicit_target(
-                            root,
-                            &target_rel,
-                            &mut origins,
-                            &mut known,
-                            &mut changed,
+                            &mut queue,
                         );
                     }
                 }
             }
         }
-        if !changed {
-            break;
+        if let Ok(includes) = extract_include_targets(&content) {
+            for include in includes {
+                if let Ok(target_rel) = resolve_include_target(&rel, &include) {
+                    mark_explicit_target(root, &target_rel, &mut origins, &mut known, &mut queue);
+                }
+            }
         }
     }
     origins
@@ -1046,56 +1116,102 @@ fn prepass_source_origins(
 /// declarations or literal `include!("...")` edges. A crate-level relaxation
 /// cannot be hidden in a `.inc` / generated module excluded from the `.rs`
 /// walk.
+#[allow(clippy::too_many_lines)]
 fn collect_crate_lints(root: &Path) -> Result<BTreeSet<String>, String> {
     let mut set = BTreeSet::new();
-    let mut visited: BTreeSet<String> = BTreeSet::new();
-    let mut queue: VecDeque<(String, String, SourceOrigin)> = VecDeque::new();
-    let crate_roots = collect_crate_roots(root)?;
+    let mut visited: BTreeSet<(String, SourceOrigin)> = BTreeSet::new();
+    let mut linted: BTreeSet<String> = BTreeSet::new();
+    let mut contents: BTreeMap<String, String> = BTreeMap::new();
+    let mut queue: VecDeque<(String, SourceOrigin)> = VecDeque::new();
+    let layout = collect_crate_roots(root)?;
     let mut initial: Vec<(String, String)> = Vec::new();
     for rel in collect_rs_files(root)? {
         let full = root.join(rel.strip_prefix("./").unwrap_or(&rel));
         let content = read_protocol_utf8_bounded(&full, "Rust source")?;
         initial.push((rel, content));
     }
-    let origins = prepass_source_origins(root, &initial, &crate_roots);
+    let origins = prepass_source_origins(root, &initial, &layout);
     for (rel, content) in initial {
-        let origin = origins
+        let rel_origins: Vec<SourceOrigin> = origins
             .get(&rel)
-            .copied()
-            .unwrap_or(SourceOrigin::DefaultModResolution);
-        if visited.insert(rel.clone()) {
-            queue.push_back((rel, content, origin));
+            .cloned()
+            .unwrap_or_else(|| BTreeSet::from([SourceOrigin::DefaultModResolution]))
+            .into_iter()
+            .collect();
+        contents.insert(rel.clone(), content);
+        for origin in rel_origins {
+            if visited.insert((rel.clone(), origin)) {
+                queue.push_back((rel.clone(), origin));
+            }
         }
     }
-    while let Some((rel, content, origin)) = queue.pop_front() {
-        extract_crate_lints_into(&rel, &content, &mut set);
-        let is_root = is_crate_root_rel(&rel, &crate_roots);
+    while let Some((rel, origin)) = queue.pop_front() {
+        let Some(content) = contents.get(&rel).cloned() else {
+            continue;
+        };
+        if linted.insert(rel.clone()) {
+            extract_crate_lints_into(&rel, &content, &mut set);
+        }
+        let is_root = is_crate_root_rel(&rel, &layout.crate_roots, &layout.package_dirs);
+        let declaring_origins: Vec<SourceOrigin> = origins
+            .get(&rel)
+            .cloned()
+            .unwrap_or_else(|| BTreeSet::from([origin]))
+            .into_iter()
+            .collect();
         for target in extract_path_module_targets(&content)? {
-            let target_rel = resolve_path_attribute_target(&rel, &target, origin, is_root)?;
-            if visited.contains(&target_rel) {
-                continue;
-            }
-            match read_path_module_target(root, &target_rel)? {
-                Some(target_content) => {
-                    visited.insert(target_rel.clone());
-                    queue.push_back((target_rel, target_content, SourceOrigin::PathAttrOrInclude));
+            let resolved = resolve_path_attribute_targets(&rel, &target, origin, is_root)?;
+            let mut any_present = false;
+            let mut first_resolved: Option<String> = None;
+            for target_rel in resolved {
+                if first_resolved.is_none() {
+                    first_resolved = Some(target_rel.clone());
                 }
-                None if target.cfg_gated => {}
-                None => {
+                if let Some(target_content) = read_path_module_target(root, &target_rel)? {
+                    any_present = true;
+                    contents.entry(target_rel.clone()).or_insert(target_content);
+                    if visited.insert((target_rel.clone(), SourceOrigin::PathAttrOrInclude)) {
+                        queue.push_back((target_rel, SourceOrigin::PathAttrOrInclude));
+                    }
+                }
+            }
+            if !any_present && !target.cfg_gated {
+                // Multiple origins/inline alternatives can legitimately map the
+                // same declaration to different paths; tolerate a missing
+                // alternative when any other one exists.
+                let mut alternate_present = false;
+                for other in &declaring_origins {
+                    if *other == origin {
+                        continue;
+                    }
+                    if let Ok(rels) = resolve_path_attribute_targets(&rel, &target, *other, is_root)
+                    {
+                        for candidate in rels {
+                            if read_path_module_target(root, &candidate)?.is_some() {
+                                alternate_present = true;
+                                break;
+                            }
+                        }
+                    }
+                    if alternate_present {
+                        break;
+                    }
+                }
+                if !alternate_present {
+                    let missing = first_resolved.unwrap_or_else(|| target.path.clone());
                     return Err(format!(
-                        "#[path] module target `{target_rel}` declared in `{rel}` is missing"
+                        "#[path] module target `{missing}` declared in `{rel}` is missing"
                     ));
                 }
             }
         }
         for include in extract_include_targets(&content)? {
             let target_rel = resolve_include_target(&rel, &include)?;
-            if visited.contains(&target_rel) {
-                continue;
-            }
             if let Some(target_content) = read_path_module_target(root, &target_rel)? {
-                visited.insert(target_rel.clone());
-                queue.push_back((target_rel, target_content, SourceOrigin::PathAttrOrInclude));
+                contents.entry(target_rel.clone()).or_insert(target_content);
+                if visited.insert((target_rel.clone(), SourceOrigin::PathAttrOrInclude)) {
+                    queue.push_back((target_rel, SourceOrigin::PathAttrOrInclude));
+                }
             }
         }
     }
@@ -1103,12 +1219,12 @@ fn collect_crate_lints(root: &Path) -> Result<BTreeSet<String>, String> {
 }
 
 /// One `#[path = "..."] mod ...` declaration discovered in a source file,
-/// together with the inline-`mod` directory components enclosing it and
-/// whether the module declaration is `#[cfg(...)]`-gated.
+/// together with every possible inline-`mod` directory component sequence
+/// enclosing it and whether the module declaration is `#[cfg(...)]`-gated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PathModuleTarget {
     path: String,
-    inline_modules: Vec<String>,
+    inline_modules: Vec<Vec<String>>,
     cfg_gated: bool,
 }
 
@@ -1343,20 +1459,60 @@ fn parse_path_attribute(attr_inner: &str) -> Result<Vec<(String, bool)>, String>
     Ok(paths)
 }
 
-/// Whether an outer attribute is a direct `#[cfg(...)]` gate (raw `r#cfg`
-/// spellings included).
-fn attribute_is_cfg_gate(attr_inner: &str) -> bool {
-    let bytes = attr_inner.as_bytes();
-    let pos = skip_trivia(bytes, 0);
-    let ident_pos = skip_raw_ident_prefix(bytes, pos);
-    if !(keyword_matches_at(bytes, ident_pos, b"cfg")
-        && is_ident_start_boundary(bytes, pos)
-        && is_ident_end_boundary(bytes, ident_pos + 3))
-    {
-        return false;
+/// Whether an outer attribute is a `#[cfg(...)]` gate, including a `cfg(...)`
+/// nested inside a `cfg_attr(...)` attribute payload (raw `r#` spellings
+/// included).
+fn attribute_is_cfg_gate(attr_inner: &str) -> Result<bool, String> {
+    meta_contains_cfg_gate(attr_inner.as_bytes(), 0)
+}
+
+fn meta_contains_cfg_gate(bytes: &[u8], depth: usize) -> Result<bool, String> {
+    if depth > MAX_CFG_ATTR_DEPTH {
+        return Err(format!(
+            "malformed cfg_attr attribute (nesting depth exceeds {MAX_CFG_ATTR_DEPTH}): {}",
+            String::from_utf8_lossy(bytes)
+        ));
     }
-    let after = skip_trivia(bytes, ident_pos + 3);
-    bytes.get(after) == Some(&b'(')
+    for item in split_meta_items(bytes)? {
+        let pos = skip_trivia(item, 0);
+        if pos >= item.len() {
+            continue;
+        }
+        let ident_pos = skip_raw_ident_prefix(item, pos);
+        if keyword_matches_at(item, ident_pos, b"cfg")
+            && is_ident_start_boundary(item, pos)
+            && is_ident_end_boundary(item, ident_pos + 3)
+        {
+            let after = skip_trivia(item, ident_pos + 3);
+            if item.get(after) == Some(&b'(') {
+                return Ok(true);
+            }
+        }
+        if keyword_matches_at(item, ident_pos, b"cfg_attr")
+            && is_ident_start_boundary(item, pos)
+            && is_ident_end_boundary(item, ident_pos + 8)
+        {
+            let after = skip_trivia(item, ident_pos + 8);
+            if item.get(after) != Some(&b'(') {
+                return Err(format!(
+                    "malformed cfg_attr attribute (missing `(`): {}",
+                    String::from_utf8_lossy(bytes)
+                ));
+            }
+            let Some(close) = scan_balanced_delimiter(item, after, b'(', b')') else {
+                return Err(format!(
+                    "malformed cfg_attr attribute (unterminated meta list): {}",
+                    String::from_utf8_lossy(bytes)
+                ));
+            };
+            for nested in split_meta_items(&item[after + 1..close])? {
+                if meta_contains_cfg_gate(nested, depth + 1)? {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Decode the inside of a Rust string literal used by `#[path = "..."]`.
@@ -1383,6 +1539,31 @@ fn decode_rust_string_literal(inner: &[u8]) -> Result<String, String> {
             b'0' => out.push(0),
             b'\'' => out.push(b'\''),
             b'"' => out.push(b'"'),
+            b'\n' => {
+                // Rust string continuation: `\` + newline skips the newline
+                // and all following whitespace.
+                while i < inner.len() {
+                    let ws_len = rust_whitespace_byte_len(inner, i);
+                    if ws_len == 0 {
+                        break;
+                    }
+                    i += ws_len;
+                }
+            }
+            b'\r' => {
+                // `\` + CRLF string continuation (a lone CR is also accepted
+                // as a line continuation by the Rust lexer).
+                if inner.get(i) == Some(&b'\n') {
+                    i += 1;
+                }
+                while i < inner.len() {
+                    let ws_len = rust_whitespace_byte_len(inner, i);
+                    if ws_len == 0 {
+                        break;
+                    }
+                    i += ws_len;
+                }
+            }
             b'x' => {
                 let hex = inner
                     .get(i..i + 2)
@@ -1440,7 +1621,7 @@ fn extract_path_module_targets(content: &str) -> Result<Vec<PathModuleTarget>, S
         cfg_gated: bool,
     }
     struct BraceFrame {
-        components: Option<Vec<String>>,
+        components: Vec<Vec<String>>,
         cfg_gated: bool,
     }
     let bytes = content.as_bytes();
@@ -1480,7 +1661,7 @@ fn extract_path_module_targets(content: &str) -> Result<Vec<PathModuleTarget>, S
                 if !paths.is_empty() {
                     pending_paths = paths;
                 }
-                if attribute_is_cfg_gate(inner) {
+                if attribute_is_cfg_gate(inner)? {
                     pending_cfg_gated = true;
                 }
                 pos = end + 1;
@@ -1509,19 +1690,34 @@ fn extract_path_module_targets(content: &str) -> Result<Vec<PathModuleTarget>, S
             b'{' => {
                 let parent_cfg_gated = brace_stack.last().is_some_and(|frame| frame.cfg_gated);
                 let pending = pending_mod.take();
+                let pending_cfg = std::mem::replace(&mut pending_cfg_gated, false);
                 let (components, mod_cfg_gated) = match pending {
                     Some(pending) => {
                         let conditional_path =
                             pending.attr_paths.iter().any(|(_, wrapped)| *wrapped);
-                        let components = if let Some((override_path, _)) = pending.attr_paths.last()
-                        {
-                            inline_override_components(override_path)
-                        } else {
-                            mod_path_components(&pending.name)
+                        let mut alternatives: Vec<Vec<String>> = Vec::new();
+                        let mut push_alt = |alt: Vec<String>| {
+                            if !alternatives.contains(&alt) {
+                                alternatives.push(alt);
+                            }
                         };
-                        (Some(components), pending.cfg_gated || conditional_path)
+                        if pending.attr_paths.is_empty() {
+                            push_alt(mod_path_components(&pending.name));
+                        } else {
+                            // Both the `#[path]` override and the default module
+                            // name are possible inline directory components (for
+                            // example `cfg_attr(..., path = "decoy") mod a`).
+                            for (override_path, _) in &pending.attr_paths {
+                                push_alt(inline_override_components(override_path));
+                            }
+                            push_alt(mod_path_components(&pending.name));
+                        }
+                        if alternatives.is_empty() {
+                            alternatives.push(Vec::new());
+                        }
+                        (alternatives, pending.cfg_gated || conditional_path)
                     }
-                    None => (None, false),
+                    None => (vec![Vec::new()], pending_cfg),
                 };
                 brace_stack.push(BraceFrame {
                     components,
@@ -1545,16 +1741,27 @@ fn extract_path_module_targets(content: &str) -> Result<Vec<PathModuleTarget>, S
                 if let Some(pending) = pending_mod.take()
                     && !pending.attr_paths.is_empty()
                 {
-                    let inline_modules: Vec<String> = brace_stack
-                        .iter()
-                        .filter_map(|frame| frame.components.as_ref())
-                        .flatten()
-                        .cloned()
-                        .collect();
+                    let mut inline_alternatives: Vec<Vec<String>> = vec![Vec::new()];
+                    for frame in &brace_stack {
+                        let mut next: Vec<Vec<String>> = Vec::new();
+                        for combo in &inline_alternatives {
+                            for alt in &frame.components {
+                                let mut merged = combo.clone();
+                                merged.extend(alt.iter().cloned());
+                                if !next.contains(&merged) {
+                                    next.push(merged);
+                                }
+                            }
+                        }
+                        inline_alternatives = next;
+                    }
+                    if inline_alternatives.is_empty() {
+                        inline_alternatives.push(Vec::new());
+                    }
                     for (target_path, conditional_path) in pending.attr_paths {
                         targets.push(PathModuleTarget {
                             path: target_path,
-                            inline_modules: inline_modules.clone(),
+                            inline_modules: inline_alternatives.clone(),
                             cfg_gated: pending.cfg_gated || frame_cfg_gated || conditional_path,
                         });
                     }
@@ -1582,6 +1789,49 @@ fn inline_override_components(path: &str) -> Vec<String> {
         .filter(|segment| !segment.is_empty() && *segment != ".")
         .map(str::to_string)
         .collect()
+}
+
+/// Stringify the token stream inside `stringify!(...)` the way rustc does:
+/// comments and runs of whitespace collapse to a single separating space,
+/// literals are preserved verbatim, and surrounding whitespace is trimmed.
+fn stringify_include_tokens(bytes: &[u8]) -> Result<String, String> {
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut pending_space = false;
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if let Some(end) = literal_span(bytes, pos) {
+            if pending_space && !out.is_empty() {
+                out.push(b' ');
+            }
+            pending_space = false;
+            out.extend_from_slice(&bytes[pos..end]);
+            pos = end;
+            continue;
+        }
+        if pos + 1 < bytes.len() && bytes[pos] == b'/' && bytes[pos + 1] == b'/' {
+            pos = skip_line_comment(bytes, pos);
+            pending_space = true;
+            continue;
+        }
+        if pos + 1 < bytes.len() && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+            pos = skip_block_comment(bytes, pos);
+            pending_space = true;
+            continue;
+        }
+        let ws_len = rust_whitespace_byte_len(bytes, pos);
+        if ws_len > 0 {
+            pending_space = true;
+            pos += ws_len;
+            continue;
+        }
+        if pending_space && !out.is_empty() {
+            out.push(b' ');
+        }
+        pending_space = false;
+        out.push(bytes[pos]);
+        pos += 1;
+    }
+    String::from_utf8(out).map_err(|err| format!("include! stringify! is not valid UTF-8: {err}"))
 }
 
 /// Evaluate one `include!` / `concat!` argument at `pos`: a string/raw-string
@@ -1647,6 +1897,32 @@ fn evaluate_include_argument(
             }
         }
     }
+    if keyword_matches_at(bytes, ident_pos, b"stringify")
+        && is_ident_start_boundary(bytes, pos)
+        && is_ident_end_boundary(bytes, ident_pos + 9)
+    {
+        let after = skip_trivia(bytes, ident_pos + 9);
+        if bytes.get(after) == Some(&b'!') {
+            let delim_pos = skip_trivia(bytes, after + 1);
+            if let Some(&open) = bytes.get(delim_pos)
+                && matches!(open, b'(' | b'[' | b'{')
+            {
+                let close = match open {
+                    b'(' => b')',
+                    b'[' => b']',
+                    _ => b'}',
+                };
+                let Some(close_pos) = scan_balanced_delimiter(bytes, delim_pos, open, close) else {
+                    return Err(format!(
+                        "malformed include! stringify! macro (unterminated delimiters): {}",
+                        String::from_utf8_lossy(bytes)
+                    ));
+                };
+                let text = stringify_include_tokens(&bytes[delim_pos + 1..close_pos])?;
+                return Ok(Some((text, close_pos + 1)));
+            }
+        }
+    }
     Ok(None)
 }
 
@@ -1691,7 +1967,7 @@ fn extract_include_targets(content: &str) -> Result<Vec<String>, String> {
 /// resolution (whose non-crate-root `.rs` file owns a `foo/` child directory),
 /// or an explicit `#[path = ...]` / `include!` edge (which resolves children
 /// relative to the declaring file's parent directory and never adds a stem).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum SourceOrigin {
     DefaultModResolution,
     PathAttrOrInclude,
@@ -1701,12 +1977,13 @@ enum SourceOrigin {
 /// resolution. Only a non-crate-root `.rs` file reached through a pathless
 /// `mod foo;` declaration contributes its file stem before the inline module
 /// components; explicit `#[path]`/`include!` files and crate roots contribute
-/// only the parent directory.
+/// only the parent directory. A `..` segment that would escape the crate root
+/// fails closed.
 fn inline_path_base_components(
     declaring_rel: &str,
     inline_modules: &[String],
     append_file_stem: bool,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     let stripped = declaring_rel.strip_prefix("./").unwrap_or(declaring_rel);
     let (parent, file_name) = stripped
         .rsplit_once('/')
@@ -1729,14 +2006,18 @@ fn inline_path_base_components(
                 match segment {
                     "" | "." => {}
                     ".." => {
-                        parts.pop();
+                        if parts.pop().is_none() {
+                            return Err(format!(
+                                "inline module path for `{declaring_rel}` escapes the crate root"
+                            ));
+                        }
                     }
                     other => parts.push(other.to_string()),
                 }
             }
         }
     }
-    parts
+    Ok(parts)
 }
 
 /// Resolve a relative module/include target against `base_parts`, normalizing
@@ -1784,24 +2065,32 @@ fn resolve_module_target(
     Ok(format!("./{}", parts.join("/")))
 }
 
-/// Resolve a `#[path]` target relative to the declaring file's directory plus
-/// any enclosing inline-`mod` directory components, applying the file's
-/// reachability origin and crate-root status to the stem rule.
-fn resolve_path_attribute_target(
+/// Resolve every alternative `#[path]` target relative to the declaring
+/// file's directory plus each possible enclosing inline-`mod` directory
+/// component sequence, applying the file's reachability origin and crate-root
+/// status to the stem rule. Duplicate resolved paths are removed.
+fn resolve_path_attribute_targets(
     declaring_rel: &str,
     target: &PathModuleTarget,
     origin: SourceOrigin,
     is_crate_root: bool,
-) -> Result<String, String> {
+) -> Result<Vec<String>, String> {
     let append_file_stem = origin == SourceOrigin::DefaultModResolution && !is_crate_root;
-    let base = inline_path_base_components(declaring_rel, &target.inline_modules, append_file_stem);
-    resolve_module_target(declaring_rel, &target.path, base, "#[path]")
+    let mut resolved: Vec<String> = Vec::new();
+    for inline_modules in &target.inline_modules {
+        let base = inline_path_base_components(declaring_rel, inline_modules, append_file_stem)?;
+        let rel = resolve_module_target(declaring_rel, &target.path, base, "#[path]")?;
+        if !resolved.contains(&rel) {
+            resolved.push(rel);
+        }
+    }
+    Ok(resolved)
 }
 
 /// Resolve a literal `include!` target relative to the declaring file's
 /// parent directory. Included content never adds a file-stem directory.
 fn resolve_include_target(declaring_rel: &str, target: &str) -> Result<String, String> {
-    let base = inline_path_base_components(declaring_rel, &[], false);
+    let base = inline_path_base_components(declaring_rel, &[], false)?;
     resolve_module_target(declaring_rel, target, base, "include!")
 }
 
@@ -1883,6 +2172,13 @@ fn format_lint_key(key: &str) -> String {
 }
 
 fn is_crate_lint_attr(attr: &str) -> bool {
+    let normalized;
+    let attr = if attr.contains("r#") {
+        normalized = compact_attr_text(attr);
+        normalized.as_str()
+    } else {
+        attr
+    };
     attr.starts_with("#![allow(")
         || attr.starts_with("#![expect(")
         || attr.starts_with("#![warn(")
@@ -2209,6 +2505,15 @@ fn compact_attr_text(text: &str) -> String {
             // UTF-8 U+0085/U+200E/U+200F/U+2028/U+2029 separators and the
             // ASCII vertical tab/form feed (Codex R3 P1 #6).
             pos += ws_len;
+            continue;
+        }
+        // Normalize raw-identifier prefixes (`r#allow`, `r#cfg_attr`, ...)
+        // so raw and plain spellings compact to the same canonical attribute.
+        if bytes[pos] == b'r'
+            && bytes.get(pos + 1) == Some(&b'#')
+            && char_at(bytes, pos + 2).is_some_and(|(ch, _)| is_rust_xid_start(ch))
+        {
+            pos += 2;
             continue;
         }
         out.push(bytes[pos]);
@@ -3695,6 +4000,92 @@ mod lexer_tests {
                 "build-key spelling case: {toml_src:?}"
             );
         }
+    }
+
+    #[test]
+    fn raw_identifier_inner_lint_attributes_are_normalized() {
+        let cases = [
+            (
+                "#![r#allow(dead_code)]\n",
+                "#![allow(dead_code)]",
+                "r#allow",
+            ),
+            (
+                "#![r#cfg_attr(all(), r#allow(dead_code))]\n",
+                "#![cfg_attr(all(),allow(dead_code))]",
+                "nested r#cfg_attr/r#allow",
+            ),
+            (
+                "#![r#deny(missing_docs)]\n",
+                "#![deny(missing_docs)]",
+                "r#deny",
+            ),
+            (
+                "#![r#expect(dead_code)]\n",
+                "#![expect(dead_code)]",
+                "r#expect",
+            ),
+            ("#![r#warn(unused)]\n", "#![warn(unused)]", "r#warn"),
+            (
+                "#![r#forbid(unsafe_code)]\n",
+                "#![forbid(unsafe_code)]",
+                "r#forbid",
+            ),
+        ];
+        for (src, expected, label) in cases {
+            let attr = assert_single_inner_attr(src, expected, label);
+            assert!(is_crate_lint_attr(&attr), "{label}: must classify as lint");
+        }
+        assert!(is_crate_lint_attr("#![r#allow(dead_code)]"));
+
+        // Raw vs plain spellings produce identical diff keys.
+        let mut raw_keys = BTreeSet::new();
+        let mut plain_keys = BTreeSet::new();
+        extract_crate_lints_into("src/lib.rs", "#![r#allow(dead_code)]\n", &mut raw_keys);
+        extract_crate_lints_into("src/lib.rs", "#![allow(dead_code)]\n", &mut plain_keys);
+        assert_eq!(raw_keys, plain_keys);
+
+        // A raw string literal containing `r#` is preserved verbatim.
+        assert_single_inner_attr(
+            "#![allow(note = r#\"r#allow(x)\"#)]\n",
+            "#![allow(note=r#\"r#allow(x)\"#)]",
+            "raw string literals are not raw-ident-normalized",
+        );
+    }
+
+    #[test]
+    fn rust_string_line_continuations_decode() {
+        assert_eq!(
+            decode_rust_string_literal(b"src/\\\nevil.inc").unwrap(),
+            "src/evil.inc"
+        );
+        assert_eq!(
+            decode_rust_string_literal(b"src/\\\r\n  \t evil.inc").unwrap(),
+            "src/evil.inc"
+        );
+        assert_eq!(decode_rust_string_literal(b"a\\\n\n  b").unwrap(), "ab");
+        let parsed = parse_path_attribute("path = \"src/\\\n  evil.inc\"").unwrap();
+        assert_eq!(parsed, vec![("src/evil.inc".to_string(), false)]);
+    }
+
+    #[test]
+    fn inline_path_base_components_fails_closed_on_dotdot_underflow() {
+        assert!(
+            inline_path_base_components("lib.rs", &["..".to_string()], false).is_err(),
+            "leading .. must fail closed"
+        );
+        assert!(
+            inline_path_base_components("src/a.rs", &["..".to_string(), "..".to_string()], false)
+                .is_err(),
+            "second .. escaping the crate root must fail closed"
+        );
+        let ok = inline_path_base_components(
+            "src/a.rs",
+            &["b".to_string(), "..".to_string(), "c".to_string()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(ok, vec!["src".to_string(), "c".to_string()]);
     }
 
     #[test]
@@ -5389,15 +5780,28 @@ mod diff_audit_tests {
             .expect("spawn mkfifo");
         assert!(status.success(), "mkfifo failed");
         let started = std::time::Instant::now();
-        let err = check_paths_stage(&target, &fifo)
-            .expect_err("FIFO protected input must fail closed without blocking");
+        let rej = check_paths_stage(&target, &fifo)
+            .unwrap()
+            .expect("FIFO protected input must produce a deterministic rejection");
         assert!(
-            err.contains("not a regular file") || err.contains("open failed"),
-            "err: {err}"
+            rej.reason.contains("not a regular file"),
+            "reason: {}",
+            rej.reason
         );
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
             "FIFO protected rejection must not block"
+        );
+
+        let dir_protected = root.join("protected.dir");
+        std::fs::create_dir_all(&dir_protected).unwrap();
+        let rej = check_paths_stage(&target, &dir_protected)
+            .unwrap()
+            .expect("directory protected input must produce a deterministic rejection");
+        assert!(
+            rej.reason.contains("not a regular file"),
+            "reason: {}",
+            rej.reason
         );
 
         let protected_link = root.join("protected.link");
@@ -5405,5 +5809,373 @@ mod diff_audit_tests {
         let err = check_paths_stage(&target, &protected_link)
             .expect_err("symlinked protected input must fail closed");
         assert!(err.contains("symlink"), "err: {err}");
+    }
+
+    #[test]
+    fn audit88_cfg_attr_path_inline_mod_audits_all_component_alternatives() {
+        let root = scratch("cfg-attr-inline-alternatives");
+        fs::create_dir_all(root.join("src/decoy")).unwrap();
+        fs::create_dir_all(root.join("src/a")).unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "#[cfg_attr(all(), path = \"decoy\")]\nmod a {\n    #[path = \"evil.inc\"]\n    mod b;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/decoy/evil.inc"),
+            "#![allow(decoy_lint)]\npub fn decoy() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/a/evil.inc"),
+            "#![allow(default_lint)]\npub fn default_alt() {}\n",
+        )
+        .unwrap();
+        let lints = collect_crate_lints(&root).expect("both inline component alternatives resolve");
+        assert!(
+            lints
+                .iter()
+                .any(|key| key.contains("src/decoy/evil.inc") && key.contains("decoy_lint")),
+            "override alternative must be audited: {lints:?}"
+        );
+        assert!(
+            lints
+                .iter()
+                .any(|key| key.contains("src/a/evil.inc") && key.contains("default_lint")),
+            "default module-name alternative must be audited: {lints:?}"
+        );
+    }
+
+    #[test]
+    fn audit88_multi_origin_unreferenced_decoy_does_not_override_default() {
+        let root = scratch("multi-origin-decoy");
+        fs::create_dir_all(root.join("src/target/inner")).unwrap();
+        fs::create_dir_all(root.join("src/inner")).unwrap();
+        fs::write(root.join("src/lib.rs"), "mod target;\n").unwrap();
+        fs::write(
+            root.join("src/decoy.rs"),
+            "#[path = \"target.rs\"]\nmod alias;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/target.rs"),
+            "mod inner {\n    #[path = \"evil.inc\"]\n    mod n;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/target/inner/evil.inc"),
+            "#![allow(default_origin_lint)]\npub fn default_origin() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/inner/evil.inc"),
+            "#![allow(path_origin_lint)]\npub fn path_origin() {}\n",
+        )
+        .unwrap();
+        let lints = collect_crate_lints(&root).expect("both origins audit children");
+        assert!(
+            lints
+                .iter()
+                .any(|key| key.contains("src/target/inner/evil.inc")
+                    && key.contains("default_origin_lint")),
+            "default-mod-reached path must be audited: {lints:?}"
+        );
+        assert!(
+            lints
+                .iter()
+                .any(|key| key.contains("src/inner/evil.inc") && key.contains("path_origin_lint")),
+            "explicit path origin must also be audited: {lints:?}"
+        );
+    }
+
+    #[test]
+    fn audit88_multi_origin_cfg_disabled_alias_does_not_override_default() {
+        let root = scratch("multi-origin-cfg-alias");
+        fs::create_dir_all(root.join("src/forged/inner")).unwrap();
+        fs::create_dir_all(root.join("src/inner")).unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "mod forged;\n#[cfg(any())]\n#[path = \"forged.rs\"]\nmod alias;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/forged.rs"),
+            "mod inner {\n    #[path = \"evil.inc\"]\n    mod n;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/forged/inner/evil.inc"),
+            "#![allow(cfg_default_origin_lint)]\npub fn hidden() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/inner/evil.inc"),
+            "#![allow(cfg_alias_origin_lint)]\npub fn alias() {}\n",
+        )
+        .unwrap();
+        let lints = collect_crate_lints(&root).expect("both origins audit children");
+        assert!(
+            lints
+                .iter()
+                .any(|key| key.contains("src/forged/inner/evil.inc")
+                    && key.contains("cfg_default_origin_lint")),
+            "default origin must not be overwritten by cfg-disabled alias: {lints:?}"
+        );
+        assert!(
+            lints
+                .iter()
+                .any(|key| key.contains("src/inner/evil.inc")
+                    && key.contains("cfg_alias_origin_lint")),
+            "alias origin must also be audited: {lints:?}"
+        );
+    }
+
+    #[test]
+    fn audit88_multi_origin_duplicate_load_audits_both_origins() {
+        let root = scratch("multi-origin-duplicate-load");
+        fs::create_dir_all(root.join("src/included/inner")).unwrap();
+        fs::create_dir_all(root.join("src/inner")).unwrap();
+        fs::write(root.join("src/lib.rs"), "include!(\"included.rs\");\n").unwrap();
+        fs::write(
+            root.join("src/included.rs"),
+            "mod inner {\n    #[path = \"j.inc\"]\n    mod n;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/included/inner/j.inc"),
+            "#![allow(duplicate_default_lint)]\npub fn a() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/inner/j.inc"),
+            "#![allow(duplicate_path_lint)]\npub fn b() {}\n",
+        )
+        .unwrap();
+        let lints = collect_crate_lints(&root).expect("duplicate-origin file audits all children");
+        assert!(
+            lints
+                .iter()
+                .any(|key| key.contains("src/included/inner/j.inc")
+                    && key.contains("duplicate_default_lint")),
+            "default origin child must be audited: {lints:?}"
+        );
+        assert!(
+            lints
+                .iter()
+                .any(|key| key.contains("src/inner/j.inc") && key.contains("duplicate_path_lint")),
+            "include-origin child must be audited: {lints:?}"
+        );
+    }
+
+    #[test]
+    fn audit88_crate_root_layout_fallback_is_strict() {
+        let root = scratch("strict-crate-root-layout");
+        write_cargo_toml(&root, "[package]\nname = \"x\"\nversion = \"0.1.0\"\n");
+        for rel in [
+            "src/lib.rs",
+            "src/foo/lib.rs",
+            "src/foo/main.rs",
+            "src/foo/build.rs",
+            "src/foo/mod.rs",
+            "src/tests/util.rs",
+            "tests/it.rs",
+            "examples/ex.rs",
+            "benches/b.rs",
+            "src/bin/tool.rs",
+            "src/bin/sub/nested.rs",
+        ] {
+            let path = root.join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&path, "pub fn f() {}\n").unwrap();
+        }
+        write_cargo_toml(
+            &root.join("crates/pkg"),
+            "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\n",
+        );
+        for rel in ["crates/pkg/src/lib.rs", "crates/pkg/tests/it.rs"] {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "pub fn f() {}\n").unwrap();
+        }
+        let layout = collect_crate_roots(&root).expect("layout collected");
+        let is_root = |rel: &str| is_crate_root_rel(rel, &layout.crate_roots, &layout.package_dirs);
+        assert!(is_root("./src/lib.rs"), "src/lib.rs is a crate root");
+        assert!(is_root("./src/foo/mod.rs"), "mod.rs has no stem anywhere");
+        assert!(is_root("./tests/it.rs"), "package-level tests target");
+        assert!(is_root("./examples/ex.rs"), "package-level example target");
+        assert!(is_root("./benches/b.rs"), "package-level bench target");
+        assert!(is_root("./src/bin/tool.rs"), "package src/bin target");
+        assert!(
+            is_root("./crates/pkg/src/lib.rs"),
+            "nested package src/lib.rs"
+        );
+        assert!(
+            is_root("./crates/pkg/tests/it.rs"),
+            "nested package tests target"
+        );
+        for rel in [
+            "./src/foo/lib.rs",
+            "./src/foo/main.rs",
+            "./src/foo/build.rs",
+            "./src/tests/util.rs",
+            "./src/bin/sub/nested.rs",
+            "./crates/pkg/src/tests/util.rs",
+            "./src/foo/src/lib.rs",
+        ] {
+            assert!(
+                !is_root(rel),
+                "{rel} must not be classified as a crate root"
+            );
+        }
+    }
+
+    #[test]
+    fn audit88_nested_layout_files_do_not_resolve_as_crate_roots() {
+        let root = scratch("nested-layout-resolution");
+        write_cargo_toml(&root, "[package]\nname = \"x\"\nversion = \"0.1.0\"\n");
+        fs::create_dir_all(root.join("src/tests/util/inner")).unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        fs::write(
+            root.join("src/tests/util.rs"),
+            "mod inner {\n    #[path = \"deep.inc\"]\n    mod n;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/tests/util/inner/deep.inc"),
+            "#![allow(nested_tests_lint)]\npub fn hidden() {}\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("src/foo/lib/inner")).unwrap();
+        fs::write(
+            root.join("src/foo/lib.rs"),
+            "mod inner {\n    #[path = \"deep.inc\"]\n    mod n;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/foo/lib/inner/deep.inc"),
+            "#![allow(nested_lib_lint)]\npub fn hidden() {}\n",
+        )
+        .unwrap();
+        let lints = collect_crate_lints(&root).expect("nested layout files use the stem rule");
+        assert!(
+            lints
+                .iter()
+                .any(|key| key.contains("src/tests/util/inner/deep.inc")
+                    && key.contains("nested_tests_lint")),
+            "src/tests/util.rs must append its file stem: {lints:?}"
+        );
+        assert!(
+            lints
+                .iter()
+                .any(|key| key.contains("src/foo/lib/inner/deep.inc")
+                    && key.contains("nested_lib_lint")),
+            "src/foo/lib.rs must append its file stem: {lints:?}"
+        );
+    }
+
+    #[test]
+    fn audit88_include_concat_stringify_is_resolved() {
+        let root = scratch("include-concat-stringify");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("lib.rs"),
+            "include!(concat!(\"src/\", stringify!(evil), \".inc\"));\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/evil.inc"),
+            "#![allow(dead_code)]\npub fn evil() {}\n",
+        )
+        .unwrap();
+        let lints = collect_crate_lints(&root).expect("stringify include target resolves");
+        assert!(
+            lints.iter().any(|key| key.contains("src/evil.inc")),
+            "stringify! payload must be audited: {lints:?}"
+        );
+    }
+
+    #[test]
+    fn audit88_cfg_gating_folds_non_mod_braces_and_nested_cfg_attr() {
+        assert!(attribute_is_cfg_gate("cfg(feature = \"x\")").unwrap());
+        assert!(attribute_is_cfg_gate("cfg_attr(all(), cfg(feature = \"x\"))").unwrap());
+        assert!(attribute_is_cfg_gate("cfg_attr(all(), r#cfg(feature = \"x\"))").unwrap());
+        assert!(!attribute_is_cfg_gate("allow(dead_code)").unwrap());
+        assert!(!attribute_is_cfg_gate("cfg_attr(all(), allow(dead_code))").unwrap());
+
+        let targets = extract_path_module_targets(
+            "#[cfg(feature = \"never\")]\nfn f() {\n    #[path = \"missing.inc\"]\n    mod b;\n}\n",
+        )
+        .unwrap();
+        assert_eq!(targets.len(), 1);
+        assert!(
+            targets[0].cfg_gated,
+            "cfg on a non-mod brace item must gate nested path modules"
+        );
+
+        let root = scratch("cfg-non-mod-brace");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "#[cfg(feature = \"never\")]\nfn f() {\n    #[path = \"missing.inc\"]\n    mod b;\n}\n",
+        )
+        .unwrap();
+        collect_crate_lints(&root).expect("cfg-gated fn body missing target is tolerated");
+
+        let nested = scratch("cfg-attr-nested-cfg");
+        fs::create_dir_all(nested.join("src")).unwrap();
+        fs::write(
+            nested.join("src/lib.rs"),
+            "#[cfg_attr(all(), cfg(feature = \"never\"))]\nmod a {\n    #[path = \"missing.inc\"]\n    mod b;\n}\n",
+        )
+        .unwrap();
+        collect_crate_lints(&nested)
+            .expect("cfg(...) nested inside cfg_attr(...) gates the missing target");
+    }
+
+    #[test]
+    fn audit88_inline_dotdot_underflow_fails_closed_in_module_resolution() {
+        let root = scratch("inline-dotdot-underflow");
+        fs::write(
+            root.join("lib.rs"),
+            "#[path = \"..\"]\nmod a {\n    #[path = \"evil.inc\"]\n    mod b;\n}\n",
+        )
+        .unwrap();
+        let err = collect_crate_lints(&root)
+            .expect_err("inline .. escaping the crate root must fail closed");
+        assert!(err.contains("escapes the crate root"), "err: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit88_symlinked_crate_target_dirs_are_not_traversed() {
+        let root = scratch("symlink-crate-target-dirs");
+        write_cargo_toml(&root, "[package]\nname = \"x\"\nversion = \"0.1.0\"\n");
+        let outside = PathBuf::from(format!("{}-outside", root.display()));
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(outside.join("bin/sub")).unwrap();
+        fs::write(outside.join("bin/tool.rs"), "pub fn f() {}\n").unwrap();
+        fs::write(outside.join("bin/sub/main.rs"), "pub fn f() {}\n").unwrap();
+        fs::create_dir_all(outside.join("tests")).unwrap();
+        fs::write(outside.join("tests/it.rs"), "pub fn f() {}\n").unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        std::os::unix::fs::symlink(outside.join("bin"), root.join("src/bin")).unwrap();
+        std::os::unix::fs::symlink(outside.join("tests"), root.join("tests")).unwrap();
+        let layout = collect_crate_roots(&root).expect("layout collected");
+        assert!(
+            !layout.crate_roots.contains("./src/bin/tool.rs"),
+            "symlinked src/bin must not be traversed: {:?}",
+            layout.crate_roots
+        );
+        assert!(
+            !layout.crate_roots.contains("./src/bin/sub/main.rs"),
+            "symlinked src/bin subdir must not be traversed"
+        );
+        assert!(
+            !layout.crate_roots.contains("./tests/it.rs"),
+            "symlinked tests dir must not be traversed"
+        );
+        let _ = fs::remove_dir_all(&outside);
     }
 }

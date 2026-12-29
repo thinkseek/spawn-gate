@@ -869,12 +869,13 @@ fn relative_normal_components(rel: &Path) -> Option<Vec<String>> {
     }
 }
 
-/// Compute the repo-relative path of the manifest file for base-ref lookup.
-/// Requires BOTH the lexically normalized path AND the kernel-resolved
-/// (canonicalized parent chain) path to stay inside the canonicalized
-/// workspace root, so `repo/escape/../notbase.toml` cannot traverse a symlink
-/// out of the workspace while appearing normalized inside it.
-fn manifest_workspace_rel_path(workspace: &Path, manifest: &Path) -> Option<String> {
+/// Compute every repo-relative spelling of the manifest file for base-ref
+/// lookup (the lexical path first, then the kernel-resolved canonical path
+/// when they differ). Requires BOTH the lexically normalized path AND the
+/// canonicalized parent chain to stay inside the canonicalized workspace
+/// root, so `repo/escape/../notbase.toml` cannot traverse a symlink out of
+/// the workspace while appearing normalized inside it.
+fn manifest_workspace_rel_paths(workspace: &Path, manifest: &Path) -> Option<Vec<String>> {
     let workspace_canonical =
         std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     let absolute = if manifest.is_absolute() {
@@ -889,9 +890,15 @@ fn manifest_workspace_rel_path(workspace: &Path, manifest: &Path) -> Option<Stri
         .or_else(|| lexical.strip_prefix(workspace).ok())?;
     let canonical = canonicalize_manifest_lenient(&absolute)?;
     let canonical_rel = canonical.strip_prefix(&workspace_canonical).ok()?;
-    let _lexical_components = relative_normal_components(lexical_rel)?;
+    let lexical_components = relative_normal_components(lexical_rel)?;
     let canonical_components = relative_normal_components(canonical_rel)?;
-    Some(canonical_components.join("/"))
+    let lexical_path = lexical_components.join("/");
+    let canonical_path = canonical_components.join("/");
+    let mut paths = vec![lexical_path];
+    if canonical_path != paths[0] {
+        paths.push(canonical_path);
+    }
+    Some(paths)
 }
 
 /// Directly evaluate the effective floor's protected rules plus the
@@ -1652,8 +1659,8 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
         .manifest
         .clone()
         .unwrap_or_else(|| workspace.join("gate.toml"));
-    let manifest_rel_path = manifest_workspace_rel_path(&workspace, &manifest_path);
-    if manifest_rel_path.is_none() {
+    let manifest_rel_paths = manifest_workspace_rel_paths(&workspace, &manifest_path);
+    let Some(manifest_rel_paths) = manifest_rel_paths else {
         eprintln!(
             "verify: --manifest `{}` cannot be mapped inside workspace `{}`; \
              refusing to silently skip base-ref manifest anchoring",
@@ -1661,7 +1668,7 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
             workspace.display()
         );
         return ExitCode::from(2);
-    }
+    };
     let manifest_text =
         match crate::static_checks::read_protocol_utf8_bounded(&manifest_path, "manifest") {
             Ok(text) => text,
@@ -1697,27 +1704,38 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
         };
 
     // Never trust a candidate-authored gate.toml alone: when --git-base is
-    // given and the manifest exists on the base ref, load its [ab_policy],
-    // [trust_floor], and stage contracts and enforce the monotonic union /
-    // base-anchored stage contract against the candidate.
-    let base_manifest = match (pinned_git_base.as_deref(), manifest_rel_path.as_deref()) {
-        (Some(base_sha), Some(rel_path)) => {
+    // given and the manifest exists on the base ref under EITHER its lexical
+    // or canonical spelling, load its [ab_policy], [trust_floor], and stage
+    // contracts and enforce the monotonic union / base-anchored stage
+    // contract against the candidate.
+    let mut base_manifests: Vec<ManifestPolicySnapshot> = Vec::new();
+    if let Some(base_sha) = pinned_git_base.as_deref() {
+        for rel_path in &manifest_rel_paths {
             match load_base_manifest_snapshot(&workspace, base_sha, rel_path) {
-                Ok(snapshot) => snapshot,
+                Ok(Some(snapshot)) => base_manifests.push(snapshot),
+                Ok(None) => {}
                 Err(message) => {
                     eprintln!("verify: {message}");
                     return ExitCode::from(2);
                 }
             }
         }
-        _ => None,
-    };
+    }
     let explicit_selection = opts.profile.is_some() || !opts.only.is_empty();
-    if let Some(base) = &base_manifest
-        && let Err(violations) =
+    let mut base_violations: Vec<String> = Vec::new();
+    for base in &base_manifests {
+        if let Err(violations) =
             validate_base_anchored_manifest_snapshot(base, &candidate_snapshot, explicit_selection)
-    {
-        for violation in &violations {
+        {
+            for violation in violations {
+                if !base_violations.contains(&violation) {
+                    base_violations.push(violation);
+                }
+            }
+        }
+    }
+    if !base_violations.is_empty() {
+        for violation in &base_violations {
             eprintln!("verify: base-anchored stage contract violation: {violation}");
         }
         if let Err(message) = emit_early_rejection(
@@ -1725,7 +1743,7 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
             &ir.name,
             "static_audit",
             "manifest-stage-contract",
-            &violations.join("; "),
+            &base_violations.join("; "),
         ) {
             eprintln!("verify: {message}");
             return ExitCode::from(3);
@@ -1743,10 +1761,10 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let project_floor = match &base_manifest {
-        Some(base) => merge_trust_floor_strongest(&ir.trust_floor, &base.trust_floor),
-        None => ir.trust_floor.clone(),
-    };
+    let mut project_floor = ir.trust_floor.clone();
+    for base in &base_manifests {
+        project_floor = merge_trust_floor_strongest(&project_floor, &base.trust_floor);
+    }
     let effective = match merge_trust_overlay(&platform, &project_floor) {
         Ok(effective) => effective,
         Err(violation) => {
@@ -1823,13 +1841,34 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
     }
 
     // --- Native A/B verification (requires [ab_policy] + --git-base) ---
-    let effective_ab_policy = merge_ab_policy_configs(
+    let mut merged_base_ab_policy: Option<AbPolicyConfig> = None;
+    for base in &base_manifests {
+        let Some(base_cfg) = base.ab_policy.as_ref() else {
+            continue;
+        };
+        merged_base_ab_policy = Some(match merged_base_ab_policy {
+            Some(existing) => {
+                merge_ab_policy_configs(Some(base_cfg), Some(&existing), None).unwrap_or(existing)
+            }
+            None => base_cfg.clone(),
+        });
+    }
+    let primary_manifest_rel_path = manifest_rel_paths.first().map(String::as_str);
+    let mut effective_ab_policy = merge_ab_policy_configs(
         ir.ab_policy.as_ref(),
-        base_manifest
-            .as_ref()
-            .and_then(|snapshot| snapshot.ab_policy.as_ref()),
-        manifest_rel_path.as_deref(),
+        merged_base_ab_policy.as_ref(),
+        primary_manifest_rel_path,
     );
+    if let Some(cfg) = &mut effective_ab_policy
+        && let Some(primary) = primary_manifest_rel_path
+        && cfg.meta_paths.iter().any(|path| path == primary)
+    {
+        for rel_path in &manifest_rel_paths {
+            if !cfg.meta_paths.contains(rel_path) {
+                cfg.meta_paths.push(rel_path.clone());
+            }
+        }
+    }
     if effective_ab_policy.is_some()
         && !matches!(&opts.changed_source, VerifyChangedSource::GitBase(_))
     {
@@ -1979,17 +2018,16 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
 
         let selected_ids: BTreeSet<&str> =
             ir.stages.iter().map(|stage| stage.id.as_str()).collect();
-        let base_paired_ids: BTreeSet<String> = base_manifest
-            .as_ref()
-            .map(|snapshot| {
+        let base_paired_ids: BTreeSet<String> = base_manifests
+            .iter()
+            .flat_map(|snapshot| {
                 snapshot
                     .stages
                     .iter()
                     .filter(|contract| contract.stage.paired_ab.is_some())
                     .map(|contract| contract.id.clone())
-                    .collect()
             })
-            .unwrap_or_default();
+            .collect();
         let excluded_paired: Vec<String> = declared_paired_ids
             .iter()
             .filter(|id| {
@@ -2113,4 +2151,127 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
         PipelineOverall::CannotJudge => 6,
     };
     ExitCode::from(code)
+}
+
+#[cfg(all(test, unix))]
+mod manifest_anchor_tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, ExitCode};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{cmd_verify, manifest_workspace_rel_paths};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct Repo {
+        root: PathBuf,
+        repo: PathBuf,
+    }
+
+    impl Repo {
+        fn new(label: &str) -> Self {
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "sg-a88-manifest-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let repo = root.join("repo");
+            fs::create_dir_all(&repo).expect("create fixture repo");
+            let fx = Self { root, repo };
+            fx.git(&["init", "-q", "-b", "main"]);
+            fx.git(&["config", "user.email", "gate-test@example.com"]);
+            fx.git(&["config", "user.name", "Gate Test"]);
+            fx
+        }
+
+        fn path(&self, rel: &str) -> PathBuf {
+            self.repo.join(rel)
+        }
+
+        fn write(&self, rel: &str, content: &str) {
+            let path = self.repo.join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).expect("create parent");
+            }
+            fs::write(path, content).expect("write fixture");
+        }
+
+        fn git(&self, args: &[&str]) {
+            let out = Command::new("git")
+                .current_dir(&self.repo)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        fn commit(&self, message: &str) {
+            self.git(&["add", "-A"]);
+            self.git(&["commit", "-q", "-m", message]);
+        }
+    }
+
+    impl Drop for Repo {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn verify_args(repo: &Path, base: &str, manifest: &Path) -> Vec<String> {
+        vec![
+            "--workspace".to_string(),
+            repo.to_string_lossy().into_owned(),
+            "--git-base".to_string(),
+            base.to_string(),
+            "--manifest".to_string(),
+            manifest.to_string_lossy().into_owned(),
+        ]
+    }
+
+    #[test]
+    fn audit88_manifest_lexical_spelling_is_checked_against_base_after_symlink_swap() {
+        let fx = Repo::new("symlink-swap");
+        let base_manifest = r#"schema = "spawn.gate.v1"
+pipeline = "profile"
+default_profile = "quick"
+[[stage]]
+id = "quick"
+profiles = ["quick"]
+cmd = ["/bin/true"]
+[[stage]]
+id = "full"
+profiles = ["full"]
+cmd = ["/bin/true"]
+"#;
+        let weaker_manifest =
+            base_manifest.replace("default_profile = \"quick\"", "default_profile = \"full\"");
+        fx.write("alias/gate.toml", base_manifest);
+        fx.commit("base");
+
+        fs::remove_dir_all(fx.path("alias")).expect("remove base directory");
+        fx.write("real/gate.toml", &weaker_manifest);
+        std::os::unix::fs::symlink("real", fx.path("alias")).expect("create alias symlink");
+        fx.commit("replace base-tracked dir with symlink");
+
+        let manifest = fx.path("alias/gate.toml");
+        let paths = manifest_workspace_rel_paths(&fx.repo, &manifest)
+            .expect("both manifest spellings map inside workspace");
+        assert_eq!(
+            paths,
+            vec!["alias/gate.toml".to_string(), "real/gate.toml".to_string()],
+            "lexical and canonical spellings must both be returned"
+        );
+
+        let code = cmd_verify(&verify_args(&fx.repo, "HEAD~1", &manifest));
+        assert_eq!(
+            code,
+            ExitCode::from(1),
+            "replacing a base-tracked manifest directory with a symlink must not skip base anchoring"
+        );
+    }
 }

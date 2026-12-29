@@ -14,7 +14,7 @@
 //! ecosystem. Speedups are carried as integer basis points where `10_000 bps
 //! == 1.0x` (so `1.05x == 10_500 bps`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
@@ -1295,37 +1295,101 @@ pub(crate) fn list_visible_untracked(
     expand_untracked_entries(workspace, paths)
 }
 
-fn git_blob_oid_from_bytes(workspace: &Path, bytes: &[u8]) -> Result<String, String> {
-    let mut child = git_command(workspace, &["hash-object", "--no-filters", "--stdin"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| format!("spawn git hash-object: {err}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(bytes)
-            .map_err(|err| format!("write git hash-object stdin: {err}"))?;
+/// Compute the git blob object id (`sha1("blob <len>\0" || bytes)`) in
+/// process, avoiding a `git hash-object` subprocess per untracked file.
+fn git_blob_oid(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut payload = Vec::with_capacity(bytes.len() + 32);
+    payload.extend_from_slice(format!("blob {}\0", bytes.len()).as_bytes());
+    payload.extend_from_slice(bytes);
+    let digest = sha1_digest(&payload);
+    let mut out = String::with_capacity(40);
+    for byte in digest {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
-    let output = child
-        .wait_with_output()
-        .map_err(|err| format!("wait git hash-object: {err}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "git hash-object failed ({}): {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+    out
+}
+
+/// Pure-Rust SHA-1 digest (git blob object ids use SHA-1).
+#[allow(clippy::many_single_char_names)]
+fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+    let bit_len = u64::try_from(data.len())
+        .unwrap_or(u64::MAX)
+        .wrapping_mul(8);
+    let mut message = data.to_vec();
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
     }
-    let oid = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if oid.is_empty() {
-        return Err("git hash-object returned an empty blob OID".to_string());
+    message.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in message.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            let offset = i * 4;
+            *word = u32::from_be_bytes([
+                chunk[offset],
+                chunk[offset + 1],
+                chunk[offset + 2],
+                chunk[offset + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let mut a = h0;
+        let mut b = h1;
+        let mut c = h2;
+        let mut d = h3;
+        let mut e = h4;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
     }
-    Ok(oid)
+    let mut out = [0u8; 20];
+    for (idx, word) in [h0, h1, h2, h3, h4].into_iter().enumerate() {
+        out[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
 }
 
 /// Multiset of normalized line hashes for move-similarity detection.
 type NormalizedLineCounts = BTreeMap<u64, usize>;
+
+/// Candidate-side line index. Each candidate line contributes one entry keyed
+/// by `(raw_hash, canonical_hash)` so a single line can never be counted as a
+/// match for two different base lines.
+#[derive(Debug, Default, Clone)]
+struct CandidateLineCounts {
+    pairs: BTreeMap<(u64, u64), usize>,
+    total: usize,
+}
 
 /// Deterministic 64-bit FNV-1a hash of one normalized line.
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -1359,11 +1423,255 @@ fn decode_similarity_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(without_bom).into_owned()
 }
 
-/// Normalize `bytes` into a streamed line-hash multiset: decode UTF-8 /
-/// UTF-16 BOM text, strip `\r`, trim whitespace, and hash EVERY non-empty
-/// trimmed line (including comment-only and blank-comment lines, so wrapping
-/// deleted source in `/* ... */` or `// ` cannot hide it from move
-/// similarity). Returns the number of normalized lines retained.
+fn similarity_char_at(bytes: &[u8], pos: usize) -> Option<(char, usize)> {
+    let byte = *bytes.get(pos)?;
+    let len = if byte < 0x80 {
+        1
+    } else if byte >> 5 == 0b110 {
+        2
+    } else if byte >> 4 == 0b1110 {
+        3
+    } else if byte >> 3 == 0b11110 {
+        4
+    } else {
+        return None;
+    };
+    let slice = bytes.get(pos..pos + len)?;
+    let ch = std::str::from_utf8(slice).ok()?.chars().next()?;
+    Some((ch, len))
+}
+
+fn similarity_raw_string_span(bytes: &[u8], start: usize) -> Option<usize> {
+    let n = bytes.len();
+    let mut pos = start + 1;
+    let mut hashes = 0usize;
+    while pos < n && bytes[pos] == b'#' {
+        hashes += 1;
+        pos += 1;
+    }
+    if pos >= n || bytes[pos] != b'"' {
+        return None;
+    }
+    pos += 1;
+    while pos < n {
+        if bytes[pos] == b'"' {
+            let mut counted = 0usize;
+            let mut next = pos + 1;
+            while next < n && bytes[next] == b'#' && counted < hashes {
+                counted += 1;
+                next += 1;
+            }
+            if counted == hashes {
+                return Some(next);
+            }
+            pos = next;
+        } else {
+            pos += 1;
+        }
+    }
+    Some(n)
+}
+
+fn similarity_quoted_string_span(bytes: &[u8], quote: usize) -> usize {
+    let n = bytes.len();
+    let mut pos = quote + 1;
+    while pos < n {
+        match bytes[pos] {
+            b'\\' => {
+                pos += 1;
+                if pos < n {
+                    pos += 1;
+                }
+            }
+            b'"' => return pos + 1,
+            _ => pos += 1,
+        }
+    }
+    pos
+}
+
+fn similarity_char_literal_span(bytes: &[u8], quote: usize) -> Option<usize> {
+    let n = bytes.len();
+    let mut pos = quote + 1;
+    if pos >= n {
+        return None;
+    }
+    if bytes[pos] == b'\\' {
+        pos += 1;
+        if pos >= n {
+            return None;
+        }
+        if bytes[pos] == b'u' {
+            pos += 1;
+            if bytes.get(pos) != Some(&b'{') {
+                return None;
+            }
+            pos += 1;
+            while pos < n && bytes[pos] != b'}' {
+                pos += 1;
+            }
+            if pos >= n {
+                return None;
+            }
+            pos += 1;
+        } else if bytes[pos] == b'x' {
+            pos += 3;
+            if pos > n {
+                return None;
+            }
+        } else {
+            pos += 1;
+        }
+    } else {
+        let (_, len) = similarity_char_at(bytes, pos)?;
+        pos += len;
+    }
+    if bytes.get(pos) != Some(&b'\'') {
+        return None;
+    }
+    Some(pos + 1)
+}
+
+fn similarity_literal_span(bytes: &[u8], pos: usize) -> Option<usize> {
+    let n = bytes.len();
+    if bytes[pos] == b'r'
+        && let Some(end) = similarity_raw_string_span(bytes, pos)
+    {
+        return Some(end);
+    }
+    if bytes[pos] == b'b'
+        && pos + 1 < n
+        && bytes[pos + 1] == b'r'
+        && let Some(end) = similarity_raw_string_span(bytes, pos + 1)
+    {
+        return Some(end);
+    }
+    if bytes[pos] == b'b' && pos + 1 < n && bytes[pos + 1] == b'"' {
+        return Some(similarity_quoted_string_span(bytes, pos + 1));
+    }
+    if bytes[pos] == b'"' {
+        return Some(similarity_quoted_string_span(bytes, pos));
+    }
+    if bytes[pos] == b'\'' {
+        return similarity_char_literal_span(bytes, pos);
+    }
+    None
+}
+
+fn similarity_skip_block_comment(bytes: &[u8], start: usize) -> usize {
+    let n = bytes.len();
+    let mut depth = 1usize;
+    let mut pos = start + 2;
+    while pos < n && depth > 0 {
+        if pos + 1 < n && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+            depth += 1;
+            pos += 2;
+        } else if pos + 1 < n && bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+            depth -= 1;
+            pos += 2;
+        } else {
+            pos += 1;
+        }
+    }
+    pos
+}
+
+/// Strip all comments and whitespace outside literals from a line, plus the
+/// leading comment/block decorations (`/*`, `*/`, `*`) left by wrapped
+/// blocks. Returns `None` when the line holds no code outside comments.
+#[allow(clippy::too_many_lines)]
+fn compact_similarity_code(line: &str) -> Option<String> {
+    let bytes = line.as_bytes();
+    let n = bytes.len();
+    let mut out: Vec<u8> = Vec::new();
+    let mut pos = 0usize;
+    while pos < n {
+        if let Some(end) = similarity_literal_span(bytes, pos) {
+            out.extend_from_slice(&bytes[pos..end]);
+            pos = end;
+            continue;
+        }
+        if pos + 1 < n && bytes[pos] == b'/' && bytes[pos + 1] == b'/' {
+            break;
+        }
+        if pos + 1 < n && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+            pos = similarity_skip_block_comment(bytes, pos);
+            continue;
+        }
+        let Some((ch, len)) = similarity_char_at(bytes, pos) else {
+            break;
+        };
+        if ch.is_whitespace() {
+            pos += len;
+            continue;
+        }
+        if out.is_empty() && pos + 1 < n && bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+            pos += 2;
+            continue;
+        }
+        if out.is_empty() && ch == '*' {
+            pos += len;
+            continue;
+        }
+        out.extend_from_slice(&bytes[pos..pos + len]);
+        pos += len;
+    }
+    while out.len() >= 2 && out.ends_with(b"*/") {
+        out.truncate(out.len() - 2);
+    }
+    if out.is_empty() {
+        None
+    } else {
+        String::from_utf8(out).ok()
+    }
+}
+
+/// Extract the payload of a comment-only line by peeling one outer comment
+/// wrapper (`///`, `//!`, `//`, `/*`, `*/`, `*`). If the payload is itself a
+/// comment line (for example wrapping a base `/// doc` line as `// /// doc`),
+/// keep its trimmed text so it still matches the base comment line.
+fn extract_comment_payload(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let payload = if let Some(rest) = trimmed.strip_prefix("///") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("//!") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("//") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("/*") {
+        rest.strip_suffix("*/").unwrap_or(rest)
+    } else if let Some(rest) = trimmed.strip_prefix("*/") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix('*') {
+        rest
+    } else {
+        trimmed
+    };
+    let payload = payload.trim();
+    if payload.is_empty() {
+        return None;
+    }
+    if let Some(code) = compact_similarity_code(payload) {
+        return Some(code);
+    }
+    Some(payload.to_string())
+}
+
+fn base_similarity_line_text(trimmed: &str) -> String {
+    compact_similarity_code(trimmed).unwrap_or_else(|| trimmed.to_string())
+}
+
+fn candidate_similarity_line_text(trimmed: &str) -> Option<String> {
+    compact_similarity_code(trimmed).or_else(|| extract_comment_payload(trimmed))
+}
+
+/// Normalize base `bytes` into a line-hash multiset: decode UTF-8 / UTF-16
+/// BOM text, strip `\r`, trim whitespace, strip comments/whitespace outside
+/// literals for code lines, and keep comment-only lines keyed by their raw
+/// trimmed text (so a base comment line never matches a bare code payload).
 fn accumulate_normalized_lines(bytes: &[u8], out: &mut NormalizedLineCounts) -> usize {
     let text = decode_similarity_text(bytes);
     let mut total = 0usize;
@@ -1373,17 +1681,31 @@ fn accumulate_normalized_lines(bytes: &[u8], out: &mut NormalizedLineCounts) -> 
         if trimmed.is_empty() {
             continue;
         }
-        let hash = fnv1a_64(trimmed.as_bytes());
-        *out.entry(hash).or_default() += 1;
-        // A line-commented copy (`// <base line>`) still contributes the
-        // hash of its payload so prepending `// ` cannot launder a moved
-        // production line past similarity matching.
-        if let Some(payload) = trimmed.strip_prefix("//") {
-            let payload = payload.trim();
-            if !payload.is_empty() {
-                *out.entry(fnv1a_64(payload.as_bytes())).or_default() += 1;
-            }
+        let key = base_similarity_line_text(trimmed);
+        *out.entry(fnv1a_64(key.as_bytes())).or_default() += 1;
+        total += 1;
+    }
+    total
+}
+
+/// Normalize candidate `bytes` into a per-line `(raw, canonical)` index.
+/// Both the exact trimmed line and the comment/whitespace-stripped payload
+/// are recorded in one paired entry so a single candidate line can match at
+/// most one base line.
+fn accumulate_candidate_lines(bytes: &[u8], out: &mut CandidateLineCounts) -> usize {
+    let text = decode_similarity_text(bytes);
+    let mut total = 0usize;
+    for raw_line in text.split('\n') {
+        let line = raw_line.replace('\r', "");
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
         }
+        let raw_hash = fnv1a_64(trimmed.as_bytes());
+        let canonical_hash = candidate_similarity_line_text(trimmed)
+            .map_or(raw_hash, |canonical| fnv1a_64(canonical.as_bytes()));
+        *out.pairs.entry((raw_hash, canonical_hash)).or_default() += 1;
+        out.total += 1;
         total += 1;
     }
     total
@@ -1481,7 +1803,7 @@ fn drain_batch_record(reader: &mut impl Read, count: u64) -> Result<(), String> 
 fn read_deleted_blob_line_counts(
     workspace: &Path,
     oids: &[String],
-    union_counts: &NormalizedLineCounts,
+    union_counts: &CandidateLineCounts,
 ) -> Result<BTreeSet<String>, String> {
     if oids.is_empty() {
         return Ok(BTreeSet::new());
@@ -1596,20 +1918,168 @@ fn read_deleted_blob_line_counts(
     Ok(matched)
 }
 
+#[derive(Debug, Clone)]
+struct FlowEdge {
+    to: usize,
+    rev: usize,
+    cap: usize,
+}
+
+fn add_flow_edge(graph: &mut [Vec<FlowEdge>], from: usize, to: usize, cap: usize) {
+    let rev_to = graph[to].len();
+    let rev_from = graph[from].len();
+    graph[from].push(FlowEdge {
+        to,
+        rev: rev_to,
+        cap,
+    });
+    graph[to].push(FlowEdge {
+        to: from,
+        rev: rev_from,
+        cap: 0,
+    });
+}
+
+fn flow_dfs(
+    graph: &mut [Vec<FlowEdge>],
+    node: usize,
+    sink: usize,
+    limit: usize,
+    level: &[usize],
+    it: &mut [usize],
+) -> Option<usize> {
+    if node == sink {
+        return Some(limit);
+    }
+    while it[node] < graph[node].len() {
+        let idx = it[node];
+        let (to, rev, cap) = {
+            let edge = &graph[node][idx];
+            (edge.to, edge.rev, edge.cap)
+        };
+        if cap > 0
+            && level.get(to).copied() == level[node].checked_add(1)
+            && let Some(pushed) = flow_dfs(graph, to, sink, limit.min(cap), level, it)
+        {
+            graph[node][idx].cap -= pushed;
+            graph[to][rev].cap += pushed;
+            return Some(pushed);
+        }
+        it[node] += 1;
+    }
+    None
+}
+
+fn max_flow(graph: &mut [Vec<FlowEdge>], source: usize, sink: usize) -> usize {
+    let mut flow = 0usize;
+    loop {
+        let mut level = vec![usize::MAX; graph.len()];
+        level[source] = 0;
+        let mut queue = VecDeque::new();
+        queue.push_back(source);
+        while let Some(node) = queue.pop_front() {
+            for edge in &graph[node] {
+                if edge.cap > 0 && level[edge.to] == usize::MAX {
+                    level[edge.to] = level[node] + 1;
+                    queue.push_back(edge.to);
+                }
+            }
+        }
+        if level[sink] == usize::MAX {
+            break;
+        }
+        let mut it = vec![0usize; graph.len()];
+        while let Some(pushed) = flow_dfs(graph, source, sink, usize::MAX, &level, &mut it) {
+            if pushed == 0 {
+                break;
+            }
+            flow += pushed;
+        }
+    }
+    flow
+}
+
+/// Maximum one-to-one line matches between base keys and candidate lines,
+/// where each candidate line may match at most one base line (via its raw or
+/// canonical form) and each base line may be matched at most once.
+fn count_common_lines(base: &NormalizedLineCounts, candidate: &CandidateLineCounts) -> usize {
+    let mut remaining: BTreeMap<u64, usize> = base.clone();
+    let mut common = 0usize;
+    let mut flexible: Vec<(u64, u64, usize)> = Vec::new();
+    for (&(raw, canonical), &count) in &candidate.pairs {
+        if count == 0 {
+            continue;
+        }
+        if raw == canonical {
+            if let Some(cap) = remaining.get_mut(&raw) {
+                let hit = (*cap).min(count);
+                *cap -= hit;
+                common += hit;
+            }
+        } else {
+            flexible.push((raw, canonical, count));
+        }
+    }
+    if flexible.is_empty() {
+        return common;
+    }
+    let mut key_index: BTreeMap<u64, usize> = BTreeMap::new();
+    for &(raw, canonical, count) in &flexible {
+        if count == 0 {
+            continue;
+        }
+        for key in [raw, canonical] {
+            if remaining.get(&key).is_some_and(|cap| *cap > 0) {
+                key_index.entry(key).or_insert(0);
+            }
+        }
+    }
+    if key_index.is_empty() {
+        return common;
+    }
+    let item_count = flexible.len();
+    let source = 0usize;
+    let item_base = 1usize;
+    let key_base = item_base + item_count;
+    for (idx, slot) in key_index.values_mut().enumerate() {
+        *slot = key_base + idx;
+    }
+    let sink = key_base + key_index.len();
+    let mut graph: Vec<Vec<FlowEdge>> = vec![Vec::new(); sink + 1];
+    for (&key, &cap) in &remaining {
+        if cap > 0
+            && let Some(&node) = key_index.get(&key)
+        {
+            add_flow_edge(&mut graph, node, sink, cap);
+        }
+    }
+    for (idx, &(raw, canonical, count)) in flexible.iter().enumerate() {
+        if count == 0 {
+            continue;
+        }
+        let item_node = item_base + idx;
+        add_flow_edge(&mut graph, source, item_node, count);
+        for key in [raw, canonical] {
+            if let Some(&key_node) = key_index.get(&key) {
+                add_flow_edge(&mut graph, item_node, key_node, count);
+            }
+        }
+    }
+    common + max_flow(&mut graph, source, sink)
+}
+
 /// True when at least half of a base file's normalized lines are covered by
-/// the union multiset of all untracked non-prod files.
+/// the union of all untracked non-prod files, with one-to-one per-line
+/// matching so a candidate line can never cover two base lines.
 fn base_lines_covered(
     base_counts: &NormalizedLineCounts,
     base_total: usize,
-    union_counts: &NormalizedLineCounts,
+    union_counts: &CandidateLineCounts,
 ) -> bool {
     if base_total == 0 {
         return false;
     }
-    let common: usize = base_counts
-        .iter()
-        .map(|(hash, count)| (*count).min(*union_counts.get(hash).unwrap_or(&0)))
-        .sum();
+    let common = count_common_lines(base_counts, union_counts);
     common.saturating_mul(2) >= base_total
 }
 
@@ -1740,24 +2210,29 @@ fn collect_moved_out_prod_paths(
     // through a single `git cat-file --batch` pass (no O(D x U) spawns).
     let mut similar_non_prod_blobs: BTreeSet<String> = BTreeSet::new();
     let deleted_blob_oids: Vec<String> = deleted_by_blob.keys().cloned().collect();
-    let mut untracked_union_lines: NormalizedLineCounts = BTreeMap::new();
-    for path in list_visible_untracked(workspace, merge_base)? {
-        if !is_non_prod_path(cfg, &path) {
-            continue;
-        }
-        let label = format!("untracked file `{path}`");
-        match scan_path_safely(&workspace.join(&path), &label)? {
-            ScannedEntry::Regular(bytes) => {
-                let oid = git_blob_oid_from_bytes(workspace, &bytes)?;
-                added_non_prod_blobs.insert(oid);
-                accumulate_normalized_lines(&bytes, &mut untracked_union_lines);
+    let mut untracked_union_lines = CandidateLineCounts::default();
+    if !deleted_blob_oids.is_empty() {
+        for path in list_visible_untracked(workspace, merge_base)? {
+            if !is_non_prod_path(cfg, &path) {
+                continue;
             }
-            ScannedEntry::Symlink(_) | ScannedEntry::Skipped | ScannedEntry::Missing => {}
+            let label = format!("untracked file `{path}`");
+            match scan_path_safely(&workspace.join(&path), &label)? {
+                ScannedEntry::Regular(bytes) => {
+                    let oid = git_blob_oid(&bytes);
+                    added_non_prod_blobs.insert(oid);
+                    accumulate_candidate_lines(&bytes, &mut untracked_union_lines);
+                }
+                ScannedEntry::Symlink(_) | ScannedEntry::Skipped | ScannedEntry::Missing => {}
+            }
         }
-    }
-    if !untracked_union_lines.is_empty() && !deleted_blob_oids.is_empty() {
-        similar_non_prod_blobs =
-            read_deleted_blob_line_counts(workspace, &deleted_blob_oids, &untracked_union_lines)?;
+        if untracked_union_lines.total > 0 {
+            similar_non_prod_blobs = read_deleted_blob_line_counts(
+                workspace,
+                &deleted_blob_oids,
+                &untracked_union_lines,
+            )?;
+        }
     }
     for (sha, paths) in deleted_by_blob {
         if added_non_prod_blobs.contains(&sha) || similar_non_prod_blobs.contains(&sha) {
@@ -3774,5 +4249,146 @@ mod tests {
         assert_eq!(gain_per_100_prod_loc(f64::INFINITY, 100), None);
         assert_eq!(gain_per_100_prod_loc(f64::NAN, 100), None);
         assert_eq!(gain_per_100_prod_loc(1.0, 100), Some(0.0));
+    }
+
+    fn base_line_index(text: &str) -> (NormalizedLineCounts, usize) {
+        let mut counts = NormalizedLineCounts::new();
+        let total = accumulate_normalized_lines(text.as_bytes(), &mut counts);
+        (counts, total)
+    }
+
+    fn candidate_line_index(text: &str) -> CandidateLineCounts {
+        let mut counts = CandidateLineCounts::default();
+        accumulate_candidate_lines(text.as_bytes(), &mut counts);
+        counts
+    }
+
+    #[test]
+    fn git_blob_oid_matches_known_sha1_vectors() {
+        assert_eq!(
+            git_blob_oid(b""),
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+        );
+        assert_eq!(
+            git_blob_oid(b"hello\n"),
+            "ce013625030ba8dba906f756967f9e9ca394464a"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::format_collect)]
+    fn audit88_move_similarity_strips_doc_inline_and_trailing_comments() {
+        let base = "pub fn old_prod_0() {}\npub fn old_prod_1() {}\n";
+        let (base_counts, base_total) = base_line_index(base);
+        let variants: Vec<(&str, String)> = vec![
+            (
+                "doc ///",
+                base.lines().map(|line| format!("/// {line}\n")).collect(),
+            ),
+            (
+                "doc //!",
+                base.lines().map(|line| format!("//! {line}\n")).collect(),
+            ),
+            ("block wrapper", format!("/*\n{base}*/\n")),
+            (
+                "block star lines",
+                base.lines().map(|line| format!(" * {line}\n")).collect(),
+            ),
+            (
+                "inline leading block comment",
+                base.lines()
+                    .map(|line| format!("/* moved */ {line}\n"))
+                    .collect(),
+            ),
+            (
+                "leading block close marker",
+                base.lines().map(|line| format!("*/ {line}\n")).collect(),
+            ),
+            (
+                "trailing line comment",
+                base.lines()
+                    .map(|line| format!("{line} // moved\n"))
+                    .collect(),
+            ),
+            (
+                "trailing block comment",
+                base.lines()
+                    .map(|line| format!("{line} /* moved */\n"))
+                    .collect(),
+            ),
+            (
+                "inline comment block",
+                base.lines().map(|line| format!("/* {line} */\n")).collect(),
+            ),
+            (
+                "comment-only line payload with trailing comment",
+                base.lines()
+                    .map(|line| format!("// {line} // moved\n"))
+                    .collect(),
+            ),
+        ];
+        for (label, candidate) in variants {
+            let cand = candidate_line_index(&candidate);
+            assert!(
+                base_lines_covered(&base_counts, base_total, &cand),
+                "{label}: commented move must still be detected"
+            );
+        }
+
+        // Comment-like text inside a string literal is preserved, not stripped.
+        let quoted_base = "let url = \"http://example.invalid/x\";\n";
+        let (quoted_counts, quoted_total) = base_line_index(quoted_base);
+        let quoted_cand =
+            candidate_line_index("let url = \"http://example.invalid/x\"; // moved\n");
+        assert!(base_lines_covered(
+            &quoted_counts,
+            quoted_total,
+            &quoted_cand
+        ));
+
+        // Base files that themselves contain doc/comment lines also survive a
+        // line-comment wrapper (the inner comment marker is preserved).
+        let commented_base = "/// Docs\n// note\npub fn f() {}\npub fn g() {}\n";
+        let (commented_counts, commented_total) = base_line_index(commented_base);
+        let commented_cand: String = commented_base
+            .lines()
+            .map(|line| format!("// {line}\n"))
+            .collect();
+        let wrapped = candidate_line_index(&commented_cand);
+        assert!(
+            base_lines_covered(&commented_counts, commented_total, &wrapped),
+            "wrapping base doc/comment lines with // must still match"
+        );
+    }
+
+    #[test]
+    fn audit88_move_similarity_does_not_double_count_comment_lines() {
+        let base = "// x\n".repeat(10);
+        let (base_counts, base_total) = base_line_index(&base);
+        assert_eq!(base_total, 10);
+        let cand_code = candidate_line_index(&"x\n".repeat(5));
+        assert!(
+            !base_lines_covered(&base_counts, base_total, &cand_code),
+            "10 `// x` base lines must not match 5 `x` lines"
+        );
+
+        let cand_comment = candidate_line_index(&"// x\n".repeat(5));
+        assert_eq!(
+            count_common_lines(&base_counts, &cand_comment),
+            5,
+            "each candidate line may match at most one base line"
+        );
+
+        let mixed = format!("{}{}", "// x\n".repeat(6), "x\n".repeat(6));
+        let (mixed_counts, mixed_total) = base_line_index(&mixed);
+        assert_eq!(mixed_total, 12);
+        let cand_mixed = candidate_line_index(&"// x\n".repeat(6));
+        let common = count_common_lines(&mixed_counts, &cand_mixed);
+        assert!(
+            common <= cand_mixed.total,
+            "common {common} exceeds candidate line count {}",
+            cand_mixed.total
+        );
+        assert!(common <= mixed_total);
     }
 }
