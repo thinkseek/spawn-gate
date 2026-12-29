@@ -204,6 +204,7 @@ dependencies = [
  "serde_json",
  "syn",
  "toml",
+ "unicode-ident",
 ]
 
 [[package]]

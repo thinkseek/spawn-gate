@@ -209,6 +209,33 @@ pub fn compile_manifest(
     opts: &ManifestCompileOptions<'_>,
 ) -> Result<GatePipelineIr, ManifestError> {
     let manifest = parse_manifest_dto(toml_text)?;
+    compile_manifest_from_dto(&manifest, opts)
+}
+
+/// Parse a `gate.toml` document ONCE and produce both the compiled
+/// [`GatePipelineIr`] and the selection-independent [`ManifestPolicySnapshot`].
+pub(crate) fn compile_manifest_with_snapshot(
+    toml_text: &str,
+    opts: &ManifestCompileOptions<'_>,
+) -> Result<(GatePipelineIr, ManifestPolicySnapshot), ManifestError> {
+    let manifest = parse_manifest_dto(toml_text)?;
+    let ir = compile_manifest_from_dto(&manifest, opts)?;
+    let trust_floor = resolve_trust_floor(manifest.trust_floor.as_ref(), opts.mode);
+    let stages = build_stage_contracts(&manifest, &trust_floor)?;
+    let snapshot = ManifestPolicySnapshot {
+        ab_policy: manifest.ab_policy,
+        trust_floor,
+        stages,
+        default_profile: manifest.default_profile,
+        plugins: manifest.plugin,
+    };
+    Ok((ir, snapshot))
+}
+
+fn compile_manifest_from_dto(
+    manifest: &GateManifestDto,
+    opts: &ManifestCompileOptions<'_>,
+) -> Result<GatePipelineIr, ManifestError> {
     validate_identifier(&manifest.pipeline, "pipeline name")?;
     if let Some(default_profile) = &manifest.default_profile {
         validate_identifier(default_profile, "default_profile")?;
@@ -258,14 +285,14 @@ pub fn compile_manifest(
 
     let ir = GatePipelineIr {
         schema_version: PIPELINE_SCHEMA_VERSION,
-        name: manifest.pipeline,
+        name: manifest.pipeline.clone(),
         version: PIPELINE_DOC_VERSION,
         trust_floor,
-        plugins: manifest.plugin,
+        plugins: manifest.plugin.clone(),
         policies: BTreeMap::new(),
         stages,
         topo_order,
-        ab_policy: manifest.ab_policy,
+        ab_policy: manifest.ab_policy.clone(),
     };
     validate_pipeline(&ir)?;
     Ok(ir)

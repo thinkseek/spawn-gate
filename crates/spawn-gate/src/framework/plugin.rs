@@ -13,10 +13,9 @@
 //!   rather than performing network judging itself.
 //!
 //! Optional SHA-256 pins are verified by streaming the entrypoint through
-//! the workspace `sha2` crate. [`PluginRegistry::reload_if_changed`] provides
-//! snapshot-based hot reload; the CLI additionally constructs a fresh
-//! registry per `pipeline-run` invocation, so swapping a plugin file between
-//! runs is reflected immediately.
+//! the workspace `sha2` crate. The CLI constructs a fresh registry per
+//! `pipeline-run` invocation, so swapping a plugin file between runs is
+//! reflected immediately.
 //!
 //! Execution goes through the clean [`StageExecutor`] trait.
 //! [`SubprocessStageExecutor`] runs `sandbox: none` stages as a direct
@@ -366,14 +365,6 @@ pub enum PluginError {
         /// Registry directory.
         dir: PathBuf,
     },
-    /// A hot reload failed after the registry was previously valid.
-    #[error("hot reload of plugin registry `{dir}` failed: {detail}")]
-    Reload {
-        /// Registry directory.
-        dir: PathBuf,
-        /// Failure detail.
-        detail: String,
-    },
     /// Writing/chmodding an immutable sealed snapshot failed.
     #[error("plugin `{name}` snapshot sealing failed: {detail}")]
     SnapshotWrite {
@@ -406,19 +397,6 @@ pub enum PluginError {
     },
 }
 
-/// Snapshot integrity fingerprint for one loaded plugin.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PluginSnapshot {
-    /// Canonical resolved entrypoint path (URL for HTTP judges).
-    pub location: String,
-    /// Observed SHA-256 of file contents (`None` for HTTP judges).
-    pub sha256: Option<String>,
-    /// Entrypoint length in bytes.
-    pub len: u64,
-    /// Last-modified time as nanoseconds since the Unix epoch when available.
-    pub modified_ns: Option<i128>,
-}
-
 /// A plugin successfully loaded and verified from the registry directory.
 #[derive(Debug, Clone)]
 pub struct LoadedPlugin {
@@ -434,8 +412,6 @@ pub struct LoadedPlugin {
     pub path: Option<PathBuf>,
     /// Observed content SHA-256 for file plugins.
     pub sha256: Option<String>,
-    /// Integrity snapshot used by hot reload.
-    pub snapshot: PluginSnapshot,
     /// Source file device id from the single opened handle's `fstat`
     /// (`0` for HTTP judges / non-Unix).
     pub dev: u64,
@@ -626,23 +602,6 @@ impl Drop for ScenarioSnapshotVault {
     }
 }
 
-impl LoadedPlugin {
-    /// Stable fingerprint line for change detection.
-    #[must_use]
-    pub fn fingerprint(&self) -> String {
-        format!(
-            "{}|{}|{}|{}|{}",
-            self.name,
-            self.snapshot.location,
-            self.snapshot.sha256.clone().unwrap_or_default(),
-            self.snapshot.len,
-            self.snapshot
-                .modified_ns
-                .map_or_else(String::new, |v| v.to_string())
-        )
-    }
-}
-
 /// Runtime plugin registry: owns the resolved plugin source directory and a
 /// private `0700` directory of immutable sealed plugin snapshots.
 ///
@@ -654,11 +613,10 @@ impl LoadedPlugin {
 /// change what runs (TOCTOU-free). The snapshot root is removed on [`Drop`].
 #[derive(Debug)]
 pub struct PluginRegistry {
-    /// Canonical operator-supplied plugin source directory (used for reload).
+    /// Canonical operator-supplied plugin source directory.
     plugin_dir: PathBuf,
     /// Private immutable snapshot root (mode `0700`).
     snapshot_dir: PathBuf,
-    defs: Vec<PluginDefIr>,
     plugins: BTreeMap<String, LoadedPlugin>,
 }
 
@@ -716,7 +674,6 @@ impl PluginRegistry {
         Ok(Self {
             plugin_dir: canonical_dir,
             snapshot_dir,
-            defs: defs.to_vec(),
             plugins,
         })
     }
@@ -729,7 +686,6 @@ impl PluginRegistry {
             // No snapshot root is created; Drop's remove_dir_all on an empty
             // path is a harmless no-op error.
             snapshot_dir: PathBuf::new(),
-            defs: Vec::new(),
             plugins: BTreeMap::new(),
         }
     }
@@ -750,44 +706,6 @@ impl PluginRegistry {
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&LoadedPlugin> {
         self.plugins.get(name)
-    }
-
-    /// Combined snapshot fingerprint of every loaded plugin.
-    #[must_use]
-    pub fn snapshot_fingerprint(&self) -> String {
-        let mut lines: Vec<String> = self
-            .plugins
-            .values()
-            .map(LoadedPlugin::fingerprint)
-            .collect();
-        lines.sort();
-        lines.join("\n")
-    }
-
-    /// Re-scan the plugin source directory and atomically replace the loaded
-    /// set when any entrypoint content/metadata changed.
-    ///
-    /// Returns `Ok(true)` when the registry was refreshed, `Ok(false)` when
-    /// the snapshot is unchanged. A failed rebuild leaves `self` (and its
-    /// previous immutable snapshots) fully intact because the fresh registry
-    /// is built and verified before assignment; the fresh registry's own
-    /// snapshot root is cleaned up by its [`Drop`] when it is discarded.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PluginError::Reload`] if the fresh scan fails verification.
-    pub fn reload_if_changed(&mut self) -> Result<bool, PluginError> {
-        let fresh = Self::load_from_dir(&self.plugin_dir, &self.defs).map_err(|source| {
-            PluginError::Reload {
-                dir: self.plugin_dir.clone(),
-                detail: source.to_string(),
-            }
-        })?;
-        if fresh.snapshot_fingerprint() == self.snapshot_fingerprint() {
-            return Ok(false);
-        }
-        *self = fresh;
-        Ok(true)
     }
 }
 
@@ -1507,12 +1425,6 @@ fn load_one(
                 kind: def.kind,
                 path: None,
                 sha256: None,
-                snapshot: PluginSnapshot {
-                    location: def.entrypoint.clone(),
-                    sha256: None,
-                    len: 0,
-                    modified_ns: None,
-                },
                 dev: 0,
                 ino: 0,
                 sh_flags: None,
@@ -1536,16 +1448,10 @@ fn load_one(
                         name: def.name.clone(),
                         entrypoint: def.entrypoint.clone(),
                         expected,
-                        actual: actual_sha.clone(),
+                        actual: actual_sha,
                     });
                 }
             }
-            let modified_ns = source
-                .metadata
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos().cast_signed());
 
             // Seal the verified bytes exclusively with the locked mode:
             // 0500 for executables (owner r-x), 0400 for gate_spec scripts
@@ -1573,15 +1479,7 @@ fn load_one(
                 name: def.name.clone(),
                 kind: def.kind,
                 path: Some(snapshot_path),
-                sha256: Some(actual_sha.clone()),
-                snapshot: PluginSnapshot {
-                    // Location keeps the canonical SOURCE path for change
-                    // fingerprints; execution uses `path` (the snapshot).
-                    location: source.canonical.display().to_string(),
-                    sha256: Some(actual_sha),
-                    len: source.bytes.len() as u64,
-                    modified_ns,
-                },
+                sha256: Some(actual_sha),
                 dev: snap_dev,
                 ino: snap_ino,
                 sh_flags,

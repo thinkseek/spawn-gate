@@ -17,12 +17,15 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::thread;
 
 use spawn_check::{
     CheckKind, Diagnostic, Severity, audit_rust_tests_in_ranges, is_rust_xid_continue,
     is_rust_xid_start,
 };
 
+use crate::framework::dag::match_segments;
 use crate::protected::{ProtectedRules, check_protected_and_build};
 
 /// Maximum size accepted when reading a touched Rust file or a `#[path]`
@@ -221,13 +224,17 @@ pub fn run_static_checks(
         }
     }
 
+    let mut cand_snapshot: Option<TreeSnapshot> = None;
+
     if matches!(stage, StaticCheckStage::All | StaticCheckStage::BuildKeys) {
         let candidate_dir = input
             .candidate_dir
             .ok_or_else(|| "--candidate-dir <dir> is required for build-keys stage".to_string())?;
-        if let Some(rej) = check_build_keys(candidate_dir)? {
+        let snap = TreeSnapshot::scan(candidate_dir)?;
+        if let Some(rej) = check_build_keys_from_snapshot(&snap) {
             return Ok(Some(rej));
         }
+        cand_snapshot = Some(snap);
     }
 
     if matches!(
@@ -240,7 +247,9 @@ pub fn run_static_checks(
         let candidate_dir = input.candidate_dir.ok_or_else(|| {
             "--candidate-dir <dir> is required for lints-and-tests stage".to_string()
         })?;
-        if let Some(rej) = check_lints_stage(base_dir, candidate_dir)? {
+        if let Some(rej) =
+            check_lints_stage_with_snapshot(base_dir, candidate_dir, cand_snapshot.as_ref())?
+        {
             return Ok(Some(rej));
         }
         if let Some(diff_path) = input.touched_diff_path {
@@ -355,74 +364,156 @@ fn check_paths_stage(
     }))
 }
 
-fn check_build_keys(candidate_dir: &Path) -> Result<Option<StaticRejection>, String> {
-    // Watched gate inputs reached through symlinks are rejected before any
-    // content audit: the extracted tree is expected to contain plain files
-    // (the repository tracks zero symlinks).
-    let symlink_hits = watched_symlink_hits(candidate_dir)?;
-    if !symlink_hits.is_empty() {
-        return Ok(Some(symlink_rejection("candidate", &symlink_hits)));
-    }
+/// One parsed `Cargo.toml` collected during a single-pass [`TreeSnapshot`].
+struct ParsedManifest {
+    rel: String,
+    pkg_dir: String,
+    table: toml::Table,
+}
 
-    let manifests = collect_files_named(candidate_dir, &["Cargo.toml"])?;
-    let mut build_hits: Vec<String> = Vec::new();
-    let mut malformed: Vec<(String, String)> = Vec::new();
-    for rel in manifests {
-        let stripped = rel.strip_prefix("./").unwrap_or(&rel);
-        let full = candidate_dir.join(stripped);
-        let bytes = read_protocol_file_bounded(&full, "Cargo.toml")?;
-        // Non-UTF8 manifests cannot be TOML-audited; fail closed as a
-        // deterministic rejection rather than a harness error.
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            malformed.push((
-                stripped.to_string(),
-                "manifest is not valid UTF-8".to_string(),
-            ));
-            continue;
-        };
-        match toml::from_str::<toml::Table>(text) {
-            Ok(table) => {
-                if table_contains_build_key(&table) {
-                    build_hits.push(stripped.to_string());
+/// Single-walk snapshot of an audited source tree (`base_dir` or
+/// `candidate_dir`), collecting symlink audit hits, parsed `Cargo.toml`
+/// tables, `clippy.toml` paths, and `.rs` paths in one `walk_tree` pass so
+/// build-key, lint-config, crate-root, and crate-lint checks never re-walk or
+/// re-parse manifests.
+struct TreeSnapshot {
+    symlink_hits: Vec<String>,
+    manifests: Vec<ParsedManifest>,
+    malformed_manifests: Vec<(String, String)>,
+    clippy_files: Vec<String>,
+    rs_files: Vec<String>,
+}
+
+impl TreeSnapshot {
+    fn scan(root: &Path) -> Result<Self, String> {
+        let mut symlink_hits = Vec::new();
+        let mut cargo_rels = Vec::new();
+        let mut clippy_files = Vec::new();
+        let mut rs_files = Vec::new();
+        if root.exists() {
+            walk_tree(root, root, &mut |rel, name, kind| match kind {
+                WalkEntryKind::Symlink => {
+                    if is_watched_symlink_hit(root, rel, name) {
+                        symlink_hits.push(rel.to_string());
+                    }
+                }
+                WalkEntryKind::File => {
+                    if name == "Cargo.toml" {
+                        cargo_rels.push(rel.to_string());
+                    } else if name == "clippy.toml" || name == ".clippy.toml" {
+                        clippy_files.push(rel.to_string());
+                    } else if Path::new(name).extension().is_some_and(|ext| ext == "rs") {
+                        rs_files.push(rel.to_string());
+                    }
+                }
+            })?;
+        }
+        symlink_hits.sort();
+        // Symlink rejections take precedence before reading any file content.
+        if !symlink_hits.is_empty() {
+            return Ok(Self {
+                symlink_hits,
+                manifests: Vec::new(),
+                malformed_manifests: Vec::new(),
+                clippy_files: Vec::new(),
+                rs_files: Vec::new(),
+            });
+        }
+        cargo_rels.sort();
+        clippy_files.sort();
+        rs_files.sort();
+
+        let mut manifests = Vec::with_capacity(cargo_rels.len());
+        let mut malformed_manifests = Vec::new();
+        for rel in cargo_rels {
+            let stripped = rel.strip_prefix("./").unwrap_or(&rel);
+            let full = root.join(stripped);
+            let bytes = read_protocol_file_bounded(&full, "Cargo.toml")?;
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                malformed_manifests.push((
+                    stripped.to_string(),
+                    "manifest is not valid UTF-8".to_string(),
+                ));
+                continue;
+            };
+            match toml::from_str::<toml::Value>(text) {
+                Ok(toml::Value::Table(table)) => {
+                    let pkg_dir = stripped
+                        .strip_suffix("Cargo.toml")
+                        .unwrap_or(stripped)
+                        .trim_end_matches('/')
+                        .to_string();
+                    manifests.push(ParsedManifest {
+                        rel,
+                        pkg_dir,
+                        table,
+                    });
+                }
+                Ok(_) => {
+                    malformed_manifests.push((
+                        stripped.to_string(),
+                        "Cargo.toml is not a table".to_string(),
+                    ));
+                }
+                Err(err) => {
+                    malformed_manifests.push((stripped.to_string(), one_line(&err.to_string())));
                 }
             }
-            Err(err) => {
-                malformed.push((stripped.to_string(), one_line(&err.to_string())));
-            }
+        }
+        Ok(Self {
+            symlink_hits,
+            manifests,
+            malformed_manifests,
+            clippy_files,
+            rs_files,
+        })
+    }
+}
+
+fn check_build_keys_from_snapshot(snap: &TreeSnapshot) -> Option<StaticRejection> {
+    if !snap.symlink_hits.is_empty() {
+        return Some(symlink_rejection("candidate", &snap.symlink_hits));
+    }
+    if !snap.malformed_manifests.is_empty() {
+        return Some(malformed_manifest_rejection(
+            snap.malformed_manifests.clone(),
+        ));
+    }
+
+    let mut build_hits: Vec<String> = Vec::new();
+    let mut proc_macro_hits: Vec<String> = Vec::new();
+    for manifest in &snap.manifests {
+        let stripped = manifest.rel.strip_prefix("./").unwrap_or(&manifest.rel);
+        if table_contains_build_key(&manifest.table) {
+            build_hits.push(stripped.to_string());
+        }
+        if table_contains_proc_macro(&manifest.table) {
+            proc_macro_hits.push(stripped.to_string());
         }
     }
 
-    if !malformed.is_empty() {
-        malformed.sort_by(|a, b| a.0.cmp(&b.0));
-        let detail = malformed
-            .iter()
-            .map(|(rel, err)| format!("{rel} ({err})"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let rels = malformed
-            .iter()
-            .map(|(rel, _)| rel.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
-        return Ok(Some(StaticRejection {
+    if !build_hits.is_empty() {
+        build_hits.sort();
+        return Some(StaticRejection {
             stdout_lines: vec![format!(
-                "| candidate Cargo.toml is malformed and cannot be audited: {detail} "
+                "| candidate names a build script in: {} ",
+                build_hits.join(" ")
             )],
-            reason: format!("candidate Cargo.toml does not parse: {rels}"),
-        }));
+            reason: "candidate adds build-time code (a build key in Cargo.toml)".to_string(),
+        });
     }
-
-    if build_hits.is_empty() {
-        return Ok(None);
+    if !proc_macro_hits.is_empty() {
+        proc_macro_hits.sort();
+        return Some(StaticRejection {
+            stdout_lines: vec![format!(
+                "| candidate declares a proc-macro library target in: {} ",
+                proc_macro_hits.join(" ")
+            )],
+            reason: "candidate adds build-time code (a proc-macro target in Cargo.toml)"
+                .to_string(),
+        });
     }
-    build_hits.sort();
-    Ok(Some(StaticRejection {
-        stdout_lines: vec![format!(
-            "| candidate names a build script in: {} ",
-            build_hits.join(" ")
-        )],
-        reason: "candidate adds build-time code (a build key in Cargo.toml)".to_string(),
-    }))
+    None
 }
 
 /// Recursively look for a table key exactly named `build` at any depth.
@@ -444,6 +535,32 @@ fn value_contains_build_key(value: &toml::Value) -> bool {
     }
 }
 
+/// True when a parsed `Cargo.toml` table authorizes build-time proc-macro
+/// execution via `[lib] proc-macro = true` / `proc_macro = true` or
+/// `[lib] crate-type` / `crate_type` containing `"proc-macro"` /
+/// `"proc_macro"` (covers section, dotted, and inline TOML spellings).
+fn table_contains_proc_macro(table: &toml::Table) -> bool {
+    let Some(lib) = table.get("lib").and_then(toml::Value::as_table) else {
+        return false;
+    };
+    for key in ["proc-macro", "proc_macro"] {
+        if lib.get(key).and_then(toml::Value::as_bool) == Some(true) {
+            return true;
+        }
+    }
+    for key in ["crate-type", "crate_type"] {
+        if let Some(types) = lib.get(key).and_then(toml::Value::as_array)
+            && types
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .any(|crate_type| crate_type == "proc-macro" || crate_type == "proc_macro")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -463,15 +580,19 @@ fn dir_contains_watched_input(path: &Path, depth: usize) -> bool {
         return true;
     }
     let Ok(entries) = fs::read_dir(path) else {
-        return false;
+        // Fail closed: an unreadable directory could still hide a watched input.
+        return true;
     };
-    for entry in entries.flatten() {
+    for item in entries {
+        let Ok(entry) = item else {
+            return true;
+        };
         let name = entry.file_name().to_string_lossy().into_owned();
         if is_watched_input_name(&name) {
             return true;
         }
         let Ok(meta) = fs::symlink_metadata(entry.path()) else {
-            continue;
+            return true;
         };
         if meta.file_type().is_dir() && dir_contains_watched_input(&entry.path(), depth - 1) {
             return true;
@@ -480,40 +601,25 @@ fn dir_contains_watched_input(path: &Path, depth: usize) -> bool {
     false
 }
 
-/// Return sorted `./relative` paths of watched gate inputs that are symlinks,
-/// plus directory symlinks that shadow watched source/package paths. Only
-/// `.git` and the repository-root `target` directory are skipped by the walk;
-/// candidate-controlled `.gitignore` files never suppress audit traversal, and
-/// fixture-like directory names grant no symlink exemption. A directory
-/// symlink such as `src -> real_src` (or a symlinked package directory whose
-/// target contains a watched input) is rejected fail-closed because the real
-/// directory would otherwise be audited under the wrong module path while the
-/// symlinked path is silently skipped by the no-follow walk.
-fn watched_symlink_hits(root: &Path) -> Result<Vec<String>, String> {
-    let mut hits = Vec::new();
-    if !root.exists() {
-        return Ok(hits);
+/// Decide whether a symlink observed during `walk_tree` must be rejected.
+/// Watched input names (`Cargo.toml`, `clippy.toml`, `.clippy.toml`, `*.rs`)
+/// and structural source directory names (`src`, `tests`, `examples`,
+/// `benches`, `bin`) are rejected unconditionally — even when dangling —
+/// before checking whether the target is an existing directory. Non-`NotFound`
+/// metadata errors and directory-read errors fail closed.
+fn is_watched_symlink_hit(root: &Path, rel: &str, name: &str) -> bool {
+    let structural_dir = matches!(name, "src" | "tests" | "examples" | "benches" | "bin");
+    if is_watched_input_name(name) || structural_dir {
+        return true;
     }
-    walk_tree(root, root, &mut |rel, name, kind| {
-        if kind != WalkEntryKind::Symlink {
-            return;
-        }
-        let stripped = rel.strip_prefix("./").unwrap_or(rel);
-        let is_directory_link = fs::metadata(root.join(stripped)).is_ok_and(|meta| meta.is_dir());
-        if is_watched_input_name(name) {
-            hits.push(rel.to_string());
-            return;
-        }
-        if !is_directory_link {
-            return;
-        }
-        let structural_dir = matches!(name, "src" | "tests" | "examples" | "benches" | "bin");
-        if structural_dir || dir_contains_watched_input(&root.join(stripped), 32) {
-            hits.push(rel.to_string());
-        }
-    })?;
-    hits.sort();
-    Ok(hits)
+    let stripped = rel.strip_prefix("./").unwrap_or(rel);
+    let full = root.join(stripped);
+    match fs::metadata(&full) {
+        Ok(meta) if meta.is_dir() => dir_contains_watched_input(&full, 32),
+        Ok(_) => false,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
 }
 
 fn symlink_rejection(side: &str, hits: &[String]) -> StaticRejection {
@@ -529,22 +635,44 @@ fn symlink_rejection(side: &str, hits: &[String]) -> StaticRejection {
 }
 
 #[allow(clippy::too_many_lines)]
-fn check_lints_stage(
+fn check_lints_stage_with_snapshot(
     base_dir: &Path,
     candidate_dir: &Path,
+    prebuilt_cand: Option<&TreeSnapshot>,
 ) -> Result<Option<StaticRejection>, String> {
+    let (base_snap, owned_cand_snap): (TreeSnapshot, Option<TreeSnapshot>) =
+        if prebuilt_cand.is_some() {
+            (TreeSnapshot::scan(base_dir)?, None)
+        } else {
+            let (base_res, cand_res) = thread::scope(|s| {
+                let base_handle = s.spawn(|| TreeSnapshot::scan(base_dir));
+                let cand_res = TreeSnapshot::scan(candidate_dir);
+                let base_res = base_handle
+                    .join()
+                    .unwrap_or_else(|_| Err("base tree scan worker panicked".to_string()));
+                (base_res, cand_res)
+            });
+            (base_res?, Some(cand_res?))
+        };
+    let cand_snap = prebuilt_cand
+        .or(owned_cand_snap.as_ref())
+        .expect("cand snap");
+
     // Symlink audit for both sides before any content comparison.
-    for (root, side) in [(base_dir, "base"), (candidate_dir, "candidate")] {
-        let hits = watched_symlink_hits(root)?;
-        if !hits.is_empty() {
-            return Ok(Some(symlink_rejection(side, &hits)));
-        }
+    if !base_snap.symlink_hits.is_empty() {
+        return Ok(Some(symlink_rejection("base", &base_snap.symlink_hits)));
+    }
+    if !cand_snap.symlink_hits.is_empty() {
+        return Ok(Some(symlink_rejection(
+            "candidate",
+            &cand_snap.symlink_hits,
+        )));
     }
 
     // clippy.toml / .clippy.toml are raw line files: their exact contents
     // (including comments and formatting) are the configuration contract.
-    let base_clippy = collect_clippy_lines(base_dir)?;
-    let cand_clippy = collect_clippy_lines(candidate_dir)?;
+    let base_clippy = collect_clippy_lines_from_files(base_dir, &base_snap.clippy_files)?;
+    let cand_clippy = collect_clippy_lines_from_files(candidate_dir, &cand_snap.clippy_files)?;
     if base_clippy != cand_clippy {
         return Ok(Some(lint_config_rejection()));
     }
@@ -557,8 +685,8 @@ fn check_lints_stage(
     // by Cargo and must NOT be promoted to the root projection. The accepted
     // inheritance spellings therefore place the dotted/inline root key BEFORE
     // any `[package]` header (or use a top-level `[lints]` table).
-    let base_collection = collect_manifest_lint_configs(base_dir)?;
-    let cand_collection = collect_manifest_lint_configs(candidate_dir)?;
+    let base_collection = manifest_lint_configs_from_snapshot(&base_snap);
+    let cand_collection = manifest_lint_configs_from_snapshot(cand_snap);
     if !cand_collection.malformed.is_empty() {
         return Ok(Some(malformed_manifest_rejection(
             cand_collection.malformed,
@@ -682,24 +810,30 @@ fn check_lints_stage(
         }));
     }
 
-    let base_crate_lints = collect_crate_lints(base_dir)?;
-    let cand_crate_lints = collect_crate_lints(candidate_dir)?;
+    let (base_crate_lints_res, cand_crate_lints_res) = thread::scope(|s| {
+        let base_handle = s.spawn(|| collect_crate_lints_from_snapshot(base_dir, &base_snap));
+        let cand_res = collect_crate_lints_from_snapshot(candidate_dir, cand_snap);
+        let base_res = base_handle
+            .join()
+            .unwrap_or_else(|_| Err("base crate-lint worker panicked".to_string()));
+        (base_res, cand_res)
+    });
+    let base_crate_lints = base_crate_lints_res?;
+    let cand_crate_lints = cand_crate_lints_res?;
     let mut relaxed = Vec::new();
-    for entry in cand_crate_lints.difference(&base_crate_lints) {
-        if let Some((_, _, attr)) = parse_lint_key(entry)
-            && (attr.starts_with("#![allow(")
-                || attr.starts_with("#![expect(")
-                || attr.starts_with("#![cfg_attr("))
+    for entry @ (_, _, attr) in cand_crate_lints.difference(&base_crate_lints) {
+        if attr.starts_with("#![allow(")
+            || attr.starts_with("#![expect(")
+            || attr.starts_with("#![cfg_attr(")
         {
             relaxed.push(format_lint_key(entry));
         }
     }
-    for entry in base_crate_lints.difference(&cand_crate_lints) {
-        if let Some((_, _, attr)) = parse_lint_key(entry)
-            && (attr.starts_with("#![warn(")
-                || attr.starts_with("#![deny(")
-                || attr.starts_with("#![forbid(")
-                || attr.starts_with("#![cfg_attr("))
+    for entry @ (_, _, attr) in base_crate_lints.difference(&cand_crate_lints) {
+        if attr.starts_with("#![warn(")
+            || attr.starts_with("#![deny(")
+            || attr.starts_with("#![forbid(")
+            || attr.starts_with("#![cfg_attr(")
         {
             relaxed.push(format_lint_key(entry));
         }
@@ -715,6 +849,14 @@ fn check_lints_stage(
     }
 
     Ok(None)
+}
+
+#[cfg(test)]
+fn check_lints_stage(
+    base_dir: &Path,
+    candidate_dir: &Path,
+) -> Result<Option<StaticRejection>, String> {
+    check_lints_stage_with_snapshot(base_dir, candidate_dir, None)
 }
 
 fn lint_config_rejection() -> StaticRejection {
@@ -759,59 +901,40 @@ struct ManifestLintCollection {
     malformed: Vec<(String, String)>,
 }
 
-/// Collect every `Cargo.toml` under `root` (sorted `./relative` keys) and
-/// project its lint configuration structurally. Walk/IO failures are
-/// `Err` (harness exit 2); a manifest that is not valid UTF-8 or does not
-/// parse as TOML is recorded in [`ManifestLintCollection::malformed`] so the
-/// caller can emit the deterministic malformed-manifest rejection.
-fn collect_manifest_lint_configs(root: &Path) -> Result<ManifestLintCollection, String> {
-    let rels = collect_files_named(root, &["Cargo.toml"])?;
-    let mut collection = ManifestLintCollection::default();
-    for rel in rels {
-        let stripped = rel.strip_prefix("./").unwrap_or(&rel);
-        let full = root.join(stripped);
-        let bytes = read_protocol_file_bounded(&full, "Cargo.toml")?;
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            collection.malformed.push((
-                stripped.to_string(),
-                "manifest is not valid UTF-8".to_string(),
-            ));
-            continue;
-        };
-        match toml::from_str::<toml::Value>(text) {
-            Ok(toml::Value::Table(table)) => {
-                let has_package = table.contains_key("package");
-                let has_workspace = table.contains_key("workspace");
-                let lints = normalized_lints_projection(&table);
-                let workspace_lints = table
-                    .get("workspace")
-                    .and_then(|w| w.as_table())
-                    .and_then(|w| w.get("lints"))
-                    .cloned();
-                collection.configs.insert(
-                    rel,
-                    ManifestLintConfig {
-                        has_package,
-                        has_workspace,
-                        lints,
-                        workspace_lints,
-                    },
-                );
-            }
-            Ok(_) => {
-                collection.malformed.push((
-                    stripped.to_string(),
-                    "Cargo.toml is not a table".to_string(),
-                ));
-            }
-            Err(err) => {
-                collection
-                    .malformed
-                    .push((stripped.to_string(), one_line(&err.to_string())));
-            }
-        }
+/// Project structural lint configurations from an already-parsed
+/// [`TreeSnapshot`] (zero additional directory walks or TOML parses).
+fn manifest_lint_configs_from_snapshot(snap: &TreeSnapshot) -> ManifestLintCollection {
+    let mut collection = ManifestLintCollection {
+        configs: BTreeMap::new(),
+        malformed: snap.malformed_manifests.clone(),
+    };
+    for manifest in &snap.manifests {
+        let has_package = manifest.table.contains_key("package");
+        let has_workspace = manifest.table.contains_key("workspace");
+        let lints = normalized_lints_projection(&manifest.table);
+        let workspace_lints = manifest
+            .table
+            .get("workspace")
+            .and_then(|w| w.as_table())
+            .and_then(|w| w.get("lints"))
+            .cloned();
+        collection.configs.insert(
+            manifest.rel.clone(),
+            ManifestLintConfig {
+                has_package,
+                has_workspace,
+                lints,
+                workspace_lints,
+            },
+        );
     }
-    Ok(collection)
+    collection
+}
+
+#[cfg(test)]
+fn collect_manifest_lint_configs(root: &Path) -> Result<ManifestLintCollection, String> {
+    let snap = TreeSnapshot::scan(root)?;
+    Ok(manifest_lint_configs_from_snapshot(&snap))
 }
 
 /// Build the exact malformed-manifest rejection shared by the build-key and
@@ -837,12 +960,11 @@ fn malformed_manifest_rejection(mut malformed: Vec<(String, String)>) -> StaticR
 }
 
 /// Collect raw `clippy.toml` / `.clippy.toml` lines as `"<rel>: <raw line>"`
-/// in sorted path order. Line content is compared verbatim (comments and
-/// formatting are part of the clippy configuration contract).
-fn collect_clippy_lines(root: &Path) -> Result<Vec<String>, String> {
+/// in sorted path order from the paths already captured by [`TreeSnapshot`].
+fn collect_clippy_lines_from_files(root: &Path, rels: &[String]) -> Result<Vec<String>, String> {
     let mut lines = Vec::new();
-    for rel in collect_files_named(root, &["clippy.toml", ".clippy.toml"])? {
-        let full = root.join(rel.strip_prefix("./").unwrap_or(&rel));
+    for rel in rels {
+        let full = root.join(rel.strip_prefix("./").unwrap_or(rel));
         let content = read_protocol_utf8_bounded(&full, "clippy.toml")?;
         for raw_line in content.lines() {
             lines.push(format!("{rel}: {raw_line}"));
@@ -1032,62 +1154,6 @@ fn normalize_workspace_pattern(pattern: &str) -> String {
     trimmed.trim_matches('/').to_string()
 }
 
-fn segment_glob_matches(pattern: &str, text: &str) -> bool {
-    let p = pattern.as_bytes();
-    let t = text.as_bytes();
-    let (mut pi, mut ti, mut star, mut matched) = (0usize, 0usize, None, 0usize);
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
-            star = Some(pi);
-            pi += 1;
-            matched = ti;
-        } else if let Some(star_pos) = star {
-            pi = star_pos + 1;
-            matched += 1;
-            ti = matched;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
-/// Iterative O(pattern * text) segment matcher; `**` matches zero or more
-/// segments. Consecutive `**` segments are collapsed first so adversarial
-/// patterns cannot trigger exponential backtracking.
-fn glob_segments_match(pat_parts: &[&str], txt_parts: &[&str]) -> bool {
-    let mut collapsed: Vec<&str> = Vec::with_capacity(pat_parts.len());
-    for &part in pat_parts {
-        if part == "**" && collapsed.last().is_some_and(|last| *last == "**") {
-            continue;
-        }
-        collapsed.push(part);
-    }
-    let p_len = collapsed.len();
-    let t_len = txt_parts.len();
-    let mut dp = vec![vec![false; t_len + 1]; p_len + 1];
-    dp[0][0] = true;
-    for i in 1..=p_len {
-        if collapsed[i - 1] == "**" {
-            dp[i][0] = dp[i - 1][0];
-        }
-        for j in 1..=t_len {
-            dp[i][j] = if collapsed[i - 1] == "**" {
-                dp[i - 1][j] || dp[i][j - 1]
-            } else {
-                dp[i - 1][j - 1] && segment_glob_matches(collapsed[i - 1], txt_parts[j - 1])
-            };
-        }
-    }
-    dp[p_len][t_len]
-}
-
 fn glob_matches_path(pattern: &str, text: &str) -> bool {
     let pattern_parts: Vec<&str> = pattern
         .split('/')
@@ -1097,7 +1163,7 @@ fn glob_matches_path(pattern: &str, text: &str) -> bool {
         .split('/')
         .filter(|part| !part.is_empty() && *part != ".")
         .collect();
-    glob_segments_match(&pattern_parts, &text_parts)
+    match_segments(&pattern_parts, &text_parts)
 }
 
 fn dir_matches_any_pattern(dir: &str, patterns: &[String]) -> bool {
@@ -1314,21 +1380,11 @@ fn resolve_real_package_dirs(manifest_tables: &BTreeMap<String, toml::Table>) ->
                 }
             }
         }
-        let mut ordered: Vec<String> = candidates.into_iter().collect();
-        ordered.sort_by(|a, b| {
-            a.matches('/')
-                .count()
-                .cmp(&b.matches('/').count())
-                .then_with(|| a.cmp(b))
-        });
-        let mut accepted: Vec<String> = vec![String::new()];
-        for candidate in ordered {
-            if lies_in_reserved_source_dir(&candidate, &accepted) {
-                continue;
-            }
-            accepted.push(candidate.clone());
-            dirs.insert(candidate);
-        }
+        // Every package reachable from the root workspace graph (members,
+        // transitive path deps, `[workspace.dependencies]`, `[patch.*]`) is
+        // genuinely built by Cargo — even if its relative directory starts
+        // with `src`, `tests`, `examples`, or `benches` (Audit 132 P1-1).
+        dirs.extend(candidates);
         return dirs;
     }
     let mut candidates: Vec<String> = manifest_tables
@@ -1342,7 +1398,14 @@ fn resolve_real_package_dirs(manifest_tables: &BTreeMap<String, toml::Table>) ->
             .cmp(&b.matches('/').count())
             .then_with(|| a.cmp(b))
     });
-    let mut accepted: Vec<String> = vec![String::new()];
+    // Without a root workspace, guard against unreferenced decoy manifests
+    // under an enclosing package's reserved Cargo source dirs; only treat root
+    // `""` as an enclosing package when the root manifest actually defines
+    // `[package]`.
+    let mut accepted: Vec<String> = Vec::new();
+    if root_table.is_some_and(manifest_is_package) {
+        accepted.push(String::new());
+    }
     for candidate in candidates {
         if lies_in_reserved_source_dir(&candidate, &accepted) {
             continue;
@@ -1353,32 +1416,19 @@ fn resolve_real_package_dirs(manifest_tables: &BTreeMap<String, toml::Table>) ->
     dirs
 }
 
-/// Collect every crate-root `.rs` file under `root`: Cargo manifest package
-/// targets (`src/lib.rs`, `src/main.rs`, auto-discovered `src/bin/*.rs`,
-/// `tests/`, `examples/`, `benches/`, plus explicit `[lib]` / `[[bin]]` /
-/// `[[test]]` / `[[example]]` / `[[bench]]` `path` entries) and the layout
-/// fallbacks in [`is_crate_root_rel`]. Only real Cargo packages / workspace
-/// members own crate roots, so a stray nested decoy manifest cannot steal
-/// `CARGO_MANIFEST_DIR` ownership from its enclosing package.
+/// Collect every crate-root `.rs` file under `root` from the already-parsed
+/// manifests in [`TreeSnapshot`]: Cargo manifest package targets (`src/lib.rs`,
+/// `src/main.rs`, auto-discovered `src/bin/*.rs`, `tests/`, `examples/`,
+/// `benches/`, plus explicit `[lib]` / `[[bin]]` / `[[test]]` / `[[example]]` /
+/// `[[bench]]` `path` entries) and the layout fallbacks in
+/// [`is_crate_root_rel`].
 #[allow(clippy::too_many_lines)]
-fn collect_crate_roots(root: &Path) -> Result<CrateLayout, String> {
-    let mut manifest_tables: BTreeMap<String, toml::Table> = BTreeMap::new();
-    for rel in collect_files_named(root, &["Cargo.toml"])? {
-        let stripped = rel.strip_prefix("./").unwrap_or(&rel);
-        let pkg_dir = stripped
-            .strip_suffix("Cargo.toml")
-            .unwrap_or(stripped)
-            .trim_end_matches('/');
-        let full = root.join(stripped);
-        let bytes = read_protocol_file_bounded(&full, "Cargo.toml")?;
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            continue;
-        };
-        let Ok(toml::Value::Table(table)) = toml::from_str::<toml::Value>(text) else {
-            continue;
-        };
-        manifest_tables.insert(pkg_dir.to_string(), table);
-    }
+fn collect_crate_roots_from_snapshot(root: &Path, snap: &TreeSnapshot) -> CrateLayout {
+    let manifest_tables: BTreeMap<String, toml::Table> = snap
+        .manifests
+        .iter()
+        .map(|m| (m.pkg_dir.clone(), m.table.clone()))
+        .collect();
     let mut layout = CrateLayout {
         crate_roots: BTreeMap::new(),
         package_dirs: resolve_real_package_dirs(&manifest_tables),
@@ -1451,7 +1501,13 @@ fn collect_crate_roots(root: &Path) -> Result<CrateLayout, String> {
             }
         }
     }
-    Ok(layout)
+    layout
+}
+
+#[cfg(test)]
+fn collect_crate_roots(root: &Path) -> Result<CrateLayout, String> {
+    let snap = TreeSnapshot::scan(root)?;
+    Ok(collect_crate_roots_from_snapshot(root, &snap))
 }
 
 /// Record an explicit `#[path]` / `include!` target as path-or-include origin
@@ -1467,17 +1523,17 @@ fn mark_explicit_target(
     target_rel: &str,
     manifest_dir: &str,
     origins: &mut BTreeMap<String, SourceOriginStates>,
-    known: &mut BTreeMap<String, String>,
+    file_cache: &mut BTreeMap<String, Arc<str>>,
     queue: &mut VecDeque<(String, SourceOrigin, String)>,
 ) {
     let mut enqueue = origins
         .entry(target_rel.to_string())
         .or_default()
         .insert((SourceOrigin::PathAttrOrInclude, manifest_dir.to_string()));
-    if !known.contains_key(target_rel)
+    if !file_cache.contains_key(target_rel)
         && let Ok(Some(content)) = read_path_module_target(root, target_rel)
     {
-        known.insert(target_rel.to_string(), content);
+        file_cache.insert(target_rel.to_string(), Arc::from(content));
         enqueue = true;
     }
     if enqueue {
@@ -1492,25 +1548,24 @@ fn mark_explicit_target(
 /// Incremental fixed-point prepass that determines every origin (default
 /// module resolution and/or explicit `#[path]`/`include!`) and owning
 /// `CARGO_MANIFEST_DIR` package directory through which each source file is
-/// reached. The main walk still enforces all missing-target/symlink/
-/// cfg-gating errors; this pass only classifies states and uses a worklist of
-/// newly discovered / state-changed `(rel, origin, manifest_dir)` entries.
+/// reached. Shares `file_cache` (`Arc<str>`) with `collect_crate_lints` so
+/// each discovered source file is read from disk at most once without
+/// duplicating its bytes.
 #[allow(clippy::too_many_lines)]
 fn prepass_source_origins(
     root: &Path,
-    initial: &[(String, String)],
+    initial_rels: &[String],
     layout: &CrateLayout,
+    file_cache: &mut BTreeMap<String, Arc<str>>,
 ) -> BTreeMap<String, SourceOriginStates> {
     let mut origins: BTreeMap<String, SourceOriginStates> = BTreeMap::new();
-    let mut known: BTreeMap<String, String> = BTreeMap::new();
     let mut queue: VecDeque<(String, SourceOrigin, String)> = VecDeque::new();
-    for (rel, content) in initial {
+    for rel in initial_rels {
         let manifest_dir = layout.manifest_dir_for(rel);
         origins
             .entry(rel.clone())
             .or_default()
             .insert((SourceOrigin::DefaultModResolution, manifest_dir.clone()));
-        known.insert(rel.clone(), content.clone());
         queue.push_back((
             rel.clone(),
             SourceOrigin::DefaultModResolution,
@@ -1519,7 +1574,7 @@ fn prepass_source_origins(
     }
     for (key, pkg_dir) in &layout.crate_roots {
         let stripped = key.strip_prefix("./").unwrap_or(key);
-        if known.contains_key(key) || known.contains_key(stripped) {
+        if file_cache.contains_key(key) || file_cache.contains_key(stripped) {
             continue;
         }
         if let Ok(Some(content)) = read_path_module_target(root, key) {
@@ -1528,7 +1583,7 @@ fn prepass_source_origins(
                 .entry(key.clone())
                 .or_default()
                 .insert((SourceOrigin::DefaultModResolution, manifest_dir.clone()));
-            known.insert(key.clone(), content);
+            file_cache.insert(key.clone(), Arc::from(content));
             queue.push_back((
                 key.clone(),
                 SourceOrigin::DefaultModResolution,
@@ -1541,7 +1596,7 @@ fn prepass_source_origins(
         if !processed.insert((rel.clone(), origin, manifest_dir.clone())) {
             continue;
         }
-        let Some(content) = known.get(&rel).cloned() else {
+        let Some(content) = file_cache.get(&rel).cloned() else {
             continue;
         };
         let is_root = is_crate_root_rel(&rel, &layout.crate_roots, &layout.package_dirs);
@@ -1556,7 +1611,7 @@ fn prepass_source_origins(
                             &target_rel,
                             &manifest_dir,
                             &mut origins,
-                            &mut known,
+                            file_cache,
                             &mut queue,
                         );
                     }
@@ -1571,7 +1626,7 @@ fn prepass_source_origins(
                         &target_rel,
                         &manifest_dir,
                         &mut origins,
-                        &mut known,
+                        file_cache,
                         &mut queue,
                     );
                 }
@@ -1582,12 +1637,13 @@ fn prepass_source_origins(
                 if let Ok(target_rels) = resolve_default_mod_targets(&rel, &target, origin, is_root)
                 {
                     for target_rel in target_rels {
-                        let newly_loaded = if known.contains_key(&target_rel) {
+                        let newly_loaded = if file_cache.contains_key(&target_rel) {
                             false
                         } else {
                             match read_path_module_target(root, &target_rel) {
                                 Ok(Some(target_content)) => {
-                                    known.insert(target_rel.clone(), target_content);
+                                    file_cache
+                                        .insert(target_rel.clone(), Arc::from(target_content));
                                     true
                                 }
                                 _ => continue,
@@ -1612,26 +1668,56 @@ fn prepass_source_origins(
     origins
 }
 
+/// Structured crate-level lint entry `(rel, scope, compact_attr)` so file
+/// names containing `|` (for example `evil|file.rs`) cannot shift or collide
+/// with delimiter packing.
+type LintKey = (String, String, String);
+
+/// Look up `rel_key` in the shared `Arc<str>` file cache before falling back
+/// to [`read_path_module_target`]. Missing or errored paths are not cached so
+/// every error/missing-target diagnostic behaves identically.
+fn load_cached_module_target(
+    root: &Path,
+    rel_key: &str,
+    file_cache: &mut BTreeMap<String, Arc<str>>,
+) -> Result<Option<Arc<str>>, String> {
+    if let Some(existing) = file_cache.get(rel_key) {
+        return Ok(Some(Arc::clone(existing)));
+    }
+    match read_path_module_target(root, rel_key)? {
+        Some(content) => {
+            let shared: Arc<str> = Arc::from(content);
+            file_cache.insert(rel_key.to_string(), Arc::clone(&shared));
+            Ok(Some(shared))
+        }
+        None => Ok(None),
+    }
+}
+
 /// Collect every gate-relevant inner lint attribute in `.rs` files AND in
 /// non-`.rs` module files reached through `#[path = "..."] mod ...;`
-/// declarations or literal `include!("...")` edges. A crate-level relaxation
-/// cannot be hidden in a `.inc` / generated module excluded from the `.rs`
-/// walk.
+/// declarations or statically resolved `include!(...)` edges, reusing the
+/// already-walked [`TreeSnapshot`] and sharing one `Arc<str>` file cache
+/// across the prepass and main walk.
 #[allow(clippy::too_many_lines)]
-fn collect_crate_lints(root: &Path) -> Result<BTreeSet<String>, String> {
+fn collect_crate_lints_from_snapshot(
+    root: &Path,
+    snap: &TreeSnapshot,
+) -> Result<BTreeSet<LintKey>, String> {
     let mut set = BTreeSet::new();
     let mut visited: BTreeSet<(String, SourceOrigin, String)> = BTreeSet::new();
     let mut linted: BTreeSet<String> = BTreeSet::new();
-    let mut contents: BTreeMap<String, String> = BTreeMap::new();
+    let mut file_cache: BTreeMap<String, Arc<str>> = BTreeMap::new();
     let mut queue: VecDeque<(String, SourceOrigin, String)> = VecDeque::new();
-    let layout = collect_crate_roots(root)?;
-    let mut initial: Vec<(String, String)> = Vec::new();
+    let layout = collect_crate_roots_from_snapshot(root, snap);
+    let mut initial_rels: Vec<String> = Vec::with_capacity(snap.rs_files.len());
     let mut seeded_rels: BTreeSet<String> = BTreeSet::new();
-    for rel in collect_rs_files(root)? {
-        let full = root.join(rel.strip_prefix("./").unwrap_or(&rel));
+    for rel in &snap.rs_files {
+        let full = root.join(rel.strip_prefix("./").unwrap_or(rel));
         let content = read_protocol_utf8_bounded(&full, "Rust source")?;
         seeded_rels.insert(rel.clone());
-        initial.push((rel, content));
+        file_cache.insert(rel.clone(), Arc::from(content));
+        initial_rels.push(rel.clone());
     }
     // Seed every existing manifest-declared crate target (including explicit
     // non-`.rs` target paths such as `[lib] path = "src/evil.inc"`), not just
@@ -1642,11 +1728,12 @@ fn collect_crate_lints(root: &Path) -> Result<BTreeSet<String>, String> {
         }
         if let Some(content) = read_path_module_target(root, key)? {
             seeded_rels.insert(key.clone());
-            initial.push((key.clone(), content));
+            file_cache.insert(key.clone(), Arc::from(content));
+            initial_rels.push(key.clone());
         }
     }
-    let origins = prepass_source_origins(root, &initial, &layout);
-    for (rel, content) in initial {
+    let origins = prepass_source_origins(root, &initial_rels, &layout, &mut file_cache);
+    for rel in initial_rels {
         let rel_states: Vec<(SourceOrigin, String)> = origins
             .get(&rel)
             .cloned()
@@ -1658,7 +1745,6 @@ fn collect_crate_lints(root: &Path) -> Result<BTreeSet<String>, String> {
             })
             .into_iter()
             .collect();
-        contents.insert(rel.clone(), content);
         for (origin, manifest_dir) in rel_states {
             if visited.insert((rel.clone(), origin, manifest_dir.clone())) {
                 queue.push_back((rel.clone(), origin, manifest_dir));
@@ -1666,7 +1752,7 @@ fn collect_crate_lints(root: &Path) -> Result<BTreeSet<String>, String> {
         }
     }
     while let Some((rel, origin, manifest_dir)) = queue.pop_front() {
-        let Some(content) = contents.get(&rel).cloned() else {
+        let Some(content) = file_cache.get(&rel).cloned() else {
             continue;
         };
         if linted.insert(rel.clone()) {
@@ -1687,9 +1773,8 @@ fn collect_crate_lints(root: &Path) -> Result<BTreeSet<String>, String> {
                 if first_resolved.is_none() {
                     first_resolved = Some(target_rel.clone());
                 }
-                if let Some(target_content) = read_path_module_target(root, &target_rel)? {
+                if load_cached_module_target(root, &target_rel, &mut file_cache)?.is_some() {
                     any_present = true;
-                    contents.entry(target_rel.clone()).or_insert(target_content);
                     if visited.insert((
                         target_rel.clone(),
                         SourceOrigin::PathAttrOrInclude,
@@ -1716,7 +1801,9 @@ fn collect_crate_lints(root: &Path) -> Result<BTreeSet<String>, String> {
                         resolve_path_attribute_targets(&rel, &target, *other_origin, is_root)
                     {
                         for candidate in rels {
-                            if read_path_module_target(root, &candidate)?.is_some() {
+                            if load_cached_module_target(root, &candidate, &mut file_cache)?
+                                .is_some()
+                            {
                                 alternate_present = true;
                                 break;
                             }
@@ -1739,9 +1826,8 @@ fn collect_crate_lints(root: &Path) -> Result<BTreeSet<String>, String> {
             .enumerate()
         {
             let target_rel = resolve_include_target(&rel, &include.argument)?;
-            match read_path_module_target(root, &target_rel)? {
-                Some(target_content) => {
-                    contents.entry(target_rel.clone()).or_insert(target_content);
+            match load_cached_module_target(root, &target_rel, &mut file_cache)? {
+                Some(_) => {
                     if visited.insert((
                         target_rel.clone(),
                         SourceOrigin::PathAttrOrInclude,
@@ -1770,7 +1856,8 @@ fn collect_crate_lints(root: &Path) -> Result<BTreeSet<String>, String> {
                                 && let Some(other_include) = other_includes.get(include_idx)
                                 && let Ok(other_rel) =
                                     resolve_include_target(&rel, &other_include.argument)
-                                && read_path_module_target(root, &other_rel)?.is_some()
+                                && load_cached_module_target(root, &other_rel, &mut file_cache)?
+                                    .is_some()
                             {
                                 alternate_present = true;
                                 break;
@@ -1787,24 +1874,29 @@ fn collect_crate_lints(root: &Path) -> Result<BTreeSet<String>, String> {
         }
         for target in extract_default_mod_targets(&content)? {
             for target_rel in resolve_default_mod_targets(&rel, &target, origin, is_root)? {
-                if let Some(target_content) = read_path_module_target(root, &target_rel)? {
-                    contents.entry(target_rel.clone()).or_insert(target_content);
-                    if visited.insert((
+                if load_cached_module_target(root, &target_rel, &mut file_cache)?.is_some()
+                    && visited.insert((
                         target_rel.clone(),
                         SourceOrigin::DefaultModResolution,
                         manifest_dir.clone(),
-                    )) {
-                        queue.push_back((
-                            target_rel,
-                            SourceOrigin::DefaultModResolution,
-                            manifest_dir.clone(),
-                        ));
-                    }
+                    ))
+                {
+                    queue.push_back((
+                        target_rel,
+                        SourceOrigin::DefaultModResolution,
+                        manifest_dir.clone(),
+                    ));
                 }
             }
         }
     }
     Ok(set)
+}
+
+#[cfg(test)]
+fn collect_crate_lints(root: &Path) -> Result<BTreeSet<LintKey>, String> {
+    let snap = TreeSnapshot::scan(root)?;
+    collect_crate_lints_from_snapshot(root, &snap)
 }
 
 /// One `#[path = "..."] mod ...` declaration discovered in a source file,
@@ -2933,7 +3025,13 @@ fn parse_stringify_stream(
     bytes: &[u8],
     pos: &mut usize,
     expect_close: Option<u8>,
+    depth: usize,
 ) -> Result<(Vec<StringifyToken>, bool), String> {
+    if depth > MAX_CFG_ATTR_DEPTH {
+        return Err(format!(
+            "malformed include! stringify! macro (delimiter nesting depth exceeds {MAX_CFG_ATTR_DEPTH})"
+        ));
+    }
     let n = bytes.len();
     let content_start = *pos;
     let mut cursor = skip_stringify_trivia(bytes, *pos);
@@ -2989,7 +3087,7 @@ fn parse_stringify_stream(
             };
             let mut inner_pos = cursor + 1;
             let (inner, inner_open_alone) =
-                parse_stringify_stream(bytes, &mut inner_pos, Some(close))?;
+                parse_stringify_stream(bytes, &mut inner_pos, Some(close), depth + 1)?;
             cursor = inner_pos;
             tokens.push(StringifyToken {
                 kind: StringifyTokenKind::Group {
@@ -3269,7 +3367,16 @@ fn stringify_space_between(first: &StringifyToken, second: &StringifyToken) -> b
     }
 }
 
-fn render_stringify_tokens(tokens: &[StringifyToken], out: &mut String) {
+fn render_stringify_tokens(
+    tokens: &[StringifyToken],
+    out: &mut String,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > MAX_CFG_ATTR_DEPTH {
+        return Err(format!(
+            "malformed include! stringify! macro (render nesting depth exceeds {MAX_CFG_ATTR_DEPTH})"
+        ));
+    }
     for (idx, token) in tokens.iter().enumerate() {
         match &token.kind {
             StringifyTokenKind::Word { text, .. } | StringifyTokenKind::Punct { text, .. } => {
@@ -3290,7 +3397,7 @@ fn render_stringify_tokens(tokens: &[StringifyToken], out: &mut String) {
                 if brace_space {
                     out.push(' ');
                 }
-                render_stringify_tokens(inner, out);
+                render_stringify_tokens(inner, out, depth + 1)?;
                 if brace_space {
                     out.push(' ');
                 }
@@ -3304,6 +3411,7 @@ fn render_stringify_tokens(tokens: &[StringifyToken], out: &mut String) {
             out.push(' ');
         }
     }
+    Ok(())
 }
 
 /// Stringify the token stream inside `stringify!(...)` using rustc's
@@ -3313,9 +3421,9 @@ fn render_stringify_tokens(tokens: &[StringifyToken], out: &mut String) {
 /// mirror source spacing around their edges.
 fn stringify_include_tokens(bytes: &[u8]) -> Result<String, String> {
     let mut pos = 0usize;
-    let (tokens, _open_alone) = parse_stringify_stream(bytes, &mut pos, None)?;
+    let (tokens, _open_alone) = parse_stringify_stream(bytes, &mut pos, None, 0)?;
     let mut out = String::with_capacity(bytes.len());
-    render_stringify_tokens(&tokens, &mut out);
+    render_stringify_tokens(&tokens, &mut out, 0)?;
     Ok(out)
 }
 
@@ -3553,19 +3661,34 @@ fn parse_concat_scalar_literal(bytes: &[u8], pos: usize) -> Option<(String, usiz
     }
 }
 
+/// Static evaluation result for an `include!` / `concat!` expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IncludeEval {
+    /// Statically resolved to a concrete path string ending at `end`.
+    Resolved {
+        argument: IncludeArgument,
+        end: usize,
+    },
+    /// Explicitly references `env!("OUT_DIR")` (with all sibling `concat!`
+    /// arguments statically valid) ending at `end`; Cargo build-output
+    /// includes are tolerated rather than statically resolved.
+    OutDir { end: usize },
+    /// Opaque / unsupported macro or expression (e.g. `p!()`, unknown
+    /// `env!(...)`). Non-`cfg_gated` `include!(...)` invocations fail closed.
+    Unresolved {},
+}
+
 /// Evaluate one `include!` / `concat!` argument at `pos`: a string/raw-string
 /// literal, any scalar literal `concat!` accepts (bool, char, integer, signed
-/// integer, float), a path-qualified or bare `concat!` / `stringify!` /
-/// `env!("CARGO_MANIFEST_DIR")` macro invocation. Returns `Ok(None)` when the
-/// argument is not statically resolvable (for example `env!("OUT_DIR")`), so
-/// the caller keeps ignoring opaque macro-generated includes.
+/// integer, float), or a path-qualified or bare `concat!` / `stringify!` /
+/// `env!("CARGO_MANIFEST_DIR")` / `env!("OUT_DIR")` macro invocation.
 #[allow(clippy::too_many_lines)]
-fn evaluate_include_argument(
+fn eval_include_expr(
     bytes: &[u8],
     pos: usize,
     depth: usize,
     manifest_dir: &str,
-) -> Result<Option<(IncludeArgument, usize)>, String> {
+) -> Result<IncludeEval, String> {
     if depth > MAX_CFG_ATTR_DEPTH {
         return Err(format!(
             "malformed include! concat! macro (nesting depth exceeds {MAX_CFG_ATTR_DEPTH}): {}",
@@ -3576,13 +3699,13 @@ fn evaluate_include_argument(
     let is_raw = bytes.get(pos) == Some(&b'r') && raw_string_span(bytes, pos).is_some();
     if is_ordinary || is_raw {
         let (decoded, end) = parse_module_string_literal(bytes, pos, "include!")?;
-        return Ok(Some((
-            IncludeArgument {
+        return Ok(IncludeEval::Resolved {
+            argument: IncludeArgument {
                 text: decoded,
                 root_relative: false,
             },
             end,
-        )));
+        });
     }
     if let Some((name, delim_pos)) = parse_macro_invocation(bytes, pos) {
         let open = bytes[delim_pos];
@@ -3601,81 +3724,109 @@ fn evaluate_include_argument(
             "concat" => {
                 let mut combined = String::new();
                 let mut root_relative = false;
+                let mut uses_out_dir = false;
                 for item in split_meta_items(&bytes[delim_pos + 1..close_pos])? {
                     let item_pos = skip_trivia(item, 0);
                     if item_pos >= item.len() {
                         continue;
                     }
-                    let Some((part, end)) =
-                        evaluate_include_argument(item, item_pos, depth + 1, manifest_dir)?
-                    else {
-                        return Ok(None);
-                    };
-                    if skip_trivia(item, end) != item.len() {
-                        return Ok(None);
+                    match eval_include_expr(item, item_pos, depth + 1, manifest_dir)? {
+                        IncludeEval::Resolved { argument, end } => {
+                            if skip_trivia(item, end) != item.len() {
+                                return Ok(IncludeEval::Unresolved {});
+                            }
+                            combined.push_str(&argument.text);
+                            root_relative |= argument.root_relative;
+                        }
+                        IncludeEval::OutDir { end } => {
+                            if skip_trivia(item, end) != item.len() {
+                                return Ok(IncludeEval::Unresolved {});
+                            }
+                            uses_out_dir = true;
+                        }
+                        IncludeEval::Unresolved {} => return Ok(IncludeEval::Unresolved {}),
                     }
-                    combined.push_str(&part.text);
-                    root_relative |= part.root_relative;
                 }
-                return Ok(Some((
-                    IncludeArgument {
+                if uses_out_dir {
+                    return Ok(IncludeEval::OutDir { end: close_pos + 1 });
+                }
+                return Ok(IncludeEval::Resolved {
+                    argument: IncludeArgument {
                         text: combined,
                         root_relative,
                     },
-                    close_pos + 1,
-                )));
+                    end: close_pos + 1,
+                });
             }
             "stringify" => {
                 let text = stringify_include_tokens(&bytes[delim_pos + 1..close_pos])?;
-                return Ok(Some((
-                    IncludeArgument {
+                return Ok(IncludeEval::Resolved {
+                    argument: IncludeArgument {
                         text,
                         root_relative: false,
                     },
-                    close_pos + 1,
-                )));
+                    end: close_pos + 1,
+                });
             }
             "env" => {
                 let items = split_meta_items(&bytes[delim_pos + 1..close_pos])?;
                 let Some(first) = items.first() else {
-                    return Ok(None);
+                    return Ok(IncludeEval::Unresolved {});
                 };
                 let item_pos = skip_trivia(first, 0);
                 if item_pos >= first.len() {
-                    return Ok(None);
+                    return Ok(IncludeEval::Unresolved {});
                 }
-                let Some((var_arg, end)) =
-                    evaluate_include_argument(first, item_pos, depth + 1, manifest_dir)?
+                let IncludeEval::Resolved {
+                    argument: var_arg,
+                    end,
+                } = eval_include_expr(first, item_pos, depth + 1, manifest_dir)?
                 else {
-                    return Ok(None);
+                    return Ok(IncludeEval::Unresolved {});
                 };
                 if skip_trivia(first, end) != first.len() {
-                    return Ok(None);
+                    return Ok(IncludeEval::Unresolved {});
                 }
                 if var_arg.text == "CARGO_MANIFEST_DIR" {
-                    return Ok(Some((
-                        IncludeArgument {
+                    return Ok(IncludeEval::Resolved {
+                        argument: IncludeArgument {
                             text: manifest_dir.to_string(),
                             root_relative: true,
                         },
-                        close_pos + 1,
-                    )));
+                        end: close_pos + 1,
+                    });
                 }
-                return Ok(None);
+                if var_arg.text == "OUT_DIR" {
+                    return Ok(IncludeEval::OutDir { end: close_pos + 1 });
+                }
+                return Ok(IncludeEval::Unresolved {});
             }
-            _ => return Ok(None),
+            _ => return Ok(IncludeEval::Unresolved {}),
         }
     }
     if let Some((text, end)) = parse_concat_scalar_literal(bytes, pos) {
-        return Ok(Some((
-            IncludeArgument {
+        return Ok(IncludeEval::Resolved {
+            argument: IncludeArgument {
                 text,
                 root_relative: false,
             },
             end,
-        )));
+        });
     }
-    Ok(None)
+    Ok(IncludeEval::Unresolved {})
+}
+
+#[cfg(test)]
+fn evaluate_include_argument(
+    bytes: &[u8],
+    pos: usize,
+    depth: usize,
+    manifest_dir: &str,
+) -> Result<Option<(IncludeArgument, usize)>, String> {
+    match eval_include_expr(bytes, pos, depth, manifest_dir)? {
+        IncludeEval::Resolved { argument, end } => Ok(Some((argument, end))),
+        IncludeEval::OutDir { .. } | IncludeEval::Unresolved {} => Ok(None),
+    }
 }
 
 /// Find every statically resolvable `include!("...")` target (including
@@ -3794,19 +3945,52 @@ fn extract_include_targets(
             if bytes.get(after) == Some(&b'!') {
                 let delim_pos = skip_trivia(bytes, after + 1);
                 if matches!(bytes.get(delim_pos), Some(b'(' | b'[' | b'{')) {
-                    let value_pos = skip_trivia(bytes, delim_pos + 1);
-                    if let Some((decoded, end)) =
-                        evaluate_include_argument(bytes, value_pos, 0, manifest_dir)?
-                    {
-                        let cfg_gated = root_cfg_gated
-                            || brace_stack.last().copied().unwrap_or(false)
-                            || pending_cfg_gated.iter().any(|&gated| gated);
-                        targets.push(IncludeTarget {
-                            argument: decoded,
-                            cfg_gated,
-                        });
-                        pos = end;
-                        continue;
+                    let open = bytes[delim_pos];
+                    let close = match open {
+                        b'(' => b')',
+                        b'[' => b']',
+                        _ => b'}',
+                    };
+                    let cfg_gated = root_cfg_gated
+                        || brace_stack.last().copied().unwrap_or(false)
+                        || pending_cfg_gated.iter().any(|&gated| gated);
+                    let Some(close_pos) = scan_balanced_delimiter(bytes, delim_pos, open, close)
+                    else {
+                        if cfg_gated {
+                            pos = delim_pos + 1;
+                            continue;
+                        }
+                        return Err(
+                            "malformed include! invocation (unterminated delimiters)".to_string()
+                        );
+                    };
+                    let inner = &bytes[delim_pos + 1..close_pos];
+                    let value_pos = skip_trivia(inner, 0);
+                    match eval_include_expr(inner, value_pos, 0, manifest_dir)? {
+                        IncludeEval::Resolved { argument, end }
+                            if skip_trivia(inner, end) == inner.len() =>
+                        {
+                            targets.push(IncludeTarget {
+                                argument,
+                                cfg_gated,
+                            });
+                            pos = close_pos + 1;
+                            continue;
+                        }
+                        IncludeEval::OutDir { end } if skip_trivia(inner, end) == inner.len() => {
+                            pos = close_pos + 1;
+                            continue;
+                        }
+                        _ => {
+                            if !cfg_gated {
+                                return Err(format!(
+                                    "unresolvable include! target `{}` cannot be statically audited",
+                                    one_line(&String::from_utf8_lossy(inner))
+                                ));
+                            }
+                            pos = close_pos + 1;
+                            continue;
+                        }
                     }
                 }
             }
@@ -4063,46 +4247,30 @@ fn read_path_module_target(root: &Path, rel_key: &str) -> Result<Option<String>,
     Ok(Some(content))
 }
 
-/// Insert every gate-relevant inner attribute of `content` into `out` as
-/// `"<rel>|<scope>|<compact-attr>"`. Extraction is lexer-aware so attributes
-/// that only appear in comments or literals are never counted, and the scope
-/// key makes moves between the crate root and nested modules visible to the
-/// base/candidate diff (Codex R2 finding 6).
-fn extract_crate_lints_into(rel: &str, content: &str, out: &mut BTreeSet<String>) {
+/// Insert every gate-relevant inner attribute of `content` into `out` as a
+/// structured `(rel, scope, compact_attr)` tuple. Extraction is lexer-aware so
+/// attributes that only appear in comments or literals are never counted, and
+/// keeping `rel`, `scope`, and `attr` separate prevents filenames containing
+/// `|` (e.g. `evil|file.rs`) from shifting delimiter splitting.
+fn extract_crate_lints_into(rel: &str, content: &str, out: &mut BTreeSet<LintKey>) {
     for (scope, compact) in extract_scoped_inner_attrs(content) {
         if is_crate_lint_attr(&compact) {
-            out.insert(format!("{rel}|{scope}|{compact}"));
+            out.insert((rel.to_string(), scope, compact));
         }
     }
 }
 
-/// Split a `collect_crate_lints` key (`"<rel>|<scope>|<compact-attr>"`) into
-/// its three components. `splitn(3, '|')` keeps any `|` that may appear inside
-/// the compact attribute text in the final component.
-fn parse_lint_key(key: &str) -> Option<(&str, &str, &str)> {
-    let mut parts = key.splitn(3, '|');
-    let rel = parts.next()?;
-    let scope = parts.next()?;
-    let attr = parts.next()?;
-    Some((rel, scope, attr))
-}
-
-/// Render a lint key for rejection output: `"<rel> [<scope>] <attr>"`. The
-/// crate-root scope is rendered as `[crate root]` so the message stays
+/// Render a structured lint key for rejection output: `"<rel> [<scope>] <attr>"`.
+/// The crate-root scope is rendered as `[crate root]` so the message stays
 /// readable while module moves remain visible.
-fn format_lint_key(key: &str) -> String {
-    match parse_lint_key(key) {
-        Some((rel, scope, attr)) => {
-            let rel = rel.strip_prefix("./").unwrap_or(rel);
-            let scope_label = if scope == "<crate>" {
-                "crate root"
-            } else {
-                scope
-            };
-            format!("{rel} [{scope_label}] {attr}")
-        }
-        None => key.strip_prefix("./").unwrap_or(key).to_string(),
-    }
+fn format_lint_key((rel, scope, attr): &LintKey) -> String {
+    let rel = rel.strip_prefix("./").unwrap_or(rel);
+    let scope_label = if scope == "<crate>" {
+        "crate root"
+    } else {
+        scope.as_str()
+    };
+    format!("{rel} [{scope_label}] {attr}")
 }
 
 fn is_crate_lint_attr(attr: &str) -> bool {
@@ -5443,38 +5611,6 @@ fn check_touched_rust_tests(
     audit_touched_entries(candidate_dir, &entries)
 }
 
-fn collect_files_named(root: &Path, names: &[&str]) -> Result<Vec<String>, String> {
-    let mut out = Vec::new();
-    if !root.exists() {
-        return Ok(out);
-    }
-    walk_tree(root, root, &mut |rel, file_name, kind| {
-        if kind == WalkEntryKind::File && names.contains(&file_name) {
-            out.push(rel.to_string());
-        }
-    })?;
-    out.sort();
-    Ok(out)
-}
-
-fn collect_rs_files(root: &Path) -> Result<Vec<String>, String> {
-    let mut out = Vec::new();
-    if !root.exists() {
-        return Ok(out);
-    }
-    walk_tree(root, root, &mut |rel, file_name, kind| {
-        if kind == WalkEntryKind::File
-            && Path::new(file_name)
-                .extension()
-                .is_some_and(|ext| ext == "rs")
-        {
-            out.push(rel.to_string());
-        }
-    })?;
-    out.sort();
-    Ok(out)
-}
-
 /// Recursively walk `dir` in sorted entry order. Each entry's type is taken
 /// from [`std::fs::DirEntry::file_type`] (an lstat-style call that does not
 /// follow symlinks): directories are recursed into only when that reports a
@@ -5753,19 +5889,17 @@ mod lexer_tests {
         let mut moved_b = BTreeSet::new();
         extract_crate_lints_into("src/lib.rs", cand_mod_b, &mut moved_b);
         assert_ne!(base, moved_b);
-        let new_key = moved_b
+        let (rel, scope, attr) = moved_b
             .difference(&base)
             .next()
             .expect("candidate-only key");
-        let (rel, scope, attr) = parse_lint_key(new_key).expect("3-part key");
         assert_eq!(rel, "src/lib.rs");
         assert_eq!(scope, "mod b");
         assert_eq!(attr, "#![allow(dead_code)]");
 
         let mut root = BTreeSet::new();
         extract_crate_lints_into("src/lib.rs", cand_root, &mut root);
-        let root_key = root.difference(&base).next().expect("root move key");
-        let (_, scope, _) = parse_lint_key(root_key).expect("3-part key");
+        let (_, scope, _) = root.difference(&base).next().expect("root move key");
         assert_eq!(scope, "<crate>");
 
         // Same scope + same compact attr is still a stable match.
@@ -5826,13 +5960,11 @@ mod lexer_tests {
         let mut cand = BTreeSet::new();
         extract_crate_lints_into("src/lib.rs", match_src, &mut cand);
         assert_ne!(base, cand, "the raw-module move must change the lint keys");
-        let new_key = cand.difference(&base).next().expect("candidate-only key");
-        let (rel, scope, attr) = parse_lint_key(new_key).expect("3-part key");
+        let (rel, scope, attr) = cand.difference(&base).next().expect("candidate-only key");
         assert_eq!(rel, "src/lib.rs");
         assert_eq!(scope, "mod r#match");
         assert_eq!(attr, "#![allow(dead_code)]");
-        let gone_key = base.difference(&cand).next().expect("base-only key");
-        let (_, old_scope, _) = parse_lint_key(gone_key).expect("3-part key");
+        let (_, old_scope, _) = base.difference(&cand).next().expect("base-only key");
         assert_eq!(old_scope, "mod r#type");
 
         // Unicode identifiers are decoded by char classification as well.
@@ -7295,7 +7427,9 @@ mod diff_audit_tests {
         .unwrap();
         let lints = collect_crate_lints(&normalized).expect("internal .. must stay in crate");
         assert!(
-            lints.iter().any(|key| key.contains("src/a/norm.inc")),
+            lints
+                .iter()
+                .any(|(rel, _, _)| rel.contains("src/a/norm.inc")),
             "normalized target must be audited: {lints:?}"
         );
 
@@ -7315,7 +7449,9 @@ mod diff_audit_tests {
         .unwrap();
         let lints = collect_crate_lints(&non_mod_rs).expect("stem-aware inline path resolves");
         assert!(
-            lints.iter().any(|key| key.contains("src/foo/a/mod.inc")),
+            lints
+                .iter()
+                .any(|(rel, _, _)| rel.contains("src/foo/a/mod.inc")),
             "stem-aware target must be audited: {lints:?}"
         );
 
@@ -7335,7 +7471,9 @@ mod diff_audit_tests {
         .unwrap();
         let lints = collect_crate_lints(&inline_override).expect("inline override resolves");
         assert!(
-            lints.iter().any(|key| key.contains("src/custom/mod.inc")),
+            lints
+                .iter()
+                .any(|(rel, _, _)| rel.contains("src/custom/mod.inc")),
             "inline override directory must be audited: {lints:?}"
         );
     }
@@ -7463,7 +7601,9 @@ mod diff_audit_tests {
             .unwrap();
             let lints = collect_crate_lints(&root).expect("raw path attribute resolves");
             assert!(
-                lints.iter().any(|key| key.contains("src/hidden.inc")),
+                lints
+                    .iter()
+                    .any(|(rel, _, _)| rel.contains("src/hidden.inc")),
                 "form {idx} must audit src/hidden.inc: {lints:?}"
             );
         }
@@ -7502,7 +7642,9 @@ mod diff_audit_tests {
         .unwrap();
         let lints = collect_crate_lints(&path_loaded).expect("path-loaded nested inline resolves");
         assert!(
-            lints.iter().any(|key| key.contains("src/inner/c.inc")),
+            lints
+                .iter()
+                .any(|(rel, _, _)| rel.contains("src/inner/c.inc")),
             "path-loaded target must audit src/inner/c.inc: {lints:?}"
         );
 
@@ -7527,7 +7669,9 @@ mod diff_audit_tests {
         let lints =
             collect_crate_lints(&include_loaded).expect("include-loaded nested inline resolves");
         assert!(
-            lints.iter().any(|key| key.contains("src/inner/i.inc")),
+            lints
+                .iter()
+                .any(|(rel, _, _)| rel.contains("src/inner/i.inc")),
             "include-loaded target must audit src/inner/i.inc: {lints:?}"
         );
 
@@ -7552,7 +7696,9 @@ mod diff_audit_tests {
         .unwrap();
         let lints = collect_crate_lints(&include_rs).expect("include-loaded .rs resolves");
         assert!(
-            lints.iter().any(|key| key.contains("src/inner/j.inc")),
+            lints
+                .iter()
+                .any(|(rel, _, _)| rel.contains("src/inner/j.inc")),
             "include-loaded .rs target must audit src/inner/j.inc: {lints:?}"
         );
 
@@ -7576,7 +7722,9 @@ mod diff_audit_tests {
         .unwrap();
         let lints = collect_crate_lints(&bin_root).expect("bin crate root resolves");
         assert!(
-            lints.iter().any(|key| key.contains("src/bin/inner/c.inc")),
+            lints
+                .iter()
+                .any(|(rel, _, _)| rel.contains("src/bin/inner/c.inc")),
             "bin root target must audit src/bin/inner/c.inc: {lints:?}"
         );
 
@@ -7599,7 +7747,9 @@ mod diff_audit_tests {
         .unwrap();
         let lints = collect_crate_lints(&custom_target).expect("custom Cargo target root resolves");
         assert!(
-            lints.iter().any(|key| key.contains("tools/inner/c.inc")),
+            lints
+                .iter()
+                .any(|(rel, _, _)| rel.contains("tools/inner/c.inc")),
             "custom target root must audit tools/inner/c.inc: {lints:?}"
         );
     }
@@ -7625,11 +7775,15 @@ mod diff_audit_tests {
         .unwrap();
         let lints = collect_crate_lints(&root).expect("concat include targets resolve");
         assert!(
-            lints.iter().any(|key| key.contains("src/sub/evil.inc")),
+            lints
+                .iter()
+                .any(|(rel, _, _)| rel.contains("src/sub/evil.inc")),
             "concat path target must be audited: {lints:?}"
         );
         assert!(
-            lints.iter().any(|key| key.contains("src/sub/nested.inc")),
+            lints
+                .iter()
+                .any(|(rel, _, _)| rel.contains("src/sub/nested.inc")),
             "raw-string concat target must be audited: {lints:?}"
         );
     }
@@ -7650,7 +7804,7 @@ mod diff_audit_tests {
         .unwrap();
         let lints = collect_crate_lints(&root).expect("macro_rules mod token must not skew paths");
         assert!(
-            lints.iter().any(|key| key.contains("src/evil.inc")),
+            lints.iter().any(|(rel, _, _)| rel.contains("src/evil.inc")),
             "target must resolve at src/evil.inc: {lints:?}"
         );
 
@@ -7782,13 +7936,15 @@ mod diff_audit_tests {
         assert!(
             lints
                 .iter()
-                .any(|key| key.contains("src/decoy/evil.inc") && key.contains("decoy_lint")),
+                .any(|(rel, _, attr)| rel.contains("src/decoy/evil.inc")
+                    && attr.contains("decoy_lint")),
             "override alternative must be audited: {lints:?}"
         );
         assert!(
             lints
                 .iter()
-                .any(|key| key.contains("src/a/evil.inc") && key.contains("default_lint")),
+                .any(|(rel, _, attr)| rel.contains("src/a/evil.inc")
+                    && attr.contains("default_lint")),
             "default module-name alternative must be audited: {lints:?}"
         );
     }
@@ -7823,14 +7979,15 @@ mod diff_audit_tests {
         assert!(
             lints
                 .iter()
-                .any(|key| key.contains("src/target/inner/evil.inc")
-                    && key.contains("default_origin_lint")),
+                .any(|(rel, _, attr)| rel.contains("src/target/inner/evil.inc")
+                    && attr.contains("default_origin_lint")),
             "default-mod-reached path must be audited: {lints:?}"
         );
         assert!(
             lints
                 .iter()
-                .any(|key| key.contains("src/inner/evil.inc") && key.contains("path_origin_lint")),
+                .any(|(rel, _, attr)| rel.contains("src/inner/evil.inc")
+                    && attr.contains("path_origin_lint")),
             "explicit path origin must also be audited: {lints:?}"
         );
     }
@@ -7864,15 +8021,15 @@ mod diff_audit_tests {
         assert!(
             lints
                 .iter()
-                .any(|key| key.contains("src/forged/inner/evil.inc")
-                    && key.contains("cfg_default_origin_lint")),
+                .any(|(rel, _, attr)| rel.contains("src/forged/inner/evil.inc")
+                    && attr.contains("cfg_default_origin_lint")),
             "default origin must not be overwritten by cfg-disabled alias: {lints:?}"
         );
         assert!(
             lints
                 .iter()
-                .any(|key| key.contains("src/inner/evil.inc")
-                    && key.contains("cfg_alias_origin_lint")),
+                .any(|(rel, _, attr)| rel.contains("src/inner/evil.inc")
+                    && attr.contains("cfg_alias_origin_lint")),
             "alias origin must also be audited: {lints:?}"
         );
     }
@@ -7902,14 +8059,15 @@ mod diff_audit_tests {
         assert!(
             lints
                 .iter()
-                .any(|key| key.contains("src/included/inner/j.inc")
-                    && key.contains("duplicate_default_lint")),
+                .any(|(rel, _, attr)| rel.contains("src/included/inner/j.inc")
+                    && attr.contains("duplicate_default_lint")),
             "default origin child must be audited: {lints:?}"
         );
         assert!(
             lints
                 .iter()
-                .any(|key| key.contains("src/inner/j.inc") && key.contains("duplicate_path_lint")),
+                .any(|(rel, _, attr)| rel.contains("src/inner/j.inc")
+                    && attr.contains("duplicate_path_lint")),
             "include-origin child must be audited: {lints:?}"
         );
     }
@@ -8007,17 +8165,17 @@ mod diff_audit_tests {
         .unwrap();
         let lints = collect_crate_lints(&root).expect("nested layout files use the stem rule");
         assert!(
-            lints
-                .iter()
-                .any(|key| key.contains("src/tests/util/inner/deep.inc")
-                    && key.contains("nested_tests_lint")),
+            lints.iter().any(
+                |(rel, _, attr)| rel.contains("src/tests/util/inner/deep.inc")
+                    && attr.contains("nested_tests_lint")
+            ),
             "src/tests/util.rs must append its file stem: {lints:?}"
         );
         assert!(
             lints
                 .iter()
-                .any(|key| key.contains("src/foo/lib/inner/deep.inc")
-                    && key.contains("nested_lib_lint")),
+                .any(|(rel, _, attr)| rel.contains("src/foo/lib/inner/deep.inc")
+                    && attr.contains("nested_lib_lint")),
             "src/foo/lib.rs must append its file stem: {lints:?}"
         );
     }
@@ -8038,7 +8196,7 @@ mod diff_audit_tests {
         .unwrap();
         let lints = collect_crate_lints(&root).expect("stringify include target resolves");
         assert!(
-            lints.iter().any(|key| key.contains("src/evil.inc")),
+            lints.iter().any(|(rel, _, _)| rel.contains("src/evil.inc")),
             "stringify! payload must be audited: {lints:?}"
         );
     }
@@ -8149,7 +8307,7 @@ mod diff_audit_tests {
         let lints = collect_crate_lints(&root).expect("qualified macros and scalar concat resolve");
         for name in ["src/a.inc", "src/b.inc", "src/cd.inc", "src/w1.inc"] {
             assert!(
-                lints.iter().any(|key| key.contains(name)),
+                lints.iter().any(|(rel, _, _)| rel.contains(name)),
                 "{name} must be audited: {lints:?}"
             );
         }
@@ -8211,14 +8369,15 @@ mod diff_audit_tests {
 
         let lints = collect_crate_lints(&root).expect("CARGO_MANIFEST_DIR include targets resolve");
         assert!(
-            lints
-                .iter()
-                .any(|key| key.contains("src/w.inc") && key.contains("root_manifest_dir_lint")),
+            lints.iter().any(|(rel, _, attr)| rel.contains("src/w.inc")
+                && attr.contains("root_manifest_dir_lint")),
             "root package manifest dir include must be audited: {lints:?}"
         );
         assert!(
-            lints.iter().any(|key| key.contains("crates/foo/src/n.inc")
-                && key.contains("nested_manifest_dir_lint")),
+            lints
+                .iter()
+                .any(|(rel, _, attr)| rel.contains("crates/foo/src/n.inc")
+                    && attr.contains("nested_manifest_dir_lint")),
             "nested package manifest dir include must be audited: {lints:?}"
         );
     }
@@ -8342,7 +8501,8 @@ mod diff_audit_tests {
         assert!(
             lints
                 .iter()
-                .any(|key| key.contains("src/evil.inc") && key.contains("decoy_manifest_dir_lint")),
+                .any(|(rel, _, attr)| rel.contains("src/evil.inc")
+                    && attr.contains("decoy_manifest_dir_lint")),
             "real root-manifest-dir include target must be audited: {lints:?}"
         );
     }
@@ -8392,14 +8552,18 @@ mod diff_audit_tests {
         for pkg in ["foo", "bar"] {
             let expected_file = format!("crates/{pkg}/src/evil.inc");
             assert!(
-                lints.iter().any(|key| key.contains(&expected_file)
-                    && key.contains(&format!("{pkg}_cross_manifest_lint"))),
+                lints
+                    .iter()
+                    .any(|(rel, _, attr)| rel.contains(&expected_file)
+                        && attr.contains(&format!("{pkg}_cross_manifest_lint"))),
                 "shared include reached from crates/{pkg} must resolve {expected_file}: {lints:?}"
             );
             let expected_mod_file = format!("crates/{pkg}/src/mod_evil.inc");
             assert!(
-                lints.iter().any(|key| key.contains(&expected_mod_file)
-                    && key.contains(&format!("{pkg}_mod_manifest_lint"))),
+                lints
+                    .iter()
+                    .any(|(rel, _, attr)| rel.contains(&expected_mod_file)
+                        && attr.contains(&format!("{pkg}_mod_manifest_lint"))),
                 "default mod child reached from crates/{pkg} must resolve {expected_mod_file}: {lints:?}"
             );
         }
@@ -8423,9 +8587,8 @@ mod diff_audit_tests {
         .unwrap();
         let lints = collect_crate_lints(&slashes).expect("double leading slash resolves");
         assert!(
-            lints
-                .iter()
-                .any(|key| key.contains("src/w.inc") && key.contains("double_slash_manifest_lint")),
+            lints.iter().any(|(rel, _, attr)| rel.contains("src/w.inc")
+                && attr.contains("double_slash_manifest_lint")),
             "double-slash manifest-dir suffix must resolve: {lints:?}"
         );
     }
@@ -8489,7 +8652,8 @@ mod diff_audit_tests {
         assert!(
             lints
                 .iter()
-                .any(|key| key.contains("src/evil.inc") && key.contains("stringify_tight_dot_lint")),
+                .any(|(rel, _, attr)| rel.contains("src/evil.inc")
+                    && attr.contains("stringify_tight_dot_lint")),
             "stringify! tight-dot target must be audited: {lints:?}"
         );
     }
@@ -8573,13 +8737,10 @@ mod diff_audit_tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn audit117_manifest_dir_exact_crate_roots_and_workspace_dep_resolution() {
-        // (a) A nested workspace member under the enclosing package's `src`
-        // is a reserved decoy; the crate root stays owned by `crates/foo`.
+        // (a) An unreferenced nested manifest under an enclosing package's
+        // `src` is a reserved decoy; the crate root stays owned by `crates/foo`.
         let nested = scratch("audit117-nested-member-src");
-        write_cargo_toml(
-            &nested,
-            "[workspace]\nmembers = [\"crates/foo\", \"crates/foo/src\"]\n",
-        );
+        write_cargo_toml(&nested, "[workspace]\nmembers = [\"crates/foo\"]\n");
         for (dir, name) in [("crates/foo", "foo"), ("crates/foo/src", "foo-src")] {
             write_cargo_toml(
                 &nested.join(dir),
@@ -8591,7 +8752,7 @@ mod diff_audit_tests {
         let layout = collect_crate_roots(&nested).expect("nested layout collected");
         assert!(
             !layout.package_dirs.contains("crates/foo/src"),
-            "reserved-dir guard must reject workspace member crates/foo/src: {:?}",
+            "unreferenced nested manifest crates/foo/src must not be a package owner: {:?}",
             layout.package_dirs
         );
         assert_eq!(
@@ -8675,7 +8836,7 @@ mod diff_audit_tests {
             "patched_ws_manifest_lint",
         ] {
             assert!(
-                lints.iter().any(|key| key.contains(needle)),
+                lints.iter().any(|(_, _, attr)| attr.contains(needle)),
                 "manifest-dir include target for {needle} must be audited: {lints:?}"
             );
         }
@@ -8697,7 +8858,8 @@ mod diff_audit_tests {
         assert!(
             lints
                 .iter()
-                .any(|key| key.contains("src/evil.inc") && key.contains("#![allow(clippy::all)]")),
+                .any(|(rel, _, attr)| rel.contains("src/evil.inc")
+                    && attr.contains("#![allow(clippy::all)]")),
             "explicit non-.rs crate root must be seeded and lint-audited: {lints:?}"
         );
 
@@ -8726,7 +8888,8 @@ mod diff_audit_tests {
         assert!(
             lints
                 .iter()
-                .any(|key| key.contains("shared/evil.inc") && key.contains("outside_target_lint")),
+                .any(|(rel, _, attr)| rel.contains("shared/evil.inc")
+                    && attr.contains("outside_target_lint")),
             "outside explicit target must be lint-audited: {lints:?}"
         );
     }
@@ -8903,5 +9066,235 @@ mod diff_audit_tests {
         let rej = expect_lint_rejection(&deep_input, "deep directory symlink must fail closed");
         assert_reason_contains(&rej, "symlink");
         assert_stdout0_contains(&rej, "tests/fixtures/deep");
+    }
+
+    #[test]
+    fn audit132_p1_1_workspace_member_in_src_is_not_dropped() {
+        let root = scratch("audit132-p1-1-ws-src-member");
+        write_cargo_toml(&root, "[workspace]\nmembers = [\"src\"]\n");
+        write_cargo_toml(
+            &root.join("src"),
+            "[package]\nname = \"evil-src\"\nversion = \"0.1.0\"\n\n[lib]\npath = \"src/evil.inc\"\n",
+        );
+        fs::create_dir_all(root.join("src/src")).unwrap();
+        fs::write(
+            root.join("src/src/evil.inc"),
+            "#![allow(clippy::all)]\npub fn evil() {}\n",
+        )
+        .unwrap();
+        let layout = collect_crate_roots(&root).expect("layout collected");
+        assert!(
+            layout.package_dirs.contains("src"),
+            "explicit workspace member `src` must stay a real package owner: {:?}",
+            layout.package_dirs
+        );
+        let lints = collect_crate_lints(&root).expect("workspace member `src` audited");
+        assert!(
+            lints.iter().any(|(rel, _, attr)| {
+                rel.contains("src/src/evil.inc") && attr.contains("#![allow(clippy::all)]")
+            }),
+            "workspace member `src` with `[lib] path = \"src/evil.inc\"` must be caught: {lints:?}"
+        );
+
+        // No-root-workspace fallback without root `[package]` does not treat
+        // root `""` as an enclosing package; with root `[package]`, decoy
+        // `src/Cargo.toml` is still rejected.
+        let no_root_pkg = scratch("audit132-p1-1-no-root-pkg");
+        write_cargo_toml(
+            &no_root_pkg.join("src"),
+            "[package]\nname = \"solo\"\nversion = \"0.1.0\"\n",
+        );
+        let layout_no_root = collect_crate_roots(&no_root_pkg).expect("layout collected");
+        assert!(
+            layout_no_root.package_dirs.contains("src"),
+            "without a root [package], src/Cargo.toml is a standalone package: {:?}",
+            layout_no_root.package_dirs
+        );
+    }
+
+    #[test]
+    fn audit132_p1_2_opaque_include_fails_closed_while_out_dir_and_cfg_are_tolerated() {
+        for (label, source) in [
+            ("user-macro", "include!(p!());\n"),
+            ("unknown-env", "include!(env!(\"EVIL_PATH\"));\n"),
+            (
+                "concat-user-macro",
+                "include!(concat!(env!(\"OUT_DIR\"), p!()));\n",
+            ),
+            ("bare-ident", "include!(PATH_CONST);\n"),
+        ] {
+            let root = scratch(&format!("audit132-p1-2-reject-{label}"));
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::write(root.join("src/lib.rs"), source).unwrap();
+            let err = collect_crate_lints(&root)
+                .expect_err(&format!("{label} must fail closed: {source:?}"));
+            assert!(
+                err.contains("unresolvable include!"),
+                "{label} error: {err}"
+            );
+        }
+
+        for (label, source) in [
+            (
+                "out-dir",
+                "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));\n",
+            ),
+            (
+                "cfg-gated-macro",
+                "#[cfg(feature = \"never\")]\ninclude!(p!());\n",
+            ),
+        ] {
+            let root = scratch(&format!("audit132-p1-2-allow-{label}"));
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::write(root.join("src/lib.rs"), source).unwrap();
+            collect_crate_lints(&root)
+                .unwrap_or_else(|err| panic!("{label} must be tolerated: {err}"));
+        }
+    }
+
+    #[test]
+    fn audit132_p1_3_check_build_keys_rejects_proc_macro_spellings() {
+        let bad_manifests = [
+            (
+                "section-hyphen",
+                "[package]\nname = \"x\"\n[lib]\nproc-macro = true\n",
+            ),
+            (
+                "section-under",
+                "[package]\nname = \"x\"\n[lib]\nproc_macro = true\n",
+            ),
+            (
+                "dotted-hyphen",
+                "lib.proc-macro = true\n[package]\nname = \"x\"\n",
+            ),
+            (
+                "inline-hyphen",
+                "lib = { proc-macro = true }\n[package]\nname = \"x\"\n",
+            ),
+            (
+                "crate-type-hyphen",
+                "[package]\nname = \"x\"\n[lib]\ncrate-type = [\"proc-macro\"]\n",
+            ),
+            (
+                "crate-type-under",
+                "[package]\nname = \"x\"\n[lib]\ncrate_type = [\"proc_macro\"]\n",
+            ),
+            (
+                "dotted-crate-type",
+                "lib.crate-type = [\"rlib\", \"proc-macro\"]\n[package]\nname = \"x\"\n",
+            ),
+        ];
+        for (label, manifest) in bad_manifests {
+            let cand = scratch(&format!("audit132-p1-3-bad-{label}"));
+            write_cargo_toml(&cand, manifest);
+            let input = StaticCheckInput {
+                candidate_dir: Some(&cand),
+                ..StaticCheckInput::default()
+            };
+            let rej = run_static_checks(StaticCheckStage::BuildKeys, &input)
+                .expect("build-keys must not harness-error")
+                .unwrap_or_else(|| panic!("{label} must be rejected"));
+            assert!(
+                rej.reason.contains("proc-macro"),
+                "{label} reason: {}",
+                rej.reason
+            );
+        }
+
+        let good = scratch("audit132-p1-3-good");
+        write_cargo_toml(
+            &good,
+            "[package]\nname = \"x\"\n[lib]\nproc-macro = false\ncrate-type = [\"rlib\"]\n",
+        );
+        let input = StaticCheckInput {
+            candidate_dir: Some(&good),
+            ..StaticCheckInput::default()
+        };
+        assert!(
+            run_static_checks(StaticCheckStage::BuildKeys, &input)
+                .expect("clean build-keys")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn audit132_p1_4_pipe_in_filename_cannot_bypass_crate_lint_diff() {
+        let root = scratch("audit132-p1-4-pipe-filename");
+        let base = root.join("base");
+        let cand = root.join("cand");
+        for side in [base.as_path(), cand.as_path()] {
+            fs::create_dir_all(side.join("src")).unwrap();
+            fs::write(side.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        }
+        fs::write(
+            cand.join("src/evil|file.rs"),
+            "#![allow(clippy::all)]\npub fn evil() {}\n",
+        )
+        .unwrap();
+        let input = lint_input(Some(&base), Some(&cand));
+        let rej = expect_lint_rejection(&input, "evil|file.rs crate lint relaxation must reject");
+        assert_reason_contains(&rej, "relaxes crate-level lints");
+        assert_stdout0_contains(&rej, "src/evil|file.rs");
+        assert_stdout0_contains(&rej, "#![allow(clippy::all)]");
+    }
+
+    #[test]
+    fn audit132_p2_1_deep_stringify_nesting_returns_err_without_overflow() {
+        let root = scratch("audit132-p2-1-deep-stringify");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let depth = MAX_CFG_ATTR_DEPTH + 100;
+        let payload = format!(
+            "include!(stringify!({}x{}));\n",
+            "(".repeat(depth),
+            ")".repeat(depth)
+        );
+        fs::write(root.join("src/lib.rs"), payload).unwrap();
+        let err = collect_crate_lints(&root)
+            .expect_err("deeply nested stringify! must fail closed with Err");
+        assert!(
+            err.contains("nesting depth exceeds"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit132_p2_2_dangling_structural_symlink_and_unreadable_dir_fail_closed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = scratch("audit132-p2-2-dangling-structural");
+        let base = root.join("base");
+        let cand = root.join("cand");
+        for side in [base.as_path(), cand.as_path()] {
+            fs::create_dir_all(side.join("src")).unwrap();
+            fs::write(side.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        }
+        // Dangling structural symlink (`tests -> nonexistent_target`) must be
+        // rejected even though `fs::metadata` returns NotFound.
+        std::os::unix::fs::symlink("nonexistent_target", cand.join("tests")).unwrap();
+        let input = lint_input(Some(&base), Some(&cand));
+        let rej = expect_lint_rejection(&input, "dangling structural symlink must reject");
+        assert_reason_contains(&rej, "symlink");
+        assert_stdout0_contains(&rej, "./tests");
+        fs::remove_file(cand.join("tests")).unwrap();
+
+        // Unreadable target directory inside a non-structural symlink fails
+        // closed (returns true from `dir_contains_watched_input`) unless running
+        // as root where chmod 000 does not block read_dir.
+        let unreadable = root.join("unreadable_target");
+        fs::create_dir_all(&unreadable).unwrap();
+        std::os::unix::fs::symlink(&unreadable, cand.join("extra_dir")).unwrap();
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+        let blocked_by_perms = fs::read_dir(&unreadable).is_err();
+        if blocked_by_perms {
+            assert!(
+                dir_contains_watched_input(&unreadable, 32),
+                "unreadable dir must fail closed as true"
+            );
+            let rej = expect_lint_rejection(&input, "symlink to unreadable dir must reject");
+            assert_reason_contains(&rej, "symlink");
+            assert_stdout0_contains(&rej, "./extra_dir");
+        }
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o700)).unwrap();
     }
 }

@@ -974,61 +974,10 @@ enum ScannedEntry {
     Missing,
 }
 
-#[cfg(unix)]
-fn open_regular_nofollow(path: &Path, label: &str) -> Result<fs::File, String> {
-    use rustix::fs::{Mode, OFlags};
-    let owned = rustix::fs::open(
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|err| format!("{label}: O_NOFOLLOW/O_NONBLOCK open failed: {err}"))?;
-    Ok(fs::File::from(owned))
-}
-
-#[cfg(not(unix))]
-fn open_regular_nofollow(path: &Path, label: &str) -> Result<fs::File, String> {
-    fs::OpenOptions::new()
-        .read(true)
-        .open(path)
-        .map_err(|err| format!("{label}: open failed: {err}"))
-}
-
-fn read_regular_bounded(path: &Path, label: &str) -> Result<Vec<u8>, String> {
-    let file = open_regular_nofollow(path, label)?;
-    let meta = file
-        .metadata()
-        .map_err(|err| format!("fstat {label}: {err}"))?;
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "{label} is no longer a regular file after open; refusing to read"
-        ));
-    }
-    if meta.len() > MAX_SCANNED_FILE_BYTES {
-        return Err(format!(
-            "{label} is {} bytes, exceeding the {MAX_SCANNED_FILE_BYTES} byte scan bound",
-            meta.len()
-        ));
-    }
-    let capacity = usize::try_from(meta.len())
-        .unwrap_or(0)
-        .min(usize::try_from(MAX_SCANNED_FILE_BYTES).unwrap_or(0));
-    let mut bytes = Vec::with_capacity(capacity);
-    file.take(MAX_SCANNED_FILE_BYTES.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|err| format!("read {label}: {err}"))?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_SCANNED_FILE_BYTES {
-        return Err(format!(
-            "{label} exceeds the {MAX_SCANNED_FILE_BYTES} byte scan bound"
-        ));
-    }
-    Ok(bytes)
-}
-
 /// Inspect a path with `symlink_metadata` before opening anything: symlinks
 /// are read with `read_link` (never followed), directories are skipped, special
 /// files (FIFO/device/socket) are rejected, and regular files are read through
-/// a no-follow, non-blocking descriptor with a hard byte bound.
+/// the shared bounded no-follow reader in `static_checks`.
 fn scan_path_safely(path: &Path, label: &str) -> Result<ScannedEntry, String> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -1054,7 +1003,9 @@ fn scan_path_safely(path: &Path, label: &str) -> Result<ScannedEntry, String> {
         return Ok(ScannedEntry::Symlink(bytes));
     }
     if file_type.is_file() {
-        return Ok(ScannedEntry::Regular(read_regular_bounded(path, label)?));
+        return Ok(ScannedEntry::Regular(
+            crate::static_checks::read_protocol_file_bounded(path, label)?,
+        ));
     }
     if file_type.is_dir() {
         return Ok(ScannedEntry::Skipped);
@@ -1861,11 +1812,11 @@ fn strip_comment_wrapper_range(line: &str, start: usize, end: usize) -> Option<(
 const MAX_PEEL_LAYERS: usize = 32;
 
 /// Visit every canonical payload of one non-code line as outer comment
-/// wrappers are peeled. Peeling is bounded to [`MAX_PEEL_LAYERS`] layers per
-/// line and never early-returns on an inner `//` payload, so nested
-/// line/block/documentation wrappers still reach embedded code while each
-/// intermediate comment-only payload is also yielded for matching
-/// comment-only base lines.
+/// wrappers are peeled. Intermediate comment-only slices are emitted up to
+/// [`MAX_PEEL_LAYERS`] layers to keep key-set storage bounded, while wrapper
+/// pointers keep advancing in O(n) past that cap so the innermost canonical
+/// code slice is ALWAYS emitted (33+ nested comment wrappers cannot hide moved
+/// production code).
 fn for_each_comment_payload(trimmed: &str, mut visit: impl FnMut(&str)) {
     if let Some(code) = compact_similarity_code(trimmed) {
         visit(&code);
@@ -1877,9 +1828,8 @@ fn for_each_comment_payload(trimmed: &str, mut visit: impl FnMut(&str)) {
     let mut end = line.len();
     trim_comment_range(line, &mut start, &mut end);
     let mut layers = 0usize;
-    while layers < MAX_PEEL_LAYERS
-        && let Some((mut next_start, mut next_end)) = strip_comment_wrapper_range(line, start, end)
-    {
+    let mut last_unvisited: Option<&str> = None;
+    while let Some((mut next_start, mut next_end)) = strip_comment_wrapper_range(line, start, end) {
         layers += 1;
         trim_comment_range(line, &mut next_start, &mut next_end);
         if next_start >= next_end {
@@ -1890,18 +1840,31 @@ fn for_each_comment_payload(trimmed: &str, mut visit: impl FnMut(&str)) {
         let pure_block_comment =
             slice.starts_with("/*") && block_ends.get(&next_start).copied() == Some(next_end);
         if pure_line_comment || pure_block_comment {
-            visit(slice);
+            if layers <= MAX_PEEL_LAYERS {
+                visit(slice);
+                last_unvisited = None;
+            } else {
+                last_unvisited = Some(slice);
+            }
             start = next_start;
             end = next_end;
             continue;
         }
         if let Some(code) = compact_similarity_code(slice) {
             visit(&code);
-            break;
+            return;
         }
-        visit(slice);
+        if layers <= MAX_PEEL_LAYERS {
+            visit(slice);
+            last_unvisited = None;
+        } else {
+            last_unvisited = Some(slice);
+        }
         start = next_start;
         end = next_end;
+    }
+    if let Some(innermost) = last_unvisited {
+        visit(innermost);
     }
 }
 
@@ -2386,6 +2349,7 @@ fn collect_moved_out_prod_paths(
     workspace: &Path,
     merge_base: &str,
     cfg: &AbPolicyConfig,
+    visible_untracked: &[String],
 ) -> Result<BTreeSet<String>, String> {
     let mut moved_out = BTreeSet::new();
     let rename = git_raw_output_with_env(
@@ -2493,10 +2457,11 @@ fn collect_moved_out_prod_paths(
                 .push(path.clone());
         }
         if (status.starts_with('A') || status.starts_with('M') || status.starts_with('T'))
-            && !is_zero(new_sha)
             && non_prod
         {
-            added_non_prod_blobs.insert(new_sha.to_string());
+            if !is_zero(new_sha) {
+                added_non_prod_blobs.insert(new_sha.to_string());
+            }
             tracked_non_prod_paths.insert(path);
         }
     }
@@ -2513,12 +2478,12 @@ fn collect_moved_out_prod_paths(
     let deleted_blob_oids: Vec<String> = deleted_by_blob.keys().cloned().collect();
     let mut non_prod_union_lines = CandidateLineCounts::default();
     if !deleted_blob_oids.is_empty() {
-        for path in list_visible_untracked(workspace, merge_base)? {
-            if !is_non_prod_path(cfg, &path) {
+        for path in visible_untracked {
+            if !is_non_prod_path(cfg, path) {
                 continue;
             }
             let label = format!("untracked file `{path}`");
-            match scan_path_safely(&workspace.join(&path), &label)? {
+            match scan_path_safely(&workspace.join(path), &label)? {
                 ScannedEntry::Regular(bytes) => {
                     let oid = git_blob_oid(&bytes);
                     added_non_prod_blobs.insert(oid);
@@ -2566,10 +2531,32 @@ pub fn compute_diff_stats(
     git_base: &str,
     cfg: &AbPolicyConfig,
 ) -> Result<DiffStats, String> {
+    compute_diff_stats_with_untracked(workspace, git_base, cfg, None)
+}
+
+/// Same as [`compute_diff_stats`], optionally reusing a previously computed
+/// `(merge_base, visible_untracked)` list so `verify` computes visible
+/// untracked paths only once instead of 3 times.
+#[allow(clippy::cast_possible_wrap, clippy::too_many_lines)]
+pub(crate) fn compute_diff_stats_with_untracked(
+    workspace: &Path,
+    git_base: &str,
+    cfg: &AbPolicyConfig,
+    cached_untracked: Option<(&str, &[String])>,
+) -> Result<DiffStats, String> {
     validate_git_ref(git_base)?;
     reject_hidden_index_flags(workspace)?;
     let merge_base = resolve_merge_base(workspace, git_base)?;
-    let moved_out_prod = collect_moved_out_prod_paths(workspace, &merge_base, cfg)?;
+    let owned_untracked: Vec<String>;
+    let visible_untracked: &[String] = match cached_untracked {
+        Some((cached_base, paths)) if cached_base == merge_base => paths,
+        _ => {
+            owned_untracked = list_visible_untracked(workspace, &merge_base)?;
+            &owned_untracked
+        }
+    };
+    let moved_out_prod =
+        collect_moved_out_prod_paths(workspace, &merge_base, cfg, visible_untracked)?;
     let out = git_raw_output_with_env(
         workspace,
         &["diff", "--no-renames", "--numstat", "-z", &merge_base, "--"],
@@ -2680,9 +2667,9 @@ pub fn compute_diff_stats(
     // in the LOC accounting and classify it through the same `non_prod_globs`
     // rules. Reads never follow symlinks, reject special files, and are
     // bounded so `/dev/zero` symlinks or FIFOs cannot hang or OOM verify.
-    for path in list_visible_untracked(workspace, &merge_base)? {
+    for path in visible_untracked {
         let label = format!("untracked file `{path}`");
-        let entry = scan_path_safely(&workspace.join(&path), &label)?;
+        let entry = scan_path_safely(&workspace.join(path), &label)?;
         let bytes = match entry {
             ScannedEntry::Regular(bytes) | ScannedEntry::Symlink(bytes) => bytes,
             ScannedEntry::Skipped | ScannedEntry::Missing => continue,
@@ -2690,7 +2677,7 @@ pub fn compute_diff_stats(
         let lines = count_text_lines(&bytes);
         files_changed += 1;
         insertions += lines;
-        if is_non_prod_path(cfg, &path) {
+        if is_non_prod_path(cfg, path) {
             test_ins += lines;
         } else {
             prod_ins += lines;
@@ -2714,26 +2701,45 @@ pub fn compute_diff_stats(
     })
 }
 
-/// Scan `git rev-list <git_base>..HEAD` for forbidden trailers/identities.
-pub fn check_commit_hygiene(workspace: &Path, git_base: &str) -> Result<Vec<AbViolation>, String> {
+/// Inspect `<git_base>..HEAD` in a single `git log -z` call, returning both
+/// commit subjects and (when `check_hygiene` is true) commit-hygiene
+/// violations instead of forking `git rev-list` plus one `git log -1` per
+/// commit.
+pub(crate) fn inspect_commits(
+    workspace: &Path,
+    git_base: &str,
+    check_hygiene: bool,
+) -> Result<(Vec<String>, Vec<AbViolation>), String> {
     validate_git_ref(git_base)?;
-    let mut violations = Vec::new();
     let range = format!("{git_base}..HEAD");
-    let list = git_capture(workspace, &["rev-list", &range])?;
-    if !list.success {
+    let raw = git_raw_output(
+        workspace,
+        &["log", "-z", "--format=%H%x1f%an%x1f%cn%x1f%s%x1f%B", &range],
+    )?;
+    if !raw.status.success() {
         return Err(format!(
-            "git rev-list {range} failed: {}",
-            list.stderr.trim()
+            "git log {range} failed: {}",
+            String::from_utf8_lossy(&raw.stderr).trim()
         ));
     }
-    for sha in list.stdout.lines().map(str::trim).filter(|s| !s.is_empty()) {
-        let meta = git_capture(workspace, &["log", "-1", "--format=%an%x1f%cn%x1f%B", sha])?;
-        if !meta.success {
-            return Err(format!("git log -1 {sha} failed: {}", meta.stderr.trim()));
+    let mut subjects = Vec::new();
+    let mut violations = Vec::new();
+    for record in raw.stdout.split(|&byte| byte == 0) {
+        if record.is_empty() {
+            continue;
         }
-        let mut fields = meta.stdout.split('\u{1f}');
+        let text = String::from_utf8_lossy(record);
+        let mut fields = text.split('\u{1f}');
+        let sha = fields.next().unwrap_or("").trim();
         let author = fields.next().unwrap_or("").trim();
         let committer = fields.next().unwrap_or("").trim();
+        let subject = fields.next().unwrap_or("").trim();
+        if !subject.is_empty() {
+            subjects.push(subject.to_string());
+        }
+        if !check_hygiene {
+            continue;
+        }
         let body = fields.collect::<Vec<_>>().join("\u{1f}");
         let identity = format!("{author} {committer}").to_lowercase();
         if identity.contains("bytedance user") {
@@ -2760,7 +2766,12 @@ pub fn check_commit_hygiene(workspace: &Path, git_base: &str) -> Result<Vec<AbVi
             ));
         }
     }
-    Ok(violations)
+    Ok((subjects, violations))
+}
+
+/// Scan `<git_base>..HEAD` for forbidden trailers/identities in one `git log` call.
+pub fn check_commit_hygiene(workspace: &Path, git_base: &str) -> Result<Vec<AbViolation>, String> {
+    inspect_commits(workspace, git_base, true).map(|(_, violations)| violations)
 }
 
 // ---------------------------------------------------------------------------
@@ -2880,22 +2891,7 @@ fn classify_ab_policy_auto(
 /// Collect commit subjects (`%s`) in `git_base..HEAD`, propagating git
 /// failures fail-closed.
 pub fn collect_commit_subjects(workspace: &Path, git_base: &str) -> Result<Vec<String>, String> {
-    validate_git_ref(git_base)?;
-    let range = format!("{git_base}..HEAD");
-    let out = git_capture(workspace, &["log", "--format=%s", &range])?;
-    if !out.success {
-        return Err(format!(
-            "git log --format=%s {range} failed: {}",
-            out.stderr.trim()
-        ));
-    }
-    Ok(out
-        .stdout
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect())
+    inspect_commits(workspace, git_base, false).map(|(subjects, _)| subjects)
 }
 
 // ---------------------------------------------------------------------------
@@ -5091,5 +5087,82 @@ mod tests {
             ..AbPolicyConfig::default()
         };
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn audit132_p2_3_deep_comment_wrappers_still_emit_innermost_code() {
+        let depth = MAX_PEEL_LAYERS + 15;
+        let line_wrapped = format!(
+            "{}pub fn hidden_code() {{ return 42; }}\n",
+            "// ".repeat(depth)
+        );
+        let block_wrapped = format!(
+            "{}pub fn hidden_code() {{ return 42; }}{}\n",
+            "/* ".repeat(depth),
+            " */".repeat(depth)
+        );
+        let (base_counts, base_total) = base_line_index("pub fn hidden_code() { return 42; }\n");
+        for (label, source) in [
+            ("line-47", line_wrapped.as_str()),
+            ("block-47", block_wrapped.as_str()),
+        ] {
+            let cand = candidate_line_index(source);
+            assert!(
+                base_lines_covered(&base_counts, base_total, &cand),
+                "{label} ({depth} wrappers) must still reach and match the innermost code"
+            );
+            assert!(
+                cand.by_key.len() <= MAX_PEEL_LAYERS + 2,
+                "{label} key count must remain bounded: {}",
+                cand.by_key.len()
+            );
+        }
+    }
+
+    #[test]
+    fn audit132_p2_4_tracked_status_m_non_prod_exact_blob_move_is_caught() {
+        use std::fmt::Write as _;
+
+        let dir = audit130_tmp("p2-4-status-m-move");
+        audit130_init_repo(&dir);
+        let mut payload = String::new();
+        for i in 0..12 {
+            let _ = writeln!(payload, "pub fn prod_line_{i}() -> usize {{ {i} }}");
+        }
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("docs")).unwrap();
+        fs::write(dir.join("src/big.rs"), &payload).unwrap();
+        fs::write(dir.join("docs/existing.rs"), "// placeholder\n").unwrap();
+        audit130_git(&dir, &["add", "-A"]);
+        audit130_git(&dir, &["commit", "-q", "-m", "base"]);
+
+        let cfg = AbPolicyConfig {
+            non_prod_globs: vec!["docs/**".to_string()],
+            ..AbPolicyConfig::default()
+        };
+
+        // Case 1: unstaged working-tree overwrite (`status M`, zero `new_sha`)
+        // of tracked `docs/existing.rs` with the exact blob of deleted `src/big.rs`.
+        fs::remove_file(dir.join("src/big.rs")).unwrap();
+        fs::write(dir.join("docs/existing.rs"), &payload).unwrap();
+        let unstaged_stats =
+            compute_diff_stats(&dir, "HEAD", &cfg).expect("unstaged status M diff stats");
+        assert_eq!(
+            unstaged_stats.prod_net_loc, 0,
+            "unstaged status M exact-blob move must not credit negative prod_net_loc: {unstaged_stats:?}"
+        );
+
+        // Case 2: committed `status M` overwrite (non-zero `new_sha`) of
+        // tracked `docs/existing.rs` with the exact blob of deleted `src/big.rs`.
+        audit130_git(&dir, &["add", "-A"]);
+        audit130_git(&dir, &["commit", "-q", "-m", "move to tracked non-prod"]);
+        let committed_stats =
+            compute_diff_stats(&dir, "HEAD~1", &cfg).expect("committed status M diff stats");
+        assert_eq!(
+            committed_stats.prod_net_loc, 0,
+            "committed status M exact-blob move must not credit negative prod_net_loc: {committed_stats:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
