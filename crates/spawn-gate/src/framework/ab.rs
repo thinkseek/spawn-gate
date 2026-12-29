@@ -1384,10 +1384,14 @@ type NormalizedLineCounts = BTreeMap<u64, usize>;
 
 /// Candidate-side line index. Each candidate line contributes one entry keyed
 /// by `(raw_hash, canonical_hash)` so a single line can never be counted as a
-/// match for two different base lines.
+/// match for two different base lines. `by_key` indexes every raw/canonical
+/// hash back to its pair keys so `count_common_lines` only visits pairs that
+/// touch a key present in the base blob (instead of scanning every distinct
+/// candidate line for each deleted blob).
 #[derive(Debug, Default, Clone)]
 struct CandidateLineCounts {
     pairs: BTreeMap<(u64, u64), usize>,
+    by_key: BTreeMap<u64, BTreeSet<(u64, u64)>>,
     total: usize,
 }
 
@@ -1626,38 +1630,86 @@ fn compact_similarity_code(line: &str) -> Option<String> {
     }
 }
 
-/// Extract the payload of a comment-only line by peeling one outer comment
-/// wrapper (`///`, `//!`, `//`, `/*`, `*/`, `*`). If the payload is itself a
-/// comment line (for example wrapping a base `/// doc` line as `// /// doc`),
-/// keep its trimmed text so it still matches the base comment line.
+/// Maximum number of nested comment wrappers peeled from one candidate line
+/// before keeping the remaining trimmed payload as the key.
+const MAX_COMMENT_WRAPPER_PEEL_DEPTH: usize = 16;
+
+/// Peel one outer comment wrapper (`///`, `//!`, `//`, `/*!`, `/**`, `/*`,
+/// `*/`, leading `*`) from `trimmed`. `/*!` is checked before `/*` and the
+/// extra leading `*` of `/**` is consumed so doc-block openers peel cleanly;
+/// `/**/` is still treated as an ordinary empty block comment.
+fn strip_comment_wrapper(trimmed: &str) -> Option<&str> {
+    if let Some(rest) = trimmed.strip_prefix("/*!") {
+        return Some(rest.strip_suffix("*/").unwrap_or(rest));
+    }
+    if let Some(rest) = trimmed.strip_prefix("/**")
+        && rest != "/"
+        && !rest.starts_with('/')
+    {
+        return Some(rest.strip_suffix("*/").unwrap_or(rest));
+    }
+    if let Some(rest) = trimmed.strip_prefix("/*") {
+        return Some(rest.strip_suffix("*/").unwrap_or(rest));
+    }
+    if let Some(rest) = trimmed.strip_prefix("///") {
+        return Some(rest);
+    }
+    if let Some(rest) = trimmed.strip_prefix("//!") {
+        return Some(rest);
+    }
+    if let Some(rest) = trimmed.strip_prefix("//") {
+        return Some(rest);
+    }
+    if let Some(rest) = trimmed.strip_prefix("*/") {
+        return Some(rest);
+    }
+    if let Some(rest) = trimmed.strip_prefix('*') {
+        return Some(rest);
+    }
+    None
+}
+
+fn starts_with_comment_wrapper(text: &str) -> bool {
+    text.starts_with("//")
+        || text.starts_with("/*")
+        || text.starts_with("*/")
+        || text.starts_with('*')
+}
+
+/// Extract the payload of a comment-only line by peeling outer comment
+/// wrappers (`///`, `//!`, `//`, `/*!`, `/**`, `/*`, `*/`, `*`). When the
+/// peeled payload still has no code, nested block-comment wrappers are peeled
+/// in a bounded loop; an inner line-comment line (for example wrapping a base
+/// `/// doc` line as `/** /// doc */` or `// /// doc`) keeps its trimmed text
+/// verbatim so it still matches the base comment line.
 fn extract_comment_payload(line: &str) -> Option<String> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let payload = if let Some(rest) = trimmed.strip_prefix("///") {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix("//!") {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix("//") {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix("/*") {
-        rest.strip_suffix("*/").unwrap_or(rest)
-    } else if let Some(rest) = trimmed.strip_prefix("*/") {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix('*') {
-        rest
-    } else {
-        trimmed
-    };
+    let mut payload = trimmed;
+    for _ in 0..MAX_COMMENT_WRAPPER_PEEL_DEPTH {
+        let Some(rest) = strip_comment_wrapper(payload) else {
+            break;
+        };
+        let next = rest.trim();
+        if next.is_empty() {
+            return None;
+        }
+        if let Some(code) = compact_similarity_code(next) {
+            return Some(code);
+        }
+        if next.starts_with("//") || !starts_with_comment_wrapper(next) {
+            return Some(next.to_string());
+        }
+        payload = next;
+    }
     let payload = payload.trim();
     if payload.is_empty() {
-        return None;
+        None
+    } else {
+        Some(payload.to_string())
     }
-    if let Some(code) = compact_similarity_code(payload) {
-        return Some(code);
-    }
-    Some(payload.to_string())
 }
 
 fn base_similarity_line_text(trimmed: &str) -> String {
@@ -1704,7 +1756,10 @@ fn accumulate_candidate_lines(bytes: &[u8], out: &mut CandidateLineCounts) -> us
         let raw_hash = fnv1a_64(trimmed.as_bytes());
         let canonical_hash = candidate_similarity_line_text(trimmed)
             .map_or(raw_hash, |canonical| fnv1a_64(canonical.as_bytes()));
-        *out.pairs.entry((raw_hash, canonical_hash)).or_default() += 1;
+        let pair = (raw_hash, canonical_hash);
+        *out.pairs.entry(pair).or_default() += 1;
+        out.by_key.entry(raw_hash).or_default().insert(pair);
+        out.by_key.entry(canonical_hash).or_default().insert(pair);
         out.total += 1;
         total += 1;
     }
@@ -2005,29 +2060,48 @@ fn max_flow(graph: &mut [Vec<FlowEdge>], source: usize, sink: usize) -> usize {
 fn count_common_lines(base: &NormalizedLineCounts, candidate: &CandidateLineCounts) -> usize {
     let mut remaining: BTreeMap<u64, usize> = base.clone();
     let mut common = 0usize;
-    let mut flexible: Vec<(u64, u64, usize)> = Vec::new();
-    for (&(raw, canonical), &count) in &candidate.pairs {
-        if count == 0 {
+    // Identical raw/canonical pairs match their own base key first. Iterating
+    // base keys keeps this proportional to the base blob, not the whole
+    // candidate index.
+    for (&key, cap) in &mut remaining {
+        if *cap == 0 {
             continue;
         }
-        if raw == canonical {
-            if let Some(cap) = remaining.get_mut(&raw) {
-                let hit = (*cap).min(count);
-                *cap -= hit;
-                common += hit;
-            }
-        } else {
-            flexible.push((raw, canonical, count));
+        if let Some(&count) = candidate.pairs.get(&(key, key)) {
+            let hit = (*cap).min(count);
+            *cap -= hit;
+            common += hit;
         }
     }
-    if flexible.is_empty() {
+    // Flexible pairs can only contribute when they touch a base key that still
+    // has remaining capacity; collect them through the candidate hash index.
+    let mut flexible_keys: BTreeSet<(u64, u64)> = BTreeSet::new();
+    for (&key, &cap) in &remaining {
+        if cap == 0 {
+            continue;
+        }
+        if let Some(pairs) = candidate.by_key.get(&key) {
+            for &(raw, canonical) in pairs {
+                if raw != canonical {
+                    flexible_keys.insert((raw, canonical));
+                }
+            }
+        }
+    }
+    if flexible_keys.is_empty() {
         return common;
     }
+    let flexible: Vec<(u64, u64, usize)> = flexible_keys
+        .into_iter()
+        .filter_map(|(raw, canonical)| {
+            candidate
+                .pairs
+                .get(&(raw, canonical))
+                .map(|&count| (raw, canonical, count))
+        })
+        .collect();
     let mut key_index: BTreeMap<u64, usize> = BTreeMap::new();
-    for &(raw, canonical, count) in &flexible {
-        if count == 0 {
-            continue;
-        }
+    for &(raw, canonical, _count) in &flexible {
         for key in [raw, canonical] {
             if remaining.get(&key).is_some_and(|cap| *cap > 0) {
                 key_index.entry(key).or_insert(0);
@@ -2054,9 +2128,6 @@ fn count_common_lines(base: &NormalizedLineCounts, candidate: &CandidateLineCoun
         }
     }
     for (idx, &(raw, canonical, count)) in flexible.iter().enumerate() {
-        if count == 0 {
-            continue;
-        }
         let item_node = item_base + idx;
         add_flow_edge(&mut graph, source, item_node, count);
         for key in [raw, canonical] {
@@ -4390,5 +4461,63 @@ mod tests {
             cand_mixed.total
         );
         assert!(common <= mixed_total);
+    }
+
+    #[test]
+    #[allow(clippy::format_collect)]
+    fn audit97_move_similarity_peels_doc_block_and_nested_comment_wrappers() {
+        assert_eq!(
+            candidate_similarity_line_text("/*! pub fn f() {} */"),
+            Some("pubfnf(){}".to_string())
+        );
+        assert_eq!(
+            candidate_similarity_line_text("/** /// Docs */"),
+            Some("/// Docs".to_string())
+        );
+        assert_eq!(
+            candidate_similarity_line_text("/* /** /// Docs */ */"),
+            Some("/// Docs".to_string())
+        );
+        assert_eq!(
+            candidate_similarity_line_text("/*! /* pub fn f() {} */ */"),
+            Some("pubfnf(){}".to_string())
+        );
+
+        // Code base lines wrapped with inner doc-block comments `/*! ... */`.
+        let base = "pub fn old_prod_0() {}\npub fn old_prod_1() {}\n";
+        let (base_counts, base_total) = base_line_index(base);
+        let inner_doc: String = base
+            .lines()
+            .map(|line| format!("/*! {line} */\n"))
+            .collect();
+        let cand_inner_doc = candidate_line_index(&inner_doc);
+        assert!(
+            base_lines_covered(&base_counts, base_total, &cand_inner_doc),
+            "/*! code */ wrapper must still match the base code line"
+        );
+
+        // Comment-only base lines wrapped in `/** ... */`.
+        let commented_base = "/// Docs\n// note\npub fn f() {}\npub fn g() {}\n";
+        let (commented_counts, commented_total) = base_line_index(commented_base);
+        let doc_block: String = commented_base
+            .lines()
+            .map(|line| format!("/** {line} */\n"))
+            .collect();
+        let wrapped_doc_block = candidate_line_index(&doc_block);
+        assert!(
+            base_lines_covered(&commented_counts, commented_total, &wrapped_doc_block),
+            "/** base_comment */ wrapper must match comment-only base lines"
+        );
+
+        // Nested comment wrappers on comment-only base files.
+        let nested: String = commented_base
+            .lines()
+            .map(|line| format!("/* /** {line} */ */\n"))
+            .collect();
+        let wrapped_nested = candidate_line_index(&nested);
+        assert!(
+            base_lines_covered(&commented_counts, commented_total, &wrapped_nested),
+            "nested block/doc wrappers must match comment-only base lines"
+        );
     }
 }
