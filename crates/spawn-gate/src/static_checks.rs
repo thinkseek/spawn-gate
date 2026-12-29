@@ -451,14 +451,24 @@ fn is_watched_input_name(name: &str) -> bool {
         || Path::new(name).extension().is_some_and(|ext| ext == "rs")
 }
 
-/// Return sorted `./relative` paths of watched gate inputs that are symlinks.
+/// Return sorted `./relative` paths of watched gate inputs that are symlinks,
+/// plus any directory symlink anywhere in the tree. A directory symlink such
+/// as `src -> real_src` is rejected fail-closed even though its leaf name is
+/// not a watched input name, because the real directory would otherwise be
+/// audited under the wrong module path (`real_src/lib.rs`) while the symlinked
+/// `src` is silently skipped by the no-follow walk.
 fn watched_symlink_hits(root: &Path) -> Result<Vec<String>, String> {
     let mut hits = Vec::new();
     if !root.exists() {
         return Ok(hits);
     }
     walk_tree(root, root, &mut |rel, name, kind| {
-        if kind == WalkEntryKind::Symlink && is_watched_input_name(name) {
+        if kind != WalkEntryKind::Symlink {
+            return;
+        }
+        let stripped = rel.strip_prefix("./").unwrap_or(rel);
+        let is_directory_link = fs::metadata(root.join(stripped)).is_ok_and(|meta| meta.is_dir());
+        if is_watched_input_name(name) || is_directory_link {
             hits.push(rel.to_string());
         }
     })?;
@@ -469,11 +479,11 @@ fn watched_symlink_hits(root: &Path) -> Result<Vec<String>, String> {
 fn symlink_rejection(side: &str, hits: &[String]) -> StaticRejection {
     StaticRejection {
         stdout_lines: vec![format!(
-            "| {side} tree contains a symlinked gate input; symlinks are not followed: {} ",
+            "| {side} tree contains a symlinked gate input or directory; symlinks are not followed: {} ",
             hits.join(" ")
         )],
         reason: format!(
-            "{side} tree contains a symlinked Cargo.toml, Rust source, or lint configuration"
+            "{side} tree contains a symlinked directory, Cargo.toml, Rust source, or lint configuration"
         ),
     }
 }
@@ -882,6 +892,28 @@ struct CrateLayout {
     package_dirs: BTreeSet<String>,
 }
 
+impl CrateLayout {
+    /// Return the package root directory (relative to the audited repository
+    /// root, `""` for the root package) that owns `rel`: the longest
+    /// `package_dirs` entry that is a path-component prefix of `rel`.
+    fn manifest_dir_for(&self, rel: &str) -> String {
+        let stripped = rel.strip_prefix("./").unwrap_or(rel);
+        let mut best = "";
+        for dir in &self.package_dirs {
+            if dir.is_empty() {
+                continue;
+            }
+            if let Some(rest) = stripped.strip_prefix(dir.as_str())
+                && rest.starts_with('/')
+                && dir.len() > best.len()
+            {
+                best = dir.as_str();
+            }
+        }
+        best.to_string()
+    }
+}
+
 /// Fallback crate-root classification by layout for paths not captured by a
 /// manifest table: `lib.rs`/`main.rs`/`build.rs` at a package root or its
 /// `src/`, `src/bin/*.rs`, and direct package-level `tests/*.rs` /
@@ -1100,7 +1132,7 @@ fn prepass_source_origins(
                 }
             }
         }
-        if let Ok(includes) = extract_include_targets(&content) {
+        if let Ok(includes) = extract_include_targets(&content, &layout.manifest_dir_for(&rel)) {
             for include in includes {
                 if let Ok(target_rel) = resolve_include_target(&rel, &include) {
                     mark_explicit_target(root, &target_rel, &mut origins, &mut known, &mut queue);
@@ -1205,7 +1237,7 @@ fn collect_crate_lints(root: &Path) -> Result<BTreeSet<String>, String> {
                 }
             }
         }
-        for include in extract_include_targets(&content)? {
+        for include in extract_include_targets(&content, &layout.manifest_dir_for(&rel))? {
             let target_rel = resolve_include_target(&rel, &include)?;
             if let Some(target_content) = read_path_module_target(root, &target_rel)? {
                 contents.entry(target_rel.clone()).or_insert(target_content);
@@ -1359,6 +1391,18 @@ fn parse_module_string_literal(
 /// deterministic malformed-attribute error (protects the recursive meta
 /// parser from adversarial nesting).
 const MAX_CFG_ATTR_DEPTH: usize = 64;
+
+/// Maximum number of distinct inline-`mod` directory component alternatives
+/// tracked for one `#[path]` declaration. Each enclosing inline module may
+/// contribute several alternatives (for example a `cfg_attr` path override
+/// plus the default module name), and the Cartesian product across owners
+/// grows exponentially; exceeding this cap fails closed deterministically.
+const MAX_INLINE_PATH_ALTERNATIVES: usize = 64;
+
+/// Maximum nested inline-`mod` declaration depth whose paths are tracked.
+/// Deeper adversarial nesting fails closed instead of running the recursive
+/// module/path state machine unbounded.
+const MAX_INLINE_MODULE_DEPTH: usize = 16;
 
 /// Strip an optional Rust raw-identifier prefix `r#` before keyword matching
 /// when it is followed by an identifier-start scalar. `r#path`, `r#cfg`,
@@ -1623,6 +1667,7 @@ fn extract_path_module_targets(content: &str) -> Result<Vec<PathModuleTarget>, S
     struct BraceFrame {
         components: Vec<Vec<String>>,
         cfg_gated: bool,
+        module_depth: usize,
     }
     let bytes = content.as_bytes();
     let n = bytes.len();
@@ -1689,28 +1734,50 @@ fn extract_path_module_targets(content: &str) -> Result<Vec<PathModuleTarget>, S
         match byte {
             b'{' => {
                 let parent_cfg_gated = brace_stack.last().is_some_and(|frame| frame.cfg_gated);
+                let parent_module_depth = brace_stack.last().map_or(0, |frame| frame.module_depth);
                 let pending = pending_mod.take();
                 let pending_cfg = std::mem::replace(&mut pending_cfg_gated, false);
+                let is_inline_module = pending.is_some();
+                let module_depth = if is_inline_module {
+                    let next = parent_module_depth + 1;
+                    if next > MAX_INLINE_MODULE_DEPTH {
+                        return Err(format!(
+                            "inline module nesting depth exceeds {MAX_INLINE_MODULE_DEPTH}: {}",
+                            String::from_utf8_lossy(bytes)
+                        ));
+                    }
+                    next
+                } else {
+                    parent_module_depth
+                };
                 let (components, mod_cfg_gated) = match pending {
                     Some(pending) => {
                         let conditional_path =
                             pending.attr_paths.iter().any(|(_, wrapped)| *wrapped);
                         let mut alternatives: Vec<Vec<String>> = Vec::new();
-                        let mut push_alt = |alt: Vec<String>| {
-                            if !alternatives.contains(&alt) {
+                        let mut seen: BTreeSet<Vec<String>> = BTreeSet::new();
+                        let mut push_alt = |alt: Vec<String>| -> Result<(), String> {
+                            if seen.insert(alt.clone()) {
+                                if alternatives.len() >= MAX_INLINE_PATH_ALTERNATIVES {
+                                    return Err(format!(
+                                        "inline module path alternatives exceed {MAX_INLINE_PATH_ALTERNATIVES}: {}",
+                                        String::from_utf8_lossy(bytes)
+                                    ));
+                                }
                                 alternatives.push(alt);
                             }
+                            Ok(())
                         };
                         if pending.attr_paths.is_empty() {
-                            push_alt(mod_path_components(&pending.name));
+                            push_alt(mod_path_components(&pending.name))?;
                         } else {
                             // Both the `#[path]` override and the default module
                             // name are possible inline directory components (for
                             // example `cfg_attr(..., path = "decoy") mod a`).
                             for (override_path, _) in &pending.attr_paths {
-                                push_alt(inline_override_components(override_path));
+                                push_alt(inline_override_components(override_path))?;
                             }
-                            push_alt(mod_path_components(&pending.name));
+                            push_alt(mod_path_components(&pending.name))?;
                         }
                         if alternatives.is_empty() {
                             alternatives.push(Vec::new());
@@ -1722,6 +1789,7 @@ fn extract_path_module_targets(content: &str) -> Result<Vec<PathModuleTarget>, S
                 brace_stack.push(BraceFrame {
                     components,
                     cfg_gated: parent_cfg_gated || mod_cfg_gated,
+                    module_depth,
                 });
                 pending_paths.clear();
                 pending_cfg_gated = false;
@@ -1744,11 +1812,18 @@ fn extract_path_module_targets(content: &str) -> Result<Vec<PathModuleTarget>, S
                     let mut inline_alternatives: Vec<Vec<String>> = vec![Vec::new()];
                     for frame in &brace_stack {
                         let mut next: Vec<Vec<String>> = Vec::new();
+                        let mut seen: BTreeSet<Vec<String>> = BTreeSet::new();
                         for combo in &inline_alternatives {
                             for alt in &frame.components {
                                 let mut merged = combo.clone();
                                 merged.extend(alt.iter().cloned());
-                                if !next.contains(&merged) {
+                                if seen.insert(merged.clone()) {
+                                    if next.len() >= MAX_INLINE_PATH_ALTERNATIVES {
+                                        return Err(format!(
+                                            "inline module path alternatives exceed {MAX_INLINE_PATH_ALTERNATIVES}: {}",
+                                            String::from_utf8_lossy(bytes)
+                                        ));
+                                    }
                                     next.push(merged);
                                 }
                             }
@@ -1834,16 +1909,244 @@ fn stringify_include_tokens(bytes: &[u8]) -> Result<String, String> {
     String::from_utf8(out).map_err(|err| format!("include! stringify! is not valid UTF-8: {err}"))
 }
 
+/// A statically evaluated `include!` / `concat!` argument.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IncludeArgument {
+    text: String,
+    /// True when `text` is relative to the audited repository root (produced
+    /// by expanding `env!("CARGO_MANIFEST_DIR")`), rather than relative to the
+    /// declaring file's directory.
+    root_relative: bool,
+}
+
+/// Parse a possibly path-qualified macro invocation at `pos`:
+/// `(::)? (r#?ident ::)* ident ! <delimiter>`. Returns the normalized final
+/// identifier and the index of the opening delimiter. This accepts built-in
+/// spellings such as `::core::concat!`, `std::concat!`, `core::stringify!`,
+/// and `::std::env!`.
+fn parse_macro_invocation(bytes: &[u8], pos: usize) -> Option<(String, usize)> {
+    let n = bytes.len();
+    let mut cursor = skip_trivia(bytes, pos);
+    if cursor + 1 < n && bytes[cursor] == b':' && bytes[cursor + 1] == b':' {
+        cursor = skip_trivia(bytes, cursor + 2);
+    }
+    let mut last: String;
+    loop {
+        let segment_start = cursor;
+        let raw_ident = keyword_matches_at(bytes, cursor, b"r#")
+            && char_at(bytes, cursor + 2).is_some_and(|(ch, _)| is_rust_xid_start(ch));
+        if raw_ident {
+            cursor += 2;
+        }
+        let ident_start = cursor;
+        let mut first = true;
+        while let Some((ch, len)) = char_at(bytes, cursor) {
+            let ok = if first {
+                is_rust_xid_start(ch)
+            } else {
+                is_rust_xid_continue(ch)
+            };
+            if ok {
+                cursor += len;
+                first = false;
+            } else {
+                break;
+            }
+        }
+        if cursor == ident_start {
+            return None;
+        }
+        let segment = std::str::from_utf8(&bytes[segment_start..cursor]).ok()?;
+        last = segment.strip_prefix("r#").unwrap_or(segment).to_string();
+        cursor = skip_trivia(bytes, cursor);
+        if cursor + 1 < n && bytes[cursor] == b':' && bytes[cursor + 1] == b':' {
+            cursor = skip_trivia(bytes, cursor + 2);
+            continue;
+        }
+        break;
+    }
+    if bytes.get(cursor) != Some(&b'!') {
+        return None;
+    }
+    let delim_pos = skip_trivia(bytes, cursor + 1);
+    if matches!(bytes.get(delim_pos), Some(b'(' | b'[' | b'{')) {
+        Some((last, delim_pos))
+    } else {
+        None
+    }
+}
+
+fn is_rust_int_suffix(suffix: &str) -> bool {
+    matches!(
+        suffix,
+        "i8" | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+    )
+}
+
+fn strip_underscores(raw: &[u8]) -> String {
+    raw.iter()
+        .filter(|&&byte| byte != b'_')
+        .map(|&byte| byte as char)
+        .collect()
+}
+
+/// Parse a decimal, hex, octal, or binary integer / float literal the way
+/// rustc's `concat!` accepts it and render it as `concat!` does: integers are
+/// converted to their decimal value, floats keep their textual form minus
+/// underscores and any `f32`/`f64` suffix, and all type suffixes are removed.
+fn parse_concat_numeric_literal(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    let n = bytes.len();
+    let mut cursor = start;
+    let radix = if bytes.get(cursor) == Some(&b'0') {
+        match bytes.get(cursor + 1) {
+            Some(b'x') => Some(16u32),
+            Some(b'o') => Some(8u32),
+            Some(b'b') => Some(2u32),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some(radix) = radix {
+        cursor += 2;
+        let digits_start = cursor;
+        while cursor < n {
+            let byte = bytes[cursor];
+            let is_digit = match radix {
+                16 => byte.is_ascii_hexdigit(),
+                8 => (b'0'..=b'7').contains(&byte),
+                _ => byte == b'0' || byte == b'1',
+            };
+            if is_digit || byte == b'_' {
+                cursor += 1;
+            } else {
+                break;
+            }
+        }
+        let digits = strip_underscores(&bytes[digits_start..cursor]);
+        if digits.is_empty() {
+            return None;
+        }
+        let suffix_start = cursor;
+        while cursor < n && (bytes[cursor].is_ascii_alphanumeric() || bytes[cursor] == b'_') {
+            cursor += 1;
+        }
+        let suffix = std::str::from_utf8(&bytes[suffix_start..cursor]).ok()?;
+        if !suffix.is_empty() && !is_rust_int_suffix(suffix) {
+            return None;
+        }
+        let value = u128::from_str_radix(&digits, radix).ok()?;
+        return Some((value.to_string(), cursor));
+    }
+    let digits_start = cursor;
+    while cursor < n && (bytes[cursor].is_ascii_digit() || bytes[cursor] == b'_') {
+        cursor += 1;
+    }
+    let int_digits = strip_underscores(&bytes[digits_start..cursor]);
+    if int_digits.is_empty() {
+        return None;
+    }
+    let mut is_float = false;
+    if bytes.get(cursor) == Some(&b'.') && bytes.get(cursor + 1) != Some(&b'.') {
+        is_float = true;
+        cursor += 1;
+        while cursor < n && (bytes[cursor].is_ascii_digit() || bytes[cursor] == b'_') {
+            cursor += 1;
+        }
+    }
+    if matches!(bytes.get(cursor), Some(b'e' | b'E')) {
+        let mut exp_cursor = cursor + 1;
+        if matches!(bytes.get(exp_cursor), Some(b'+' | b'-')) {
+            exp_cursor += 1;
+        }
+        let exp_start = exp_cursor;
+        while exp_cursor < n && (bytes[exp_cursor].is_ascii_digit() || bytes[exp_cursor] == b'_') {
+            exp_cursor += 1;
+        }
+        if bytes[exp_start..exp_cursor].iter().any(u8::is_ascii_digit) {
+            is_float = true;
+            cursor = exp_cursor;
+        }
+    }
+    let number_end = cursor;
+    let suffix_start = cursor;
+    while cursor < n && (bytes[cursor].is_ascii_alphanumeric() || bytes[cursor] == b'_') {
+        cursor += 1;
+    }
+    let suffix = std::str::from_utf8(&bytes[suffix_start..cursor]).ok()?;
+    let mut float_literal = is_float;
+    if !suffix.is_empty() {
+        if suffix == "f32" || suffix == "f64" {
+            float_literal = true;
+        } else if is_float || !is_rust_int_suffix(suffix) {
+            return None;
+        }
+    }
+    if float_literal {
+        return Some((strip_underscores(&bytes[start..number_end]), cursor));
+    }
+    let value = int_digits.parse::<u128>().ok()?;
+    Some((value.to_string(), cursor))
+}
+
+/// Parse the non-string scalar literal forms accepted by rustc's `concat!`
+/// (bool, char, integer, signed integer, float) and return their concatenated
+/// string representation. Returns `None` for any other token.
+fn parse_concat_scalar_literal(bytes: &[u8], pos: usize) -> Option<(String, usize)> {
+    if bytes.get(pos) == Some(&b'\'') {
+        let end = skip_char_literal(bytes, pos)?;
+        let decoded = decode_rust_string_literal(&bytes[pos + 1..end - 1]).ok()?;
+        return Some((decoded, end));
+    }
+    let mut cursor = pos;
+    let mut negative = false;
+    if bytes.get(cursor) == Some(&b'-') {
+        negative = true;
+        cursor = skip_trivia(bytes, cursor + 1);
+    }
+    if !negative && is_ident_start_boundary(bytes, cursor) {
+        for keyword in [b"true".as_slice(), b"false".as_slice()] {
+            if keyword_matches_at(bytes, cursor, keyword)
+                && is_ident_end_boundary(bytes, cursor + keyword.len())
+            {
+                return Some((
+                    String::from_utf8_lossy(keyword).into_owned(),
+                    cursor + keyword.len(),
+                ));
+            }
+        }
+    }
+    let (text, end) = parse_concat_numeric_literal(bytes, cursor)?;
+    if negative {
+        Some((format!("-{text}"), end))
+    } else {
+        Some((text, end))
+    }
+}
+
 /// Evaluate one `include!` / `concat!` argument at `pos`: a string/raw-string
-/// literal, or a nested `concat!(...)` whose arguments recursively evaluate to
-/// string/raw-string literals. Returns `Ok(None)` when the argument is not
-/// statically resolvable (for example `env!("OUT_DIR")`), so the caller
-/// keeps ignoring opaque macro-generated includes.
+/// literal, any scalar literal `concat!` accepts (bool, char, integer, signed
+/// integer, float), a path-qualified or bare `concat!` / `stringify!` /
+/// `env!("CARGO_MANIFEST_DIR")` macro invocation. Returns `Ok(None)` when the
+/// argument is not statically resolvable (for example `env!("OUT_DIR")`), so
+/// the caller keeps ignoring opaque macro-generated includes.
+#[allow(clippy::too_many_lines)]
 fn evaluate_include_argument(
     bytes: &[u8],
     pos: usize,
     depth: usize,
-) -> Result<Option<(String, usize)>, String> {
+    manifest_dir: &str,
+) -> Result<Option<(IncludeArgument, usize)>, String> {
     if depth > MAX_CFG_ATTR_DEPTH {
         return Err(format!(
             "malformed include! concat! macro (nesting depth exceeds {MAX_CFG_ATTR_DEPTH}): {}",
@@ -1854,84 +2157,118 @@ fn evaluate_include_argument(
     let is_raw = bytes.get(pos) == Some(&b'r') && raw_string_span(bytes, pos).is_some();
     if is_ordinary || is_raw {
         let (decoded, end) = parse_module_string_literal(bytes, pos, "include!")?;
-        return Ok(Some((decoded, end)));
+        return Ok(Some((
+            IncludeArgument {
+                text: decoded,
+                root_relative: false,
+            },
+            end,
+        )));
     }
-    let ident_pos = skip_raw_ident_prefix(bytes, pos);
-    if keyword_matches_at(bytes, ident_pos, b"concat")
-        && is_ident_start_boundary(bytes, pos)
-        && is_ident_end_boundary(bytes, ident_pos + 6)
-    {
-        let after = skip_trivia(bytes, ident_pos + 6);
-        if bytes.get(after) == Some(&b'!') {
-            let delim_pos = skip_trivia(bytes, after + 1);
-            if let Some(&open) = bytes.get(delim_pos)
-                && matches!(open, b'(' | b'[' | b'{')
-            {
-                let close = match open {
-                    b'(' => b')',
-                    b'[' => b']',
-                    _ => b'}',
-                };
-                let Some(close_pos) = scan_balanced_delimiter(bytes, delim_pos, open, close) else {
-                    return Err(format!(
-                        "malformed include! concat! macro (unterminated delimiters): {}",
-                        String::from_utf8_lossy(bytes)
-                    ));
-                };
+    if let Some((name, delim_pos)) = parse_macro_invocation(bytes, pos) {
+        let open = bytes[delim_pos];
+        let close = match open {
+            b'(' => b')',
+            b'[' => b']',
+            _ => b'}',
+        };
+        let Some(close_pos) = scan_balanced_delimiter(bytes, delim_pos, open, close) else {
+            return Err(format!(
+                "malformed include! {name}! macro (unterminated delimiters): {}",
+                String::from_utf8_lossy(bytes)
+            ));
+        };
+        match name.as_str() {
+            "concat" => {
                 let mut combined = String::new();
+                let mut root_relative = false;
                 for item in split_meta_items(&bytes[delim_pos + 1..close_pos])? {
                     let item_pos = skip_trivia(item, 0);
                     if item_pos >= item.len() {
                         continue;
                     }
-                    let Some((part, end)) = evaluate_include_argument(item, item_pos, depth + 1)?
+                    let Some((part, end)) =
+                        evaluate_include_argument(item, item_pos, depth + 1, manifest_dir)?
                     else {
                         return Ok(None);
                     };
                     if skip_trivia(item, end) != item.len() {
                         return Ok(None);
                     }
-                    combined.push_str(&part);
+                    combined.push_str(&part.text);
+                    root_relative |= part.root_relative;
                 }
-                return Ok(Some((combined, close_pos + 1)));
+                return Ok(Some((
+                    IncludeArgument {
+                        text: combined,
+                        root_relative,
+                    },
+                    close_pos + 1,
+                )));
             }
+            "stringify" => {
+                let text = stringify_include_tokens(&bytes[delim_pos + 1..close_pos])?;
+                return Ok(Some((
+                    IncludeArgument {
+                        text,
+                        root_relative: false,
+                    },
+                    close_pos + 1,
+                )));
+            }
+            "env" => {
+                let items = split_meta_items(&bytes[delim_pos + 1..close_pos])?;
+                let Some(first) = items.first() else {
+                    return Ok(None);
+                };
+                let item_pos = skip_trivia(first, 0);
+                if item_pos >= first.len() {
+                    return Ok(None);
+                }
+                let Some((var_arg, end)) =
+                    evaluate_include_argument(first, item_pos, depth + 1, manifest_dir)?
+                else {
+                    return Ok(None);
+                };
+                if skip_trivia(first, end) != first.len() {
+                    return Ok(None);
+                }
+                if var_arg.text == "CARGO_MANIFEST_DIR" {
+                    return Ok(Some((
+                        IncludeArgument {
+                            text: manifest_dir.to_string(),
+                            root_relative: true,
+                        },
+                        close_pos + 1,
+                    )));
+                }
+                return Ok(None);
+            }
+            _ => return Ok(None),
         }
     }
-    if keyword_matches_at(bytes, ident_pos, b"stringify")
-        && is_ident_start_boundary(bytes, pos)
-        && is_ident_end_boundary(bytes, ident_pos + 9)
-    {
-        let after = skip_trivia(bytes, ident_pos + 9);
-        if bytes.get(after) == Some(&b'!') {
-            let delim_pos = skip_trivia(bytes, after + 1);
-            if let Some(&open) = bytes.get(delim_pos)
-                && matches!(open, b'(' | b'[' | b'{')
-            {
-                let close = match open {
-                    b'(' => b')',
-                    b'[' => b']',
-                    _ => b'}',
-                };
-                let Some(close_pos) = scan_balanced_delimiter(bytes, delim_pos, open, close) else {
-                    return Err(format!(
-                        "malformed include! stringify! macro (unterminated delimiters): {}",
-                        String::from_utf8_lossy(bytes)
-                    ));
-                };
-                let text = stringify_include_tokens(&bytes[delim_pos + 1..close_pos])?;
-                return Ok(Some((text, close_pos + 1)));
-            }
-        }
+    if let Some((text, end)) = parse_concat_scalar_literal(bytes, pos) {
+        return Ok(Some((
+            IncludeArgument {
+                text,
+                root_relative: false,
+            },
+            end,
+        )));
     }
     Ok(None)
 }
 
 /// Find every statically resolvable `include!("...")` target (including
-/// `include![...]` / `include!{...}`, raw string literals, and
-/// `include!(concat!("a/", "b.inc"))` compositions of literals). Comments and
-/// other literals are skipped by the shared lexer. Non-literal macro arguments
-/// (for example `include!(concat!(env!("OUT_DIR"), "/x.rs"))`) are ignored.
-fn extract_include_targets(content: &str) -> Result<Vec<String>, String> {
+/// `include![...]` / `include!{...}`, raw string literals, all scalar literal
+/// forms accepted by `concat!`, path-qualified built-in macros such as
+/// `::core::concat!` / `std::stringify!`, and `env!("CARGO_MANIFEST_DIR")`
+/// expansions). Comments and other literals are skipped by the shared lexer.
+/// Non-literal macro arguments (for example `env!("OUT_DIR")`) are ignored.
+fn extract_include_targets(
+    content: &str,
+    manifest_dir: &str,
+) -> Result<Vec<IncludeArgument>, String> {
     let bytes = content.as_bytes();
     let n = bytes.len();
     let mut targets = Vec::new();
@@ -1950,7 +2287,9 @@ fn extract_include_targets(content: &str) -> Result<Vec<String>, String> {
                 let delim_pos = skip_trivia(bytes, after + 1);
                 if matches!(bytes.get(delim_pos), Some(b'(' | b'[' | b'{')) {
                     let value_pos = skip_trivia(bytes, delim_pos + 1);
-                    if let Some((decoded, end)) = evaluate_include_argument(bytes, value_pos, 0)? {
+                    if let Some((decoded, end)) =
+                        evaluate_include_argument(bytes, value_pos, 0, manifest_dir)?
+                    {
                         targets.push(decoded);
                         pos = end;
                         continue;
@@ -2077,10 +2416,11 @@ fn resolve_path_attribute_targets(
 ) -> Result<Vec<String>, String> {
     let append_file_stem = origin == SourceOrigin::DefaultModResolution && !is_crate_root;
     let mut resolved: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
     for inline_modules in &target.inline_modules {
         let base = inline_path_base_components(declaring_rel, inline_modules, append_file_stem)?;
         let rel = resolve_module_target(declaring_rel, &target.path, base, "#[path]")?;
-        if !resolved.contains(&rel) {
+        if seen.insert(rel.clone()) {
             resolved.push(rel);
         }
     }
@@ -2089,9 +2429,15 @@ fn resolve_path_attribute_targets(
 
 /// Resolve a literal `include!` target relative to the declaring file's
 /// parent directory. Included content never adds a file-stem directory.
-fn resolve_include_target(declaring_rel: &str, target: &str) -> Result<String, String> {
+/// Targets anchored through `env!("CARGO_MANIFEST_DIR")` are already relative
+/// to the audited repository root and resolve from there instead.
+fn resolve_include_target(declaring_rel: &str, target: &IncludeArgument) -> Result<String, String> {
+    if target.root_relative {
+        let stripped = target.text.strip_prefix('/').unwrap_or(&target.text);
+        return resolve_module_target(declaring_rel, stripped, Vec::new(), "include!");
+    }
     let base = inline_path_base_components(declaring_rel, &[], false)?;
-    resolve_module_target(declaring_rel, target, base, "include!")
+    resolve_module_target(declaring_rel, &target.text, base, "include!")
 }
 
 /// Read a `#[path]` / `include!` module target safely: bounded regular file,
@@ -6177,5 +6523,182 @@ mod diff_audit_tests {
             "symlinked tests dir must not be traversed"
         );
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn audit97_include_qualified_macros_and_scalar_literals() {
+        let root = scratch("audit97-include-qualified");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "include!(::core::concat!(\"a.inc\"));\n\
+             include!(std::concat!(\"b.inc\"));\n\
+             include!(concat!(\"c\", core::stringify!(d), \".inc\"));\n\
+             include!(concat!(\"w\", 1, \".inc\"));\n",
+        )
+        .unwrap();
+        for (name, body) in [
+            ("a.inc", "#![allow(dead_code)]\n"),
+            ("b.inc", "#![allow(dead_code)]\n"),
+            ("cd.inc", "#![allow(dead_code)]\n"),
+            ("w1.inc", "#![allow(dead_code)]\n"),
+        ] {
+            fs::write(root.join("src").join(name), body).unwrap();
+        }
+        let lints = collect_crate_lints(&root).expect("qualified macros and scalar concat resolve");
+        for name in ["src/a.inc", "src/b.inc", "src/cd.inc", "src/w1.inc"] {
+            assert!(
+                lints.iter().any(|key| key.contains(name)),
+                "{name} must be audited: {lints:?}"
+            );
+        }
+
+        // rustc concat! scalar literal renderings.
+        for (expr, expected) in [
+            (
+                "concat!(\"w\", 1, -2, 1.5, true, 'x', \".inc\")",
+                "w1-21.5truex.inc",
+            ),
+            ("concat!(0x10, 0b101, 0o17, 1_000, 3u8)", "1651510003"),
+            ("concat!(1_0.50f32, -0, '\\u{41}')", "10.50-0A"),
+            (
+                "::core::concat!(r#\"raw\"#, std::stringify!(tok))",
+                "rawtok",
+            ),
+        ] {
+            let bytes = expr.as_bytes();
+            let pos = skip_trivia(bytes, 0);
+            let (value, end) = evaluate_include_argument(bytes, pos, 0, "")
+                .unwrap()
+                .unwrap();
+            assert_eq!(value.text, expected, "expr: {expr}");
+            assert_eq!(skip_trivia(bytes, end), bytes.len(), "expr: {expr}");
+        }
+    }
+
+    #[test]
+    fn audit97_include_env_cargo_manifest_dir_resolves_package_root() {
+        let root = scratch("audit97-manifest-dir");
+        write_cargo_toml(&root, "[workspace]\nmembers = [\"crates/foo\"]\n");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/w.inc\"));\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/w.inc"),
+            "#![allow(root_manifest_dir_lint)]\n",
+        )
+        .unwrap();
+
+        write_cargo_toml(
+            &root.join("crates/foo"),
+            "[package]\nname = \"foo\"\nversion = \"0.1.0\"\n",
+        );
+        fs::create_dir_all(root.join("crates/foo/src")).unwrap();
+        fs::write(
+            root.join("crates/foo/src/lib.rs"),
+            "include!(concat!(::std::env!(\"CARGO_MANIFEST_DIR\"), \"/src/n.inc\"));\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/foo/src/n.inc"),
+            "#![allow(nested_manifest_dir_lint)]\n",
+        )
+        .unwrap();
+
+        let lints = collect_crate_lints(&root).expect("CARGO_MANIFEST_DIR include targets resolve");
+        assert!(
+            lints
+                .iter()
+                .any(|key| key.contains("src/w.inc") && key.contains("root_manifest_dir_lint")),
+            "root package manifest dir include must be audited: {lints:?}"
+        );
+        assert!(
+            lints.iter().any(|key| key.contains("crates/foo/src/n.inc")
+                && key.contains("nested_manifest_dir_lint")),
+            "nested package manifest dir include must be audited: {lints:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit97_symlinked_directory_in_watched_tree_is_rejected() {
+        let root = scratch("audit97-symlink-dir");
+        let base = root.join("base");
+        let cand = root.join("cand");
+        for side in [base.as_path(), cand.as_path()] {
+            fs::create_dir_all(side.join("src")).unwrap();
+            fs::write(side.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        }
+        fs::create_dir_all(cand.join("real_src")).unwrap();
+        fs::write(
+            cand.join("real_src/lib.rs"),
+            "#[cfg_attr(all(), path = \"hidden.inc\")]\nmod m;\n",
+        )
+        .unwrap();
+        fs::write(cand.join("real_src/hidden.inc"), "#![allow(dead_code)]\n").unwrap();
+        // Replace the real `src` directory with a symlink to the real tree.
+        fs::remove_dir_all(cand.join("src")).unwrap();
+        std::os::unix::fs::symlink("real_src", cand.join("src")).unwrap();
+
+        let input = lint_input(Some(&base), Some(&cand));
+        let rej = expect_lint_rejection(&input, "directory symlink in watched tree must reject");
+        assert!(rej.reason.contains("symlink"), "reason: {}", rej.reason);
+        assert!(
+            rej.stdout_lines[0].contains("./src"),
+            "stdout should name the symlinked directory: {:?}",
+            rej.stdout_lines
+        );
+    }
+
+    #[test]
+    fn audit97_inline_module_depth_and_alternatives_caps_fail_closed_fast() {
+        // Exponential alternative product: 7 nested inline modules each with
+        // a cfg_attr path override would be 2^7 = 128 > 64 alternatives.
+        let mut branching = String::new();
+        for _ in 0..7 {
+            branching.push_str("#[cfg_attr(all(), path = \"alt\")]\nmod a {\n");
+        }
+        branching.push_str("#[path = \"x.inc\"]\nmod t;\n");
+        for _ in 0..7 {
+            branching.push_str("}\n");
+        }
+        let root = scratch("audit97-inline-alts-cap");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), &branching).unwrap();
+        let started = std::time::Instant::now();
+        let err = collect_crate_lints(&root).expect_err("alternative cap must fail closed");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(100),
+            "capped rejection must finish fast, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            err.contains("inline module path alternatives"),
+            "err: {err}"
+        );
+
+        // Deep plain inline-module nesting: no alternative explosion, depth cap.
+        let mut deep = String::new();
+        for _ in 0..20 {
+            deep.push_str("mod a {\n");
+        }
+        deep.push_str("#[path = \"x.inc\"]\nmod t;\n");
+        for _ in 0..20 {
+            deep.push_str("}\n");
+        }
+        let deep_root = scratch("audit97-inline-depth-cap");
+        fs::create_dir_all(deep_root.join("src")).unwrap();
+        fs::write(deep_root.join("src/lib.rs"), &deep).unwrap();
+        let started = std::time::Instant::now();
+        let err = collect_crate_lints(&deep_root).expect_err("depth cap must fail closed");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(100),
+            "depth-capped rejection must finish fast, took {:?}",
+            started.elapsed()
+        );
+        assert!(err.contains("inline module nesting depth"), "err: {err}");
     }
 }

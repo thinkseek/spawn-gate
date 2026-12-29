@@ -1059,6 +1059,11 @@ struct CredentialEnvRoots {
     /// `RCLONE_CONFIG`, `AWS_SHARED_CREDENTIALS_FILE`, or the colon-separated
     /// `KUBECONFIG` list), paired with the variable name used in diagnostics.
     env_credential_paths: Vec<(&'static str, Vec<PathBuf>)>,
+    /// Lexical and canonicalized spellings of a custom `CARGO_HOME` override.
+    /// Unlike the blanket single-path overrides, Cargo keeps its approved
+    /// `registry`/`bin` carve-outs while `config.toml` and `credentials*` (and
+    /// any other direct child) stay denied.
+    cargo_home_roots: Vec<PathBuf>,
     /// Lexical and canonicalized spellings of every known credential child
     /// directory under `XDG_CONFIG_HOME` / `~/.config` (`gh`, `gcloud`, `hub`,
     /// `rclone`, `pip`, `doctl`, `heroku`), paired with the denied label.
@@ -1114,12 +1119,16 @@ const CREDENTIAL_ENV_PATH_VARS: &[&str] = &[
     "PIP_CONFIG_FILE",
     "AWS_SHARED_CREDENTIALS_FILE",
     "AWS_CONFIG_FILE",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
     "DOCKER_CONFIG",
     "BOTO_CONFIG",
     "GOOGLE_APPLICATION_CREDENTIALS",
     "GNUPGHOME",
     "NETRC",
     "NPM_CONFIG_USERCONFIG",
+    "PGPASSFILE",
+    "GIT_CONFIG_GLOBAL",
+    "SSH_AUTH_SOCK",
 ];
 
 fn lexical_normalize_absolute(path: &Path) -> Option<PathBuf> {
@@ -1150,6 +1159,46 @@ fn lexical_normalize_absolute(path: &Path) -> Option<PathBuf> {
         normalized.push(Path::new("/"));
     }
     Some(normalized)
+}
+
+/// Resolve the current process UID's home directory from `/proc/self/status`
+/// and `/etc/passwd` without any `unsafe` code. Used as a fail-closed fallback
+/// when `include_process_home` is active but `$HOME` is unset or empty (for
+/// example `env -i`), so default home credential roots (`~/.ssh`, `~/.aws`,
+/// `~/.config/gh`, ...) are still denied. Returns `None` when the lookup is
+/// unavailable, malformed, or yields a non-absolute home path.
+fn current_uid_home_dir() -> Option<PathBuf> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let uid = status.lines().find_map(|line| {
+        let rest = line.strip_prefix("Uid:")?;
+        rest.split_whitespace().next()?.parse::<u32>().ok()
+    })?;
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    for line in passwd.lines() {
+        let mut fields = line.split(':');
+        let Some(_name) = fields.next() else {
+            continue;
+        };
+        let Some(_password) = fields.next() else {
+            continue;
+        };
+        let Some(uid_field) = fields.next() else {
+            continue;
+        };
+        let Some(_gid) = fields.next() else {
+            continue;
+        };
+        let Some(_gecos) = fields.next() else {
+            continue;
+        };
+        let Some(home) = fields.next() else {
+            continue;
+        };
+        if uid_field.parse::<u32>().ok() == Some(uid) && !home.is_empty() {
+            return lexical_normalize_absolute(Path::new(home));
+        }
+    }
+    None
 }
 
 fn push_spelling(out: &mut Vec<PathBuf>, path: &Path) {
@@ -1304,6 +1353,7 @@ impl CredentialEnvRoots {
             cloudsdk_config: env_paths("CLOUDSDK_CONFIG"),
             azure_config_dir: env_paths("AZURE_CONFIG_DIR"),
             env_credential_paths: Vec::new(),
+            cargo_home_roots: env_paths("CARGO_HOME"),
             config_credential_roots: Vec::new(),
             default_config_home: Vec::new(),
             default_home_roots: Vec::new(),
@@ -1330,15 +1380,14 @@ impl CredentialEnvRoots {
             &mut roots.config_credential_roots,
         );
         let effective_home = if let Some(home) = home {
-            lexical_normalize_absolute(home).or_else(|| Some(home.to_path_buf()))
+            // A relative explicit home is never usable: falling back to it
+            // would create relative credential roots that match nothing.
+            lexical_normalize_absolute(home)
         } else if include_process_home {
             env_get("HOME")
                 .filter(|raw| !raw.is_empty())
-                .and_then(|raw| {
-                    env_root_spellings_from(Some(raw.as_os_str()), cwd)
-                        .into_iter()
-                        .next()
-                })
+                .and_then(|raw| lexical_normalize_absolute(Path::new(raw.as_os_str())))
+                .or_else(current_uid_home_dir)
         } else {
             None
         };
@@ -1351,11 +1400,16 @@ impl CredentialEnvRoots {
         roots
     }
 
-    fn hit(&self, path: &Path) -> Option<&'static str> {
+    fn hit(&self, path: &Path, allow_cargo_registry: bool) -> Option<&'static str> {
         fn at_or_under(roots: &[PathBuf], path: &Path) -> bool {
             roots
                 .iter()
                 .any(|root| path == root || path.starts_with(root))
+        }
+        if let Some(label) =
+            cargo_home_credential_hit(&self.cargo_home_roots, path, allow_cargo_registry)
+        {
+            return Some(label);
         }
         if at_or_under(&self.gh_config_dir, path) {
             return Some("GH_CONFIG_DIR");
@@ -1453,12 +1507,41 @@ fn secret_entry_component_label(name: &str) -> Option<&'static str> {
     None
 }
 
+/// Apply the `.cargo`-equivalent state machine to a custom `CARGO_HOME`
+/// override: the root itself and every direct child other than `registry` /
+/// `bin` (notably `config.toml`, `config`, `credentials`, `credentials.toml`)
+/// are denied; the approved `registry` / `bin` subtrees pass through to the
+/// ordinary component-name scan so secret leaf names are still caught.
+fn cargo_home_credential_hit(
+    roots: &[PathBuf],
+    path: &Path,
+    allow_cargo_registry: bool,
+) -> Option<&'static str> {
+    for root in roots {
+        if path == root {
+            return Some("CARGO_HOME");
+        }
+        let Ok(relative) = path.strip_prefix(root) else {
+            continue;
+        };
+        let Some(std::path::Component::Normal(first)) = relative.components().next() else {
+            continue;
+        };
+        let first = first.to_string_lossy();
+        if allow_cargo_registry && (first == "registry" || first == "bin") {
+            continue;
+        }
+        return Some("CARGO_HOME/<non-registry>");
+    }
+    None
+}
+
 fn secret_entry_hit_with_roots(
     path: &Path,
     allow_cargo_registry: bool,
     env_roots: &CredentialEnvRoots,
 ) -> Option<&'static str> {
-    if let Some(hit) = env_roots.hit(path) {
+    if let Some(hit) = env_roots.hit(path, allow_cargo_registry) {
         return Some(hit);
     }
     let mut cargo: Option<CargoScan> = None;
@@ -1528,8 +1611,10 @@ pub(crate) fn gate_credential_name_hit(
 }
 
 /// Build the credential environment roots for an explicit validated host home
-/// (never reading the process `$HOME` when a caller supplied one; `None`
-/// consults only environment-selected credential overrides).
+/// (never reading the process `$HOME` when a caller supplied one); `None`
+/// consults environment-selected credential overrides and falls back to the
+/// process `$HOME` — or, when `$HOME` is unset or empty, the current UID's
+/// passwd home directory — so default home credential roots stay denied.
 fn credential_env_roots_for_home(host_home: Option<&Path>) -> CredentialEnvRoots {
     match host_home {
         Some(home) => CredentialEnvRoots::from_env_for_home(home),
@@ -3435,5 +3520,227 @@ mod audit81_credential_tests {
             Some(".local/share/keyrings"),
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod audit97_profile_tests {
+    use std::ffi::OsString;
+    use std::path::Path;
+
+    use super::{CredentialEnvRoots, current_uid_home_dir, secret_entry_hit_with_roots};
+
+    #[test]
+    fn audit97_added_credential_env_path_vars_are_denied() {
+        let lookup = |name: &str| -> Option<OsString> {
+            match name {
+                "PGPASSFILE" => Some(OsString::from("/srv/pgpass")),
+                "GIT_CONFIG_GLOBAL" => Some(OsString::from("/srv/gitconfig")),
+                "SSH_AUTH_SOCK" => Some(OsString::from("/srv/ssh-agent/sock")),
+                "AWS_WEB_IDENTITY_TOKEN_FILE" => Some(OsString::from("/srv/aws-web/token")),
+                _ => None,
+            }
+        };
+        let roots = CredentialEnvRoots::from_env_lookup(
+            Some(Path::new("/home/owner")),
+            false,
+            &lookup,
+            Path::new("/"),
+        );
+        for (path, expected) in [
+            ("/srv/pgpass", "PGPASSFILE"),
+            ("/srv/gitconfig", "GIT_CONFIG_GLOBAL"),
+            ("/srv/ssh-agent/sock", "SSH_AUTH_SOCK"),
+            ("/srv/aws-web/token", "AWS_WEB_IDENTITY_TOKEN_FILE"),
+        ] {
+            assert_eq!(
+                secret_entry_hit_with_roots(Path::new(path), false, &roots),
+                Some(expected),
+                "path {path} must be denied as {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn audit97_custom_cargo_home_keeps_registry_bin_carve_out_but_denies_config_and_credentials() {
+        let lookup = |name: &str| -> Option<OsString> {
+            if name == "CARGO_HOME" {
+                Some(OsString::from("/custom/cargo-home"))
+            } else {
+                None
+            }
+        };
+        let roots = CredentialEnvRoots::from_env_lookup(
+            Some(Path::new("/home/owner")),
+            false,
+            &lookup,
+            Path::new("/"),
+        );
+        for denied in [
+            "/custom/cargo-home",
+            "/custom/cargo-home/config.toml",
+            "/custom/cargo-home/config",
+            "/custom/cargo-home/credentials",
+            "/custom/cargo-home/credentials.toml",
+            "/custom/cargo-home/env",
+        ] {
+            assert!(
+                secret_entry_hit_with_roots(Path::new(denied), true, &roots).is_some(),
+                "custom CARGO_HOME path {denied} must be denied"
+            );
+        }
+        assert_eq!(
+            secret_entry_hit_with_roots(
+                Path::new("/custom/cargo-home/registry/cache/crate"),
+                true,
+                &roots
+            ),
+            None,
+            "approved registry cache under custom CARGO_HOME must stay allowed"
+        );
+        assert_eq!(
+            secret_entry_hit_with_roots(Path::new("/custom/cargo-home/bin/cargo"), true, &roots),
+            None,
+            "approved bin shim under custom CARGO_HOME must stay allowed"
+        );
+        assert_eq!(
+            secret_entry_hit_with_roots(
+                Path::new("/custom/cargo-home/registry/cache/credentials"),
+                true,
+                &roots
+            ),
+            Some("credentials"),
+            "secret leaf under the registry carve-out must still be denied"
+        );
+        assert!(
+            secret_entry_hit_with_roots(
+                Path::new("/custom/cargo-home/registry/cache/crate"),
+                false,
+                &roots
+            )
+            .is_some(),
+            "strict writable policy must deny the registry carve-out under custom CARGO_HOME"
+        );
+        assert_eq!(
+            secret_entry_hit_with_roots(Path::new("/srv/unrelated/file"), false, &roots),
+            None
+        );
+    }
+
+    #[test]
+    fn audit97_relative_home_never_produces_relative_roots() {
+        let explicit = CredentialEnvRoots::from_env_lookup(
+            Some(Path::new("relative/home")),
+            false,
+            &|_| None,
+            Path::new("/work"),
+        );
+        assert!(
+            explicit.default_home_roots.is_empty(),
+            "relative explicit home must not create credential roots: {:?}",
+            explicit.default_home_roots
+        );
+        assert!(explicit.default_config_home.is_empty());
+
+        let rel_lookup = |name: &str| -> Option<OsString> {
+            if name == "HOME" {
+                Some(OsString::from("relative-home"))
+            } else {
+                None
+            }
+        };
+        let process_relative =
+            CredentialEnvRoots::from_env_lookup(None, true, &rel_lookup, Path::new("/work"));
+        assert!(
+            process_relative
+                .default_home_roots
+                .iter()
+                .all(|(path, _)| path.is_absolute()),
+            "relative process HOME must not create relative roots: {:?}",
+            process_relative.default_home_roots
+        );
+        assert!(
+            !process_relative.default_home_roots.iter().any(|(path, _)| {
+                path.starts_with(Path::new("/work"))
+                    || path.to_string_lossy().contains("relative-home")
+            }),
+            "relative process HOME must not be joined to cwd: {:?}",
+            process_relative.default_home_roots
+        );
+    }
+
+    #[test]
+    fn audit97_empty_or_unset_home_falls_back_to_uid_passwd_home() {
+        let uid_home = current_uid_home_dir();
+        for label in ["empty", "unset"] {
+            let lookup = |name: &str| -> Option<OsString> {
+                if label == "empty" && name == "HOME" {
+                    Some(OsString::from(""))
+                } else {
+                    None
+                }
+            };
+            let roots =
+                CredentialEnvRoots::from_env_lookup(None, true, &lookup, Path::new("/work"));
+            match &uid_home {
+                Some(uid_home) => {
+                    assert!(
+                        roots
+                            .default_home_roots
+                            .iter()
+                            .any(|(path, _)| *path == uid_home.join(".ssh")),
+                        "uid passwd home .ssh root missing for HOME={label}: {:?}",
+                        roots.default_home_roots
+                    );
+                    assert!(
+                        roots
+                            .default_home_roots
+                            .iter()
+                            .any(|(path, _)| *path == uid_home.join(".aws")),
+                        "uid passwd home .aws root missing: {:?}",
+                        roots.default_home_roots
+                    );
+                    assert!(
+                        roots
+                            .default_config_home
+                            .contains(&uid_home.join(".config")),
+                        "uid passwd home .config root missing"
+                    );
+                    assert!(
+                        roots
+                            .config_credential_roots
+                            .iter()
+                            .any(|(path, label)| *path == uid_home.join(".config/gh")
+                                && *label == ".config/gh"),
+                        "uid passwd home .config/gh root missing: {:?}",
+                        roots.config_credential_roots
+                    );
+                    assert_eq!(
+                        secret_entry_hit_with_roots(
+                            &uid_home.join(".config/gh/hosts.yml"),
+                            false,
+                            &roots
+                        ),
+                        Some(".config/gh")
+                    );
+                    assert_eq!(
+                        secret_entry_hit_with_roots(&uid_home.join(".ssh/id_rsa"), false, &roots),
+                        Some(".ssh")
+                    );
+                }
+                None => assert!(roots.default_home_roots.is_empty()),
+            }
+        }
+        if let Some(uid_home) = uid_home {
+            assert!(
+                uid_home.is_absolute(),
+                "resolved UID home must be absolute: {}",
+                uid_home.display()
+            );
+            assert!(
+                uid_home.as_path() != Path::new("/"),
+                "resolved UID home must not be /"
+            );
+        }
     }
 }
