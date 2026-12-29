@@ -64,6 +64,19 @@ pub fn extract_file_root_std_bindings(
     module_path: &[String],
     external_module_bindings: &BTreeMap<String, BTreeMap<String, BTreeSet<Vec<String>>>>,
 ) -> BTreeMap<String, BTreeSet<Vec<String>>> {
+    extract_file_root_std_bindings_checked(parsed, module_path, external_module_bindings).0
+}
+
+/// Same as [`extract_file_root_std_bindings`] but also returns deferred
+/// resolution diagnostics (Audit 158 P2-9) so cross-file `audit-core` can fail
+/// closed instead of silently dropping a non-convergent alias expansion.
+#[doc(hidden)]
+#[allow(clippy::type_complexity)]
+pub fn extract_file_root_std_bindings_checked(
+    parsed: &syn::File,
+    module_path: &[String],
+    external_module_bindings: &BTreeMap<String, BTreeMap<String, BTreeSet<Vec<String>>>>,
+) -> (BTreeMap<String, BTreeSet<Vec<String>>>, Vec<Diagnostic>) {
     let mut visitor = PurityVisitor::new("", module_path, external_module_bindings);
     let uses: Vec<&ItemUse> = parsed
         .items
@@ -83,7 +96,9 @@ pub fn extract_file_root_std_bindings(
     }
     visitor.precollect_inline_modules(&items);
     visitor.prescan_scope(&uses, &items);
-    visitor
+    visitor.flush_deferred_diagnostics();
+    let diagnostics = std::mem::take(&mut visitor.diagnostics);
+    let bindings = visitor
         .aliases
         .into_iter()
         .filter_map(|(name, prefixes)| {
@@ -93,7 +108,8 @@ pub fn extract_file_root_std_bindings(
                 .collect();
             (!std_only.is_empty()).then_some((name, std_only))
         })
-        .collect()
+        .collect();
+    (bindings, diagnostics)
 }
 
 /// The canonical host-boundary token class pinned by [`CORE_PURITY_BASELINE`].
@@ -554,6 +570,10 @@ struct PurityVisitor<'a> {
     type_param_bounds: BTreeMap<String, Vec<String>>,
     /// Supertraits of traits declared in scope (`trait Sub: Clock {}`).
     trait_supertraits: BTreeMap<String, Vec<String>>,
+    /// Deferred diagnostic for a non-convergent `expand_module_exports_for_path`
+    /// fixed point (Audit 158 P2-9), flushed into `diagnostics` at the end of
+    /// file traversal or cross-file binding extraction.
+    deferred_module_expansion_diag: std::cell::RefCell<Option<String>>,
 }
 
 impl<'a> PurityVisitor<'a> {
@@ -592,6 +612,7 @@ impl<'a> PurityVisitor<'a> {
             deref_type_targets: BTreeMap::new(),
             type_param_bounds: BTreeMap::new(),
             trait_supertraits: BTreeMap::new(),
+            deferred_module_expansion_diag: std::cell::RefCell::new(None),
         }
     }
 
@@ -645,6 +666,7 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
         }
         self.prescan_clock_fns(&items);
         visit::visit_file(self, node);
+        self.flush_deferred_diagnostics();
     }
 
     fn visit_item_mod(&mut self, node: &'ast ItemMod) {
@@ -2807,32 +2829,73 @@ impl PurityVisitor<'_> {
     /// Expand a canonical candidate path when its prefix names a module with a
     /// recorded export or (for the current module and its ancestors via
     /// `crate::` / `self::` / `super::`) a private `use` / `extern crate` /
-    /// `type` binding (Audit 135 P1-3). Iterates up to 8 hops for chained
-    /// module aliases (`crate::m_alias::s::fs`).
+    /// `type` binding (Audit 135 P1-3). The hop cap scales with the number of
+    /// known modules (minimum 32, Audit 158 P2-9) and a non-convergent frontier
+    /// records a deferred purity diagnostic instead of silently returning an
+    /// unresolved path.
     fn expand_module_exports_for_path(&self, candidate: &[String]) -> Vec<Vec<String>> {
+        let module_count = self
+            .module_exports
+            .len()
+            .saturating_add(self.module_bindings.len())
+            .saturating_add(self.module_path.len());
+        let max_hops = module_count.saturating_add(2).max(32);
         let mut frontier: Vec<Vec<String>> = vec![candidate.to_vec()];
         let mut seen: BTreeSet<Vec<String>> = BTreeSet::from([candidate.to_vec()]);
-        for _ in 0..8 {
-            let mut changed = false;
+        let mut converged = false;
+        for _ in 0..max_hops {
             let mut next_frontier = Vec::new();
-            for item in frontier {
-                if let Some(expanded) = self.expand_module_once(&item) {
-                    changed = true;
+            for item in &frontier {
+                if let Some(expanded) = self.expand_module_once(item) {
                     for path in expanded {
                         if seen.insert(path.clone()) || !next_frontier.contains(&path) {
                             next_frontier.push(path);
                         }
                     }
-                } else if !next_frontier.contains(&item) {
-                    next_frontier.push(item);
+                } else if !next_frontier.contains(item) {
+                    next_frontier.push(item.clone());
                 }
             }
+            let stable = {
+                let mut current: Vec<&Vec<String>> = frontier.iter().collect();
+                let mut next: Vec<&Vec<String>> = next_frontier.iter().collect();
+                current.sort();
+                next.sort();
+                current.dedup();
+                next.dedup();
+                current == next
+            };
             frontier = next_frontier;
-            if !changed {
+            if stable {
+                converged = true;
                 break;
             }
         }
+        if !converged {
+            let mut slot = self.deferred_module_expansion_diag.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(format!(
+                    "disallowed host IO/clock module alias expansion did not converge within \
+                     {max_hops} hops in pure core module"
+                ));
+            }
+        }
         frontier
+    }
+
+    /// Flush any deferred module-expansion non-convergence diagnostic into
+    /// `diagnostics` (Audit 158 P2-9).
+    fn flush_deferred_diagnostics(&mut self) {
+        if let Some(message) = self.deferred_module_expansion_diag.borrow_mut().take() {
+            self.diagnostics.push(Diagnostic::new(
+                self.path,
+                0,
+                0,
+                Severity::Error,
+                CheckKind::ImpureCoreIo,
+                message,
+            ));
+        }
     }
 
     fn expand_module_once(&self, candidate: &[String]) -> Option<Vec<Vec<String>>> {
@@ -3391,6 +3454,55 @@ impl PurityVisitor<'_> {
                 )
             }
             Expr::Try(try_expr) => self.expr_type_name(&try_expr.expr),
+            Expr::If(if_expr) => {
+                if let Some(clock) = self.block_value_clock(&if_expr.then_branch) {
+                    return Some(clock.to_string());
+                }
+                if let Some((_, else_expr)) = &if_expr.else_branch
+                    && let Some(clock) = self.receiver_clock_type(else_expr)
+                {
+                    return Some(clock.to_string());
+                }
+                self.block_type_name(&if_expr.then_branch).or_else(|| {
+                    if_expr
+                        .else_branch
+                        .as_ref()
+                        .and_then(|(_, else_expr)| self.branch_type_name(else_expr))
+                })
+            }
+            Expr::Match(match_expr) => {
+                if let Some(clock) = match_expr
+                    .arms
+                    .iter()
+                    .find_map(|arm| self.receiver_clock_type(&arm.body))
+                {
+                    return Some(clock.to_string());
+                }
+                match_expr
+                    .arms
+                    .iter()
+                    .find_map(|arm| self.expr_type_name(&arm.body))
+            }
+            Expr::Block(block_expr) => self.block_type_name(&block_expr.block),
+            Expr::Index(index_expr) => {
+                if let Some(clock) = self
+                    .receiver_clock_type(&index_expr.expr)
+                    .or_else(|| self.element_clock(&index_expr.expr))
+                    .or_else(|| self.receiver_clock_type(&index_expr.index))
+                {
+                    return Some(clock.to_string());
+                }
+                self.branch_type_name(&index_expr.expr)
+                    .or_else(|| self.element_type_name(&index_expr.expr))
+                    .or_else(|| self.branch_type_name(&index_expr.index))
+            }
+            Expr::Await(await_expr) => self.branch_type_name(&await_expr.base),
+            Expr::Loop(loop_expr) => {
+                if let Some(clock) = self.block_break_clock(&loop_expr.body) {
+                    return Some(clock.to_string());
+                }
+                self.block_break_type_name(&loop_expr.body)
+            }
             Expr::Struct(expr_struct) => expr_struct.path.segments.last().map(|segment| {
                 let name = ident_name(&segment.ident);
                 if name == "Self" {
@@ -3436,6 +3548,9 @@ impl PurityVisitor<'_> {
                 }
                 if path.path.segments.len() == 1 {
                     let name = last;
+                    if matches!(name.as_str(), "Some" | "Ok") {
+                        return call.args.first().and_then(|arg| self.branch_type_name(arg));
+                    }
                     if self.clock_fields.contains_key(&name)
                         || self.known_structs.contains(&name)
                         || self.deref_clock_targets.contains_key(&name)
@@ -3474,11 +3589,59 @@ impl PurityVisitor<'_> {
             }
             Expr::MethodCall(method_call) => {
                 let method = ident_name(&method_call.method);
+                // Audit 158 P1-6: Option/Result adapter methods preserve the
+                // wrapped clock/type name (or supply it from a fallback).
                 if matches!(
                     method.as_str(),
-                    "unwrap" | "expect" | "unwrap_err" | "expect_err"
+                    "unwrap"
+                        | "expect"
+                        | "unwrap_err"
+                        | "expect_err"
+                        | "unwrap_or_default"
+                        | "as_ref"
+                        | "as_mut"
+                        | "cloned"
+                        | "copied"
+                        | "ok"
+                        | "err"
                 ) {
-                    return self.expr_type_name(&method_call.receiver);
+                    return self.branch_type_name(&method_call.receiver);
+                }
+                if matches!(method.as_str(), "unwrap_or" | "or" | "ok_or") {
+                    if let Some(clock) =
+                        self.receiver_clock_type(&method_call.receiver).or_else(|| {
+                            method_call
+                                .args
+                                .first()
+                                .and_then(|arg| self.receiver_clock_type(arg))
+                        })
+                    {
+                        return Some(clock.to_string());
+                    }
+                    return self.expr_type_name(&method_call.receiver).or_else(|| {
+                        method_call
+                            .args
+                            .first()
+                            .and_then(|arg| self.branch_type_name(arg))
+                    });
+                }
+                if matches!(method.as_str(), "unwrap_or_else" | "or_else" | "ok_or_else") {
+                    if let Some(clock) =
+                        self.receiver_clock_type(&method_call.receiver).or_else(|| {
+                            method_call
+                                .args
+                                .first()
+                                .and_then(|arg| self.closure_body_clock(arg))
+                        })
+                    {
+                        return Some(clock.to_string());
+                    }
+                    return self.expr_type_name(&method_call.receiver).or_else(|| {
+                        method_call
+                            .args
+                            .first()
+                            .and_then(|arg| self.closure_body_type_name(arg))
+                    });
                 }
                 let initial = self.expr_type_names(&method_call.receiver);
                 if initial.is_empty() {
@@ -3566,6 +3729,23 @@ impl PurityVisitor<'_> {
                 self.receiver_clock_type(&field.base)
             }
             Expr::Try(try_expr) => self.receiver_clock_type(&try_expr.expr),
+            Expr::If(if_expr) => self.block_value_clock(&if_expr.then_branch).or_else(|| {
+                if_expr
+                    .else_branch
+                    .as_ref()
+                    .and_then(|(_, else_expr)| self.receiver_clock_type(else_expr))
+            }),
+            Expr::Match(match_expr) => match_expr
+                .arms
+                .iter()
+                .find_map(|arm| self.receiver_clock_type(&arm.body)),
+            Expr::Block(block_expr) => self.block_value_clock(&block_expr.block),
+            Expr::Index(index_expr) => self
+                .receiver_clock_type(&index_expr.expr)
+                .or_else(|| self.element_clock(&index_expr.expr))
+                .or_else(|| self.receiver_clock_type(&index_expr.index)),
+            Expr::Await(await_expr) => self.receiver_clock_type(&await_expr.base),
+            Expr::Loop(loop_expr) => self.block_break_clock(&loop_expr.body),
             Expr::Call(call) => match &*call.func {
                 Expr::Path(path) => {
                     if let Some(clock) = self.expr_path_clock(path) {
@@ -3631,6 +3811,15 @@ impl PurityVisitor<'_> {
                     {
                         return Some(*clock);
                     }
+                    if path.qself.is_none()
+                        && path.path.segments.len() == 1
+                        && let Some(last) = &last
+                        && matches!(last.as_str(), "Some" | "Ok")
+                        && let Some(arg) = call.args.first()
+                        && let Some(clock) = self.receiver_clock_type(arg)
+                    {
+                        return Some(clock);
+                    }
                     path.qself
                         .as_ref()
                         .and_then(|qself| self.type_clock(&qself.ty))
@@ -3641,10 +3830,47 @@ impl PurityVisitor<'_> {
                 let method = ident_name(&method_call.method);
                 if matches!(
                     method.as_str(),
-                    "unwrap" | "expect" | "unwrap_err" | "expect_err"
+                    "unwrap"
+                        | "expect"
+                        | "unwrap_err"
+                        | "expect_err"
+                        | "unwrap_or_default"
+                        | "as_ref"
+                        | "as_mut"
+                        | "cloned"
+                        | "copied"
+                        | "ok"
+                        | "err"
                 ) && let Some(clock) = self.receiver_clock_type(&method_call.receiver)
                 {
                     return Some(clock);
+                }
+                // Audit 158 P1-6: propagate clock types through Option/Result
+                // fallback adapters, inspecting both the receiver and the
+                // fallback argument/closure body.
+                if matches!(method.as_str(), "unwrap_or" | "or" | "ok_or") {
+                    if let Some(clock) = self.receiver_clock_type(&method_call.receiver) {
+                        return Some(clock);
+                    }
+                    if let Some(clock) = method_call
+                        .args
+                        .first()
+                        .and_then(|arg| self.receiver_clock_type(arg))
+                    {
+                        return Some(clock);
+                    }
+                }
+                if matches!(method.as_str(), "unwrap_or_else" | "or_else" | "ok_or_else") {
+                    if let Some(clock) = self.receiver_clock_type(&method_call.receiver) {
+                        return Some(clock);
+                    }
+                    if let Some(clock) = method_call
+                        .args
+                        .first()
+                        .and_then(|arg| self.closure_body_clock(arg))
+                    {
+                        return Some(clock);
+                    }
                 }
                 // Audit 135 P1-5 / P1-6 / P2-2: resolve method receivers
                 // strictly through their inferred type, Deref targets, and
@@ -3669,6 +3895,192 @@ impl PurityVisitor<'_> {
         let initial = self.expr_type_names(expr);
         let (deref_clock, _) = self.expand_receiver_types(&initial);
         deref_clock
+    }
+
+    /// Type name of one branch expression, preferring a clock classification
+    /// when any branch yields a clock (Audit 158 P1-6).
+    fn branch_type_name(&self, expr: &Expr) -> Option<String> {
+        if let Some(clock) = self.receiver_clock_type(expr) {
+            return Some(clock.to_string());
+        }
+        self.expr_type_name(expr)
+    }
+
+    /// Clock classification of any expression statement / local initializer in
+    /// a block (Audit 158 P1-6).
+    fn block_value_clock(&self, block: &Block) -> Option<&'static str> {
+        for stmt in &block.stmts {
+            let expr = match stmt {
+                Stmt::Expr(expr, _) => Some(expr),
+                Stmt::Local(local) => local.init.as_ref().map(|init| init.expr.as_ref()),
+                _ => None,
+            };
+            if let Some(expr) = expr
+                && let Some(clock) = self.receiver_clock_type(expr)
+            {
+                return Some(clock);
+            }
+        }
+        None
+    }
+
+    /// Type name of a block branch, preferring any clock-typed statement
+    /// (Audit 158 P1-6).
+    fn block_type_name(&self, block: &Block) -> Option<String> {
+        let mut fallback = None;
+        for stmt in &block.stmts {
+            let expr = match stmt {
+                Stmt::Expr(expr, _) => Some(expr),
+                Stmt::Local(local) => local.init.as_ref().map(|init| init.expr.as_ref()),
+                _ => None,
+            };
+            if let Some(expr) = expr {
+                if let Some(clock) = self.receiver_clock_type(expr) {
+                    return Some(clock.to_string());
+                }
+                if fallback.is_none() {
+                    fallback = self.expr_type_name(expr);
+                }
+            }
+        }
+        fallback
+    }
+
+    /// Clock classification of array/repeat/tuple element expressions
+    /// (Audit 158 P1-6 `Expr::Index`).
+    fn element_clock(&self, expr: &Expr) -> Option<&'static str> {
+        match peel_expr_wrappers(expr) {
+            Expr::Array(array) => array
+                .elems
+                .iter()
+                .find_map(|elem| self.receiver_clock_type(elem)),
+            Expr::Repeat(repeat) => self.receiver_clock_type(&repeat.expr),
+            Expr::Tuple(tuple) => tuple
+                .elems
+                .iter()
+                .find_map(|elem| self.receiver_clock_type(elem)),
+            _ => None,
+        }
+    }
+
+    /// Type name of array/repeat/tuple element expressions (Audit 158 P1-6
+    /// `Expr::Index`).
+    fn element_type_name(&self, expr: &Expr) -> Option<String> {
+        match peel_expr_wrappers(expr) {
+            Expr::Array(array) => array
+                .elems
+                .iter()
+                .find_map(|elem| self.branch_type_name(elem)),
+            Expr::Repeat(repeat) => self.branch_type_name(&repeat.expr),
+            Expr::Tuple(tuple) => tuple
+                .elems
+                .iter()
+                .find_map(|elem| self.branch_type_name(elem)),
+            _ => None,
+        }
+    }
+
+    /// Clock classification of a fallback closure body (Audit 158 P1-6
+    /// `unwrap_or_else` / `or_else` / `ok_or_else`).
+    fn closure_body_clock(&self, expr: &Expr) -> Option<&'static str> {
+        match peel_expr_wrappers(expr) {
+            Expr::Closure(closure) => self.receiver_clock_type(&closure.body),
+            _ => None,
+        }
+    }
+
+    /// Type name of a fallback closure body (Audit 158 P1-6).
+    fn closure_body_type_name(&self, expr: &Expr) -> Option<String> {
+        match peel_expr_wrappers(expr) {
+            Expr::Closure(closure) => self.branch_type_name(&closure.body),
+            _ => None,
+        }
+    }
+
+    /// Clock classification of any `break` value inside a loop body (Audit 158
+    /// P1-6 `Expr::Loop`).
+    fn block_break_clock(&self, block: &Block) -> Option<&'static str> {
+        for stmt in &block.stmts {
+            let expr = match stmt {
+                Stmt::Expr(expr, _) => Some(expr),
+                Stmt::Local(local) => local.init.as_ref().map(|init| init.expr.as_ref()),
+                _ => None,
+            };
+            if let Some(expr) = expr
+                && let Some(clock) = self.break_clock_in_expr(expr)
+            {
+                return Some(clock);
+            }
+        }
+        None
+    }
+
+    /// Clock classification of a `break` value nested in control-flow inside a
+    /// loop body (Audit 158 P1-6).
+    fn break_clock_in_expr(&self, expr: &Expr) -> Option<&'static str> {
+        match peel_expr_wrappers(expr) {
+            Expr::Break(break_expr) => break_expr
+                .expr
+                .as_deref()
+                .and_then(|value| self.receiver_clock_type(value)),
+            Expr::If(if_expr) => self.block_break_clock(&if_expr.then_branch).or_else(|| {
+                if_expr
+                    .else_branch
+                    .as_ref()
+                    .and_then(|(_, else_expr)| self.break_clock_in_expr(else_expr))
+            }),
+            Expr::Match(match_expr) => match_expr
+                .arms
+                .iter()
+                .find_map(|arm| self.break_clock_in_expr(&arm.body)),
+            Expr::Block(block_expr) => self.block_break_clock(&block_expr.block),
+            _ => None,
+        }
+    }
+
+    /// Type name of any `break` value inside a loop body (Audit 158 P1-6).
+    fn block_break_type_name(&self, block: &Block) -> Option<String> {
+        if let Some(clock) = self.block_break_clock(block) {
+            return Some(clock.to_string());
+        }
+        for stmt in &block.stmts {
+            let expr = match stmt {
+                Stmt::Expr(expr, _) => Some(expr),
+                Stmt::Local(local) => local.init.as_ref().map(|init| init.expr.as_ref()),
+                _ => None,
+            };
+            if let Some(expr) = expr
+                && let Some(name) = self.break_type_name_in_expr(expr)
+            {
+                return Some(name);
+            }
+        }
+        None
+    }
+
+    /// Type name of a `break` value nested in control-flow inside a loop body
+    /// (Audit 158 P1-6).
+    fn break_type_name_in_expr(&self, expr: &Expr) -> Option<String> {
+        match peel_expr_wrappers(expr) {
+            Expr::Break(break_expr) => break_expr
+                .expr
+                .as_deref()
+                .and_then(|value| self.branch_type_name(value)),
+            Expr::If(if_expr) => self
+                .block_break_type_name(&if_expr.then_branch)
+                .or_else(|| {
+                    if_expr
+                        .else_branch
+                        .as_ref()
+                        .and_then(|(_, else_expr)| self.break_type_name_in_expr(else_expr))
+                }),
+            Expr::Match(match_expr) => match_expr
+                .arms
+                .iter()
+                .find_map(|arm| self.break_type_name_in_expr(&arm.body)),
+            Expr::Block(block_expr) => self.block_break_type_name(&block_expr.block),
+            _ => None,
+        }
     }
 }
 

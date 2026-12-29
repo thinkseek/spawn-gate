@@ -10,10 +10,11 @@ use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 
 use spawn_check::invariants::{
-    audit_core_purity_ratcheted_with_context, extract_file_root_std_bindings,
+    audit_core_purity_ratcheted_with_context, extract_file_root_std_bindings_checked,
 };
 use spawn_check::{
     CheckKind, Diagnostic, ExplicitPathRole, LintAuditMode, MoveCheckReport, RawDiffRecord,
@@ -1015,11 +1016,16 @@ impl AuditEdgeVisitor<'_> {
     }
 
     fn prescan_include_aliases_from_items(&mut self, items: &[syn::Item]) {
-        // Two passes handle chained `use std as s; use s::include as inc;`
-        // regardless of declaration order.
-        for _ in 0..4 {
-            let prev_inc = self.include_aliases.len();
-            let prev_roots = self.root_aliases.len();
+        // Audit 158 P1-5: fixed point bounded by scope size so long reverse
+        // chained aliases (`use std as a1; ... use a5::include as inc;`)
+        // resolve regardless of declaration order, matching
+        // `PurityVisitor::prescan_scope`. Non-convergence fails closed with an
+        // unresolved edge (exit 2) instead of silently dropping the alias.
+        let max_rounds = items.len().saturating_add(2).max(33);
+        let mut converged = false;
+        for _ in 0..max_rounds {
+            let prev_inc = self.include_aliases.clone();
+            let prev_roots = self.root_aliases.clone();
             for item in items {
                 match item {
                     syn::Item::ExternCrate(ext) if !cfg_attrs_require_test(&ext.attrs) => {
@@ -1038,9 +1044,16 @@ impl AuditEdgeVisitor<'_> {
                     _ => {}
                 }
             }
-            if self.include_aliases.len() == prev_inc && self.root_aliases.len() == prev_roots {
+            if self.include_aliases == prev_inc && self.root_aliases == prev_roots {
+                converged = true;
                 break;
             }
+        }
+        if !converged {
+            let line = items.first().map_or(0, |item| item.span().start().line);
+            self.push_unresolved(format!(
+                "include alias resolution did not converge within {max_rounds} rounds at line {line}"
+            ));
         }
     }
 
@@ -1237,13 +1250,28 @@ impl AuditEdgeVisitor<'_> {
     /// invocations (`wrapper!(include!("evil.rs"))`, `cfg_if! { include!(..) }`)
     /// and attribute-context `#[path = "..."]` / `cfg_attr(..., path = "...")`
     /// tokens. Audit 101 P1-5/P1-6: unresolved include targets fail closed.
-    #[allow(clippy::too_many_lines)]
+    /// Audit 158 P1-5: `use` / `extern crate` declarations buried in opaque
+    /// macro tokens are parsed through `syn::ItemUse` / `ItemExternCrate` and
+    /// resolved with the same order-independent fixed-point alias prescan as
+    /// real items, so grouped `use std::{include as inc};`,
+    /// `use std::{self as s};`, `extern crate std as s;`, and reverse-order
+    /// alias chains cannot hide an aliased include!.
     fn scan_macro_tokens(&mut self, stream: &proc_macro2::TokenStream) {
+        let mut include_items = Vec::new();
+        collect_macro_include_items(stream, &mut include_items);
+        if !include_items.is_empty() {
+            self.prescan_include_aliases_from_items(&include_items);
+        }
+        self.scan_macro_tokens_inner(stream);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn scan_macro_tokens_inner(&mut self, stream: &proc_macro2::TokenStream) {
         let trees: Vec<proc_macro2::TokenTree> = stream.clone().into_iter().collect();
         let mut i = 0usize;
         while i < trees.len() {
             if let proc_macro2::TokenTree::Group(group) = &trees[i] {
-                self.scan_macro_tokens(&group.stream());
+                self.scan_macro_tokens_inner(&group.stream());
                 i += 1;
                 continue;
             }
@@ -1272,47 +1300,6 @@ impl AuditEdgeVisitor<'_> {
             }
             if let proc_macro2::TokenTree::Ident(ident) = &trees[i] {
                 let raw_ident = normalize_ident(&ident.to_string());
-                // Audit 135 P1-7: track `use std::include as inc;` /
-                // `use core::include as inc;` inside opaque macro token streams.
-                if raw_ident == "use" {
-                    let end = trees[i + 1..]
-                        .iter()
-                        .position(|t| token_is_punct(t, ';'))
-                        .map_or(trees.len(), |off| i + 1 + off);
-                    let stmt = &trees[i + 1..end];
-                    let mut segs = Vec::new();
-                    let mut k = 0usize;
-                    if stmt.len() >= 2
-                        && token_is_punct(&stmt[0], ':')
-                        && token_is_punct(&stmt[1], ':')
-                    {
-                        k = 2;
-                    }
-                    while k < stmt.len() {
-                        if let proc_macro2::TokenTree::Ident(seg) = &stmt[k] {
-                            segs.push(normalize_ident(&seg.to_string()));
-                            k += 1;
-                            if k + 1 < stmt.len()
-                                && token_is_punct(&stmt[k], ':')
-                                && token_is_punct(&stmt[k + 1], ':')
-                            {
-                                k += 2;
-                                continue;
-                            }
-                            break;
-                        }
-                        break;
-                    }
-                    if let Some(proc_macro2::TokenTree::Ident(as_kw)) = stmt.get(k)
-                        && *as_kw == "as"
-                        && let Some(proc_macro2::TokenTree::Ident(alias)) = stmt.get(k + 1)
-                    {
-                        let bound = normalize_ident(&alias.to_string());
-                        self.record_include_use_leaf(&segs, &bound);
-                    }
-                    i += 1;
-                    continue;
-                }
                 // Audit 116 P1-4: nested `macro_rules! name { ... }` token
                 // definitions scan only their RHS expansion sequences.
                 if raw_ident == "macro_rules"
@@ -1368,6 +1355,105 @@ impl AuditEdgeVisitor<'_> {
                 }
                 i = j + 1;
                 continue;
+            }
+            i += 1;
+        }
+    }
+}
+
+/// Collect `use` (`syn::ItemUse`) and `extern crate` (`syn::ItemExternCrate`)
+/// declarations found anywhere inside an opaque macro token stream (Audit 158
+/// P1-5). Parses through `parse2_guarded` so token nesting/chain guards apply
+/// before `syn::parse2`, and skips `macro_rules!` matcher (LHS) token sequences
+/// just like the main scanner.
+fn collect_macro_include_items(stream: &proc_macro2::TokenStream, items: &mut Vec<syn::Item>) {
+    let mut stack: Vec<Vec<proc_macro2::TokenTree>> = vec![stream.clone().into_iter().collect()];
+    while let Some(trees) = stack.pop() {
+        let mut i = 0usize;
+        while i < trees.len() {
+            match &trees[i] {
+                proc_macro2::TokenTree::Group(group) => {
+                    stack.push(group.stream().into_iter().collect());
+                    i += 1;
+                    continue;
+                }
+                proc_macro2::TokenTree::Ident(ident) => {
+                    let raw_ident = normalize_ident(&ident.to_string());
+                    let is_extern_crate = raw_ident == "extern"
+                        && matches!(
+                            trees.get(i + 1),
+                            Some(proc_macro2::TokenTree::Ident(next))
+                                if normalize_ident(&next.to_string()) == "crate"
+                        );
+                    if raw_ident == "use" || is_extern_crate {
+                        let semi = trees[i + 1..].iter().position(|t| token_is_punct(t, ';'));
+                        let (end, next) = match semi {
+                            Some(off) => (i + 1 + off, i + 2 + off),
+                            None => (trees.len(), trees.len()),
+                        };
+                        let mut item_tokens: Vec<proc_macro2::TokenTree> = trees[i..end].to_vec();
+                        if end < trees.len() {
+                            item_tokens.push(trees[end].clone());
+                        } else {
+                            item_tokens.push(proc_macro2::TokenTree::Punct(
+                                proc_macro2::Punct::new(';', proc_macro2::Spacing::Alone),
+                            ));
+                        }
+                        let item_stream: proc_macro2::TokenStream =
+                            item_tokens.into_iter().collect();
+                        if raw_ident == "use" {
+                            if let Ok(use_item) = parse2_guarded::<syn::ItemUse>(item_stream) {
+                                items.push(syn::Item::Use(use_item));
+                            }
+                        } else if let Ok(ext_item) =
+                            parse2_guarded::<syn::ItemExternCrate>(item_stream)
+                        {
+                            items.push(syn::Item::ExternCrate(ext_item));
+                        }
+                        i = next;
+                        continue;
+                    }
+                    if raw_ident == "macro_rules"
+                        && matches!(
+                            trees.get(i + 1),
+                            Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '!'
+                        )
+                    {
+                        let mut j = i + 2;
+                        if matches!(trees.get(j), Some(proc_macro2::TokenTree::Ident(_))) {
+                            j += 1;
+                        }
+                        if let Some(proc_macro2::TokenTree::Group(group)) = trees.get(j) {
+                            let inner: Vec<proc_macro2::TokenTree> =
+                                group.stream().into_iter().collect();
+                            let mut idx = 0usize;
+                            while idx < inner.len() {
+                                if idx + 1 < inner.len()
+                                    && token_is_punct(&inner[idx], '=')
+                                    && token_is_punct(&inner[idx + 1], '>')
+                                {
+                                    let start = idx + 2;
+                                    let mut end = inner.len();
+                                    let mut cursor = start;
+                                    while cursor < inner.len() {
+                                        if token_is_punct(&inner[cursor], ';') {
+                                            end = cursor;
+                                            break;
+                                        }
+                                        cursor += 1;
+                                    }
+                                    stack.push(inner[start..end].to_vec());
+                                    idx = if end < inner.len() { end + 1 } else { end };
+                                    continue;
+                                }
+                                idx += 1;
+                            }
+                            i = j + 1;
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
             }
             i += 1;
         }
@@ -2452,11 +2538,12 @@ struct CrossFileModuleContext {
     bindings_by_crate: BTreeMap<String, CrateBindingsMap>,
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_cross_file_module_context(
     files: &[PathBuf],
     roots: &[PathBuf],
     parsed: &BTreeMap<String, syn::File>,
-) -> CrossFileModuleContext {
+) -> Result<CrossFileModuleContext, String> {
     let root_abs: Vec<PathBuf> = roots.iter().map(|root| audit_abs_path(root)).collect();
     let mut effective_roots: Vec<PathBuf> = Vec::new();
     for root in &root_abs {
@@ -2531,14 +2618,28 @@ fn build_cross_file_module_context(
     let mut bindings_by_crate: BTreeMap<String, CrateBindingsMap> = BTreeMap::new();
     for (crate_key, members) in &by_crate {
         let mut crate_bindings: CrateBindingsMap = BTreeMap::new();
-        let rounds = (members.len() + 2).min(16);
-        for _ in 0..rounds {
+        // Audit 158 P2-9: scale the fixed-point round cap to member count
+        // (minimum 32) and fail closed when the frontier still changes at the
+        // cap instead of silently returning an unresolved binding set.
+        let max_rounds = members.len().saturating_add(2).max(32);
+        let mut converged = false;
+        for _ in 0..max_rounds {
             let snapshot = crate_bindings.clone();
             for (file_key, mod_path) in members {
                 let Some(file) = parsed.get(file_key) else {
                     continue;
                 };
-                let extracted = extract_file_root_std_bindings(file, mod_path, &crate_bindings);
+                let (extracted, diagnostics) =
+                    extract_file_root_std_bindings_checked(file, mod_path, &crate_bindings);
+                if let Some(diag) = diagnostics
+                    .iter()
+                    .find(|diag| diag.severity == Severity::Error)
+                {
+                    return Err(format!(
+                        "cross-file module alias resolution failed for `{file_key}`: {}",
+                        diag.message
+                    ));
+                }
                 if !extracted.is_empty() {
                     let mod_key = mod_path.join("::");
                     let entry = crate_bindings.entry(mod_key).or_default();
@@ -2548,16 +2649,23 @@ fn build_cross_file_module_context(
                 }
             }
             if crate_bindings == snapshot {
+                converged = true;
                 break;
             }
+        }
+        if !converged {
+            return Err(format!(
+                "cross-file module alias resolution did not converge within {max_rounds} \
+                 rounds for crate `{crate_key}`"
+            ));
         }
         bindings_by_crate.insert(crate_key.clone(), crate_bindings);
     }
 
-    CrossFileModuleContext {
+    Ok(CrossFileModuleContext {
         file_ctx,
         bindings_by_crate,
-    }
+    })
 }
 
 fn cmd_audit_core(args: &[String]) -> ExitCode {
@@ -2590,7 +2698,13 @@ fn cmd_audit_core(args: &[String]) -> ExitCode {
     let CrossFileModuleContext {
         file_ctx,
         bindings_by_crate,
-    } = build_cross_file_module_context(&files, &roots, &parsed_map);
+    } = match build_cross_file_module_context(&files, &roots, &parsed_map) {
+        Ok(context) => context,
+        Err(err) => {
+            eprintln!("spawn-check audit-core: {}", escape_control_bytes(&err));
+            return ExitCode::from(2);
+        }
+    };
     let empty_bindings: CrateBindingsMap = BTreeMap::new();
     let default_mod_path = vec!["crate".to_string()];
     let mut failed = false;
