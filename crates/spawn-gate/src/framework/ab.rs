@@ -25,7 +25,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use super::dag::rule_matches_path;
-use super::ir::SandboxLevel;
+use super::ir::{SandboxLevel, validate_relative_safe_path};
 use super::plugin::{StageExecRequest, StageExecutor, SubprocessStageExecutor};
 
 // ---------------------------------------------------------------------------
@@ -394,6 +394,26 @@ pub struct AbPolicyConfig {
     pub check_commit_hygiene: bool,
 }
 
+impl AbPolicyConfig {
+    /// Fail-closed validation of every configured glob pattern: each pattern
+    /// must be a safe repo-relative path within the hard byte/segment bounds
+    /// (no absolute paths, NUL/control bytes, `..` traversal, or unbounded
+    /// matcher input).
+    pub fn validate(&self) -> Result<(), String> {
+        for (field, patterns) in [
+            ("meta_paths", &self.meta_paths),
+            ("paired_paths", &self.paired_paths),
+            ("non_prod_globs", &self.non_prod_globs),
+        ] {
+            for pattern in patterns {
+                validate_relative_safe_path(pattern)
+                    .map_err(|err| format!("ab_policy.{field} pattern `{pattern}`: {err}"))?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Merge the candidate manifest's `[ab_policy]` with the base ref's policy
 /// under a monotonic "strongest wins" rule.
 ///
@@ -670,15 +690,59 @@ impl AbViolation {
     }
 }
 
+/// Hardened git configuration prepended to every git invocation so an
+/// untrusted repository `.git/config` or `.git/hooks/post-checkout` can never
+/// execute candidate-controlled commands during verify/diff/worktree setup.
+/// `core.fsmonitor=false` disables the fsmonitor hook, `core.hooksPath=/dev/null`
+/// disables hooks (including `post-checkout` fired by `git worktree add`),
+/// `core.sshCommand=false` neutralizes any configured ssh command, and
+/// `core.pager=cat` disables pagers.
+const GIT_HARDENING_CONFIG_ARGS: [&str; 8] = [
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.sshCommand=false",
+    "-c",
+    "core.pager=cat",
+];
+
+/// Locate the git subcommand within `args`, skipping global option/value
+/// pairs (callers may prefix `-c key=value` options before the subcommand).
+fn git_subcommand_index(args: &[&str]) -> usize {
+    let mut idx = 0usize;
+    while idx < args.len() {
+        match args[idx] {
+            "-c" | "-C" | "--git-dir" | "--work-tree" | "--namespace" => idx += 2,
+            "--no-pager" | "--paginate" | "-p" | "--literal-pathspecs" => idx += 1,
+            _ => break,
+        }
+    }
+    idx.min(args.len())
+}
+
 /// Build a `git` command in `workspace` with every inherited `GIT_*`
-/// environment variable scrubbed. An operator/candidate `GIT_DIR`, work tree,
-/// index file, attributes source, config injection, or external diff hook
-/// could redirect diffs or hide production LOC. Explicit variables required by
-/// a call (for example `GIT_ATTR_SOURCE` anchored to the merge base) are set
-/// by the caller AFTER this helper returns.
+/// environment variable scrubbed and hardened configuration prepended. An
+/// operator/candidate `GIT_DIR`, work tree, index file, attributes source,
+/// config injection, hook, fsmonitor, ssh command, or external diff/textconv
+/// hook could redirect diffs, execute code, or hide production LOC. Explicit
+/// variables required by a call (for example `GIT_ATTR_SOURCE` anchored to the
+/// merge base) are set by the caller AFTER this helper returns.
 pub(crate) fn git_command(workspace: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("git");
-    command.current_dir(workspace).args(args);
+    command.current_dir(workspace);
+    command.args(GIT_HARDENING_CONFIG_ARGS);
+    let subcommand_index = git_subcommand_index(args);
+    if args.get(subcommand_index).copied() == Some("diff") {
+        // Never run an external diff driver or textconv helper configured by
+        // the candidate repository.
+        command.args(&args[..=subcommand_index]);
+        command.args(["--no-ext-diff", "--no-textconv"]);
+        command.args(&args[subcommand_index + 1..]);
+    } else {
+        command.args(args);
+    }
     for (key, _) in std::env::vars_os() {
         if key.as_encoded_bytes().starts_with(b"GIT_") {
             command.env_remove(&key);
@@ -686,6 +750,55 @@ pub(crate) fn git_command(workspace: &Path, args: &[&str]) -> Command {
     }
     command.env("GIT_PAGER", "cat").env("PAGER", "cat");
     command
+}
+
+/// Fail closed when the repository index marks any tracked entry
+/// `skip-worktree` (`S`) or assume-unchanged (lowercase tag in
+/// `git ls-files -v -z`). Both flags hide working-tree modifications from
+/// `git diff`, allowing a candidate to edit protected or production files
+/// invisibly.
+pub(crate) fn reject_hidden_index_flags(workspace: &Path) -> Result<(), String> {
+    let out = git_raw_output(workspace, &["ls-files", "-v", "-z"])?;
+    if !out.status.success() {
+        return Err(format!(
+            "git ls-files -v -z failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    for record in out.stdout.split(|byte| *byte == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let tag = record[0];
+        if tag == b'S' || tag.is_ascii_lowercase() {
+            let path = record.get(2..).map_or_else(
+                || String::from_utf8_lossy(record).into_owned(),
+                |bytes| String::from_utf8_lossy(bytes).into_owned(),
+            );
+            return Err(format!(
+                "refusing to diff: index entry `{path}` carries hidden index flag `{}` \
+                 (skip-worktree/assume-unchanged)",
+                char::from(tag)
+            ));
+        }
+        if record.len() < 2 || record[1] != b' ' {
+            return Err(format!(
+                "unexpected git ls-files -v record shape: `{}`",
+                String::from_utf8_lossy(record)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Strict UTF-8 decoding for a git-reported path record (no lossy U+FFFD
+/// replacement that could turn a real path into a silently missing one).
+fn decode_git_utf8_path(record: &[u8], context: &str) -> Result<String, String> {
+    std::str::from_utf8(record)
+        .map(str::to_string)
+        .map_err(|err| {
+            format!("{context} contains a non-UTF-8 path (byte fidelity required): {err}")
+        })
 }
 
 /// Run a git command capturing output; spawn failures are hard errors.
@@ -1052,7 +1165,7 @@ fn base_ignored_paths(
         if record.is_empty() {
             continue;
         }
-        let path = String::from_utf8_lossy(record).into_owned();
+        let path = decode_git_utf8_path(record, "git ls-tree")?;
         if path.rsplit('/').next() != Some(".gitignore") {
             continue;
         }
@@ -1126,7 +1239,7 @@ fn base_ignored_paths(
     let mut ignored = BTreeSet::new();
     for record in output.stdout.split(|byte| *byte == 0) {
         if !record.is_empty() {
-            ignored.insert(String::from_utf8_lossy(record).into_owned());
+            ignored.insert(decode_git_utf8_path(record, "git check-ignore")?);
         }
     }
     Ok(ignored)
@@ -1161,7 +1274,7 @@ pub(crate) fn untracked_ignored_only_by_candidate(
         if record.is_empty() {
             continue;
         }
-        let path = String::from_utf8_lossy(record).into_owned();
+        let path = decode_git_utf8_path(record, "git ls-files --others --ignored")?;
         if !is_default_ignored_untracked(&path) {
             candidates.push(path);
         }
@@ -1242,7 +1355,13 @@ fn expand_untracked_entries(
         for item in rd {
             let entry =
                 item.map_err(|err| format!("dir entry in untracked directory `{rel_dir}`: {err}"))?;
-            let name = entry.file_name().to_string_lossy().into_owned();
+            let name = entry.file_name().into_string().map_err(|name| {
+                format!(
+                    "untracked directory `{rel_dir}` contains a non-UTF-8 entry name \
+                     (byte fidelity required): {}",
+                    Path::new(&name).display()
+                )
+            })?;
             entry_count += 1;
             if entry_count > MAX_UNTRACKED_EXPAND_ENTRIES {
                 return Err(format!(
@@ -1286,7 +1405,7 @@ pub(crate) fn list_visible_untracked(
     let mut paths = BTreeSet::new();
     for record in others.stdout.split(|byte| *byte == 0) {
         if !record.is_empty() {
-            paths.insert(String::from_utf8_lossy(record).into_owned());
+            paths.insert(decode_git_utf8_path(record, "git ls-files --others")?);
         }
     }
     for path in untracked_ignored_only_by_candidate(workspace, base_ref)? {
@@ -2294,13 +2413,13 @@ fn collect_moved_out_prod_paths(
         .collect();
     let mut idx = 0usize;
     while idx < tokens.len() {
-        let status = String::from_utf8_lossy(tokens[idx]);
+        let status = decode_git_utf8_path(tokens[idx], "git diff --name-status")?;
         if status.starts_with('R') || status.starts_with('C') {
             if idx + 2 >= tokens.len() {
                 break;
             }
-            let old_path = String::from_utf8_lossy(tokens[idx + 1]).into_owned();
-            let new_path = String::from_utf8_lossy(tokens[idx + 2]).into_owned();
+            let old_path = decode_git_utf8_path(tokens[idx + 1], "git diff --name-status")?;
+            let new_path = decode_git_utf8_path(tokens[idx + 2], "git diff --name-status")?;
             if status.starts_with('R')
                 && !is_non_prod_path(cfg, &old_path)
                 && is_non_prod_path(cfg, &new_path)
@@ -2343,6 +2462,7 @@ fn collect_moved_out_prod_paths(
         .filter(|token| !token.is_empty());
     let mut deleted_by_blob: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut added_non_prod_blobs: BTreeSet<String> = BTreeSet::new();
+    let mut tracked_non_prod_paths: BTreeSet<String> = BTreeSet::new();
     while let Some(header) = tokens.next() {
         let Some(path_bytes) = tokens.next() else {
             break;
@@ -2363,30 +2483,35 @@ fn collect_moved_out_prod_paths(
         let Some(status) = parts.next() else {
             continue;
         };
-        let path = String::from_utf8_lossy(path_bytes).into_owned();
+        let path = decode_git_utf8_path(path_bytes, "git diff --raw")?;
         let is_zero = |sha: &str| sha.bytes().all(|byte| byte == b'0');
         let non_prod = is_non_prod_path(cfg, &path);
         if status.starts_with('D') && !is_zero(old_sha) && !non_prod {
             deleted_by_blob
                 .entry(old_sha.to_string())
                 .or_default()
-                .push(path);
+                .push(path.clone());
         }
-        if status.starts_with('A') && !is_zero(new_sha) && non_prod {
+        if (status.starts_with('A') || status.starts_with('M') || status.starts_with('T'))
+            && !is_zero(new_sha)
+            && non_prod
+        {
             added_non_prod_blobs.insert(new_sha.to_string());
+            tracked_non_prod_paths.insert(path);
         }
     }
-    // Untracked non-prod regular files can receive a moved production blob
-    // just as well as committed renames/additions. Hash their blob OIDs for
-    // exact matches and aggregate normalized line hashes across the UNION of
-    // all untracked non-prod regular files so deleting tracked `src/big.rs` +
-    // writing untracked `docs/big.rs` (even with CRLF/whitespace/padding/
-    // UTF-16/3-way split modifications) cannot launder the deletion into
-    // negative prod LOC. Each distinct deleted production blob is loaded once
-    // through a single `git cat-file --batch` pass (no O(D x U) spawns).
+    // Untracked and tracked added/modified non-prod regular files can receive
+    // a moved production blob just as well as committed renames. Hash their
+    // blob OIDs for exact matches and aggregate normalized line hashes across
+    // the UNION of all non-prod regular files so deleting tracked `src/big.rs`
+    // + writing either untracked or tracked `docs/big.rs` (even with
+    // CRLF/whitespace/padding/UTF-16/3-way split modifications) cannot launder
+    // the deletion into negative prod LOC. Each distinct deleted production
+    // blob is loaded once through a single `git cat-file --batch` pass (no
+    // O(D x U) spawns).
     let mut similar_non_prod_blobs: BTreeSet<String> = BTreeSet::new();
     let deleted_blob_oids: Vec<String> = deleted_by_blob.keys().cloned().collect();
-    let mut untracked_union_lines = CandidateLineCounts::default();
+    let mut non_prod_union_lines = CandidateLineCounts::default();
     if !deleted_blob_oids.is_empty() {
         for path in list_visible_untracked(workspace, merge_base)? {
             if !is_non_prod_path(cfg, &path) {
@@ -2397,16 +2522,27 @@ fn collect_moved_out_prod_paths(
                 ScannedEntry::Regular(bytes) => {
                     let oid = git_blob_oid(&bytes);
                     added_non_prod_blobs.insert(oid);
-                    accumulate_candidate_lines(&bytes, &mut untracked_union_lines);
+                    accumulate_candidate_lines(&bytes, &mut non_prod_union_lines);
                 }
                 ScannedEntry::Symlink(_) | ScannedEntry::Skipped | ScannedEntry::Missing => {}
             }
         }
-        if untracked_union_lines.total > 0 {
+        for path in tracked_non_prod_paths {
+            let label = format!("tracked non-prod file `{path}`");
+            match scan_path_safely(&workspace.join(&path), &label)? {
+                ScannedEntry::Regular(bytes) => {
+                    let oid = git_blob_oid(&bytes);
+                    added_non_prod_blobs.insert(oid);
+                    accumulate_candidate_lines(&bytes, &mut non_prod_union_lines);
+                }
+                ScannedEntry::Symlink(_) | ScannedEntry::Skipped | ScannedEntry::Missing => {}
+            }
+        }
+        if non_prod_union_lines.total > 0 {
             similar_non_prod_blobs = read_deleted_blob_line_counts(
                 workspace,
                 &deleted_blob_oids,
-                &untracked_union_lines,
+                &non_prod_union_lines,
             )?;
         }
     }
@@ -2431,6 +2567,7 @@ pub fn compute_diff_stats(
     cfg: &AbPolicyConfig,
 ) -> Result<DiffStats, String> {
     validate_git_ref(git_base)?;
+    reject_hidden_index_flags(workspace)?;
     let merge_base = resolve_merge_base(workspace, git_base)?;
     let moved_out_prod = collect_moved_out_prod_paths(workspace, &merge_base, cfg)?;
     let out = git_raw_output_with_env(
@@ -2463,7 +2600,7 @@ pub fn compute_diff_stats(
         let del_bytes = fields.next().unwrap_or(b"");
         let path_bytes = fields.next().unwrap_or(b"");
         files_changed += 1;
-        let path = String::from_utf8_lossy(path_bytes).into_owned();
+        let path = decode_git_utf8_path(path_bytes, "git diff --numstat")?;
         let (Ok(add_s), Ok(del_s)) = (
             std::str::from_utf8(add_bytes),
             std::str::from_utf8(del_bytes),
@@ -3250,7 +3387,7 @@ pub fn run_paired_ab_stage(req: &PairedAbRequest<'_>) -> Result<PairedAbResult, 
         .and_then(|w| amdahl_e2e_speedup(w, speedup));
     let gain = gain_per_100_prod_loc(speedup, req.prod_net_loc);
     let not_improved = verdict.is_none_or(|v| !matches!(v, AbBenchVerdict::Improved { .. }));
-    let low_roi_bloat = matches!(req.policy, AbPolicy::PairedAbRequired { .. })
+    let low_roi_bloat = req.policy.requires_paired()
         && req
             .cfg
             .max_unproven_prod_loc
@@ -4707,5 +4844,252 @@ mod tests {
             1,
             "one candidate line may match only one base line"
         );
+    }
+
+    fn audit130_tmp(label: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "spawn-gate-audit130-{label}-{}-{seq}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp repo dir");
+        dir
+    }
+
+    fn audit130_git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("run raw git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn audit130_init_repo(dir: &Path) {
+        audit130_git(dir, &["init", "-q", "-b", "main"]);
+        audit130_git(dir, &["config", "user.email", "gate-test@example.com"]);
+        audit130_git(dir, &["config", "user.name", "Gate Test"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit130_git_command_blocks_repo_hooks_fsmonitor_and_external_diff() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = audit130_tmp("git-rce");
+        audit130_init_repo(&dir);
+        fs::write(dir.join("base.txt"), b"base\n").unwrap();
+        audit130_git(&dir, &["add", "-A"]);
+        audit130_git(&dir, &["commit", "-q", "-m", "base"]);
+
+        let write_script = |name: &str, marker: &Path| -> PathBuf {
+            let script = dir.join(name);
+            fs::write(
+                &script,
+                format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+            )
+            .unwrap();
+            let mut perms = fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&script, perms).unwrap();
+            script
+        };
+        let fsmonitor_marker = dir.join("fsmonitor.marker");
+        let hook_marker = dir.join("hook.marker");
+        let extdiff_marker = dir.join("extdiff.marker");
+        let fsmonitor_script = write_script("fsmon.sh", &fsmonitor_marker);
+        let extdiff_script = write_script("extdiff.sh", &extdiff_marker);
+        fs::create_dir_all(dir.join(".git/hooks")).unwrap();
+        let hook = dir.join(".git/hooks/post-checkout");
+        fs::write(
+            &hook,
+            format!("#!/bin/sh\ntouch '{}'\n", hook_marker.display()),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&hook).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&hook, perms).unwrap();
+
+        audit130_git(
+            &dir,
+            &[
+                "config",
+                "core.fsmonitor",
+                fsmonitor_script.to_str().unwrap(),
+            ],
+        );
+        audit130_git(
+            &dir,
+            &["config", "diff.external", extdiff_script.to_str().unwrap()],
+        );
+        fs::write(dir.join("base.txt"), b"modified\n").unwrap();
+
+        let status = git_command(&dir, &["status", "--porcelain"])
+            .output()
+            .expect("git status");
+        assert!(status.status.success());
+        let diff = git_command(&dir, &["diff", "HEAD", "--"])
+            .output()
+            .expect("git diff");
+        assert!(diff.status.success());
+        let guard = WorktreeGuard::create(&dir, "HEAD").expect("worktree guard create");
+        let _ = guard.path();
+        drop(guard);
+
+        assert!(!fsmonitor_marker.exists(), "core.fsmonitor hook executed");
+        assert!(
+            !hook_marker.exists(),
+            "post-checkout hook executed during worktree add"
+        );
+        assert!(
+            !extdiff_marker.exists(),
+            "external diff driver executed during git diff"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit130_hidden_index_flags_rejected_by_diff_stats() {
+        let dir = audit130_tmp("skip-worktree");
+        audit130_init_repo(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/protected.rs"), b"pub fn a() {}\n").unwrap();
+        audit130_git(&dir, &["add", "-A"]);
+        audit130_git(&dir, &["commit", "-q", "-m", "base"]);
+
+        fs::write(dir.join("src/protected.rs"), b"pub fn b() {}\n").unwrap();
+        audit130_git(
+            &dir,
+            &["update-index", "--skip-worktree", "src/protected.rs"],
+        );
+        let err = compute_diff_stats(&dir, "HEAD", &AbPolicyConfig::default())
+            .expect_err("skip-worktree must fail closed");
+        assert!(
+            err.contains("hidden index flag") && err.contains("skip-worktree"),
+            "err: {err}"
+        );
+
+        audit130_git(
+            &dir,
+            &["update-index", "--no-skip-worktree", "src/protected.rs"],
+        );
+        audit130_git(
+            &dir,
+            &["update-index", "--assume-unchanged", "src/protected.rs"],
+        );
+        let err = compute_diff_stats(&dir, "HEAD", &AbPolicyConfig::default())
+            .expect_err("assume-unchanged must fail closed");
+        assert!(
+            err.contains("hidden index flag") && err.contains("assume-unchanged"),
+            "err: {err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::format_collect)]
+    fn audit130_tracked_non_prod_move_laundering_is_neutralized() {
+        let dir = audit130_tmp("move-tracked");
+        audit130_init_repo(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let big: String = (0..40)
+            .map(|i| format!("pub fn big_{i}() {{}}\n"))
+            .collect();
+        fs::write(dir.join("src/big.rs"), &big).unwrap();
+        audit130_git(&dir, &["add", "-A"]);
+        audit130_git(&dir, &["commit", "-q", "-m", "base"]);
+
+        fs::remove_file(dir.join("src/big.rs")).unwrap();
+        fs::create_dir_all(dir.join("tests")).unwrap();
+        // Tracked non-prod addition with CRLF + comment/whitespace padding:
+        // distinct blob OID and low raw rename similarity, but
+        // normalized-similar to the deleted production blob.
+        let normalized: String = (0..40)
+            .map(|i| format!("/* moved */   pub fn big_{i}() {{}}  \r\n"))
+            .collect();
+        fs::write(dir.join("tests/big.rs"), &normalized).unwrap();
+        let new_prod: String = (0..40)
+            .map(|i| format!("pub fn fresh_{i}() {{}}\n"))
+            .collect();
+        fs::write(dir.join("src/fresh.rs"), &new_prod).unwrap();
+        audit130_git(&dir, &["add", "-A"]);
+        audit130_git(&dir, &["commit", "-q", "-m", "candidate"]);
+
+        let cfg = AbPolicyConfig {
+            non_prod_globs: vec!["tests/**".to_string()],
+            max_prod_net_loc: Some(10),
+            ..AbPolicyConfig::default()
+        };
+        let stats = compute_diff_stats(&dir, "HEAD~1", &cfg).expect("diff stats");
+        assert_eq!(
+            stats.prod_net_loc, 40,
+            "moved prod deletion must not grant negative prod LOC credit: {stats:?}"
+        );
+        assert!(!stats.bloat_ok, "prod bloat guard must still trip");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit130_non_utf8_paths_fail_closed() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = audit130_tmp("non-utf8");
+        audit130_init_repo(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let bad_name = OsString::from_vec(b"evil\xff.rs".to_vec());
+        fs::write(dir.join("src").join(&bad_name), b"pub fn x() {}\n").unwrap();
+        let err = list_visible_untracked(&dir, "HEAD").expect_err("non-UTF-8 path must fail");
+        assert!(err.contains("non-UTF-8"), "err: {err}");
+
+        let nested = audit130_tmp("non-utf8-dir");
+        fs::create_dir_all(nested.join("vendor")).unwrap();
+        fs::write(nested.join("vendor").join(&bad_name), b"x\n").unwrap();
+        let err = expand_untracked_entries(&nested, vec!["vendor/".to_string()])
+            .expect_err("non-UTF-8 directory entry must fail");
+        assert!(err.contains("non-UTF-8"), "err: {err}");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&nested);
+    }
+
+    #[test]
+    fn audit130_ab_policy_config_validates_pattern_bounds() {
+        let ok: String = (0..64)
+            .map(|i| format!("s{i}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        let cfg = AbPolicyConfig {
+            meta_paths: vec![ok],
+            paired_paths: vec!["hot/**".to_string()],
+            non_prod_globs: vec!["tests/**".to_string()],
+            ..AbPolicyConfig::default()
+        };
+        assert!(cfg.validate().is_ok());
+
+        let too_many_segments: String = (0..65)
+            .map(|i| format!("s{i}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        let cfg = AbPolicyConfig {
+            non_prod_globs: vec![too_many_segments],
+            ..AbPolicyConfig::default()
+        };
+        assert!(cfg.validate().is_err());
+
+        let cfg = AbPolicyConfig {
+            meta_paths: vec!["a".repeat(4097)],
+            ..AbPolicyConfig::default()
+        };
+        assert!(cfg.validate().is_err());
     }
 }

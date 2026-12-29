@@ -264,11 +264,16 @@ fn check_paths_stage(
     protected_path: &Path,
 ) -> Result<Option<StaticRejection>, String> {
     let raw = read_protocol_file_bounded(changed_nul_path, "changed-nul")?;
-    let changed: Vec<String> = raw
-        .split(|&b| b == 0)
-        .filter(|seg| !seg.is_empty())
-        .map(|seg| String::from_utf8_lossy(seg).into_owned())
-        .collect();
+    let mut changed: Vec<String> = Vec::new();
+    for (index, seg) in raw.split(|&byte| byte == 0).enumerate() {
+        if seg.is_empty() {
+            continue;
+        }
+        let text = std::str::from_utf8(seg).map_err(|err| {
+            format!("changed-nul record {index} is not valid UTF-8 (byte fidelity required): {err}")
+        })?;
+        changed.push(text.to_string());
+    }
 
     // A path containing a control separator can break the NUL-delimited
     // contract and the shell-side line protocol. CR is rejected with the same

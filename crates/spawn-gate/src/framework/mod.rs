@@ -42,7 +42,7 @@ pub use dag::{
     PreflightError, StageCounts, StageMetric, StageRecord, StageStatus, build_plan, compute_waves,
     glob_match, load_changed_lines, load_changed_nul, parse_changed_lines_bytes,
     parse_changed_nul_bytes, preflight_pipeline, protected_rule_matches, rule_matches_path,
-    run_pipeline,
+    run_pipeline, run_pipeline_with_trusted_quorum_owners,
 };
 pub use ir::{
     Concurrency, GatePipelineIr, IrError, MetricOp, PluginDefIr, PluginKind, PolicyCombinatorIr,
@@ -742,6 +742,7 @@ fn parse_verify_args(args: &[String]) -> Result<VerifyCliOpts, String> {
 /// non-ignored files). Fails closed if `<ref>` is invalid or git fails.
 fn collect_git_changed_paths(workspace: &Path, git_base: &str) -> Result<Vec<String>, String> {
     validate_git_ref(git_base).map_err(|_| format!("invalid --git-base ref `{git_base}`"))?;
+    ab::reject_hidden_index_flags(workspace)?;
 
     let verify = git_raw_output(workspace, &["rev-parse", "--verify", "--quiet", git_base])?;
     if !verify.status.success() {
@@ -924,6 +925,25 @@ fn check_direct_protected_paths(
         ))),
         None => Ok(None),
     }
+}
+
+/// Ensure the built-in secure-default protected paths are always part of the
+/// effective verify floor. `local_verify()` relaxes sandbox/audit defaults for
+/// ergonomic local runs, but the gate kernel and workspace manifests/lockfiles
+/// must never become silently writable just because the candidate omitted
+/// `[trust_floor] protected_paths` or --git-base was not supplied.
+fn enforce_builtin_protected_paths(floor: &mut EffectiveTrustFloor) {
+    for path in trust::DEFAULT_PROTECTED_PATHS {
+        if !floor
+            .protected_paths
+            .iter()
+            .any(|existing| existing == path)
+        {
+            floor.protected_paths.push((*path).to_string());
+            floor.protected_path_sources.insert((*path).to_string());
+        }
+    }
+    floor.protected_paths.sort();
 }
 
 /// Force a passed/cannot-judge outcome to `Rejected` when the direct
@@ -1707,9 +1727,20 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
     // given and the manifest exists on the base ref under EITHER its lexical
     // or canonical spelling, load its [ab_policy], [trust_floor], and stage
     // contracts and enforce the monotonic union / base-anchored stage
-    // contract against the candidate.
+    // contract against the candidate. When --git-base is absent but the
+    // workspace is a git worktree, still implicitly anchor against HEAD so an
+    // uncommitted candidate manifest cannot silently strip or weaken the
+    // committed trust floor, protected paths, [ab_policy], plugins, or stage
+    // contracts. Non-git local workspaces remain supported for documented
+    // local CLI verification.
     let mut base_manifests: Vec<ManifestPolicySnapshot> = Vec::new();
-    if let Some(base_sha) = pinned_git_base.as_deref() {
+    let implicit_head_base: Option<String> = if pinned_git_base.is_none() {
+        resolve_ref_sha(&workspace, "HEAD").ok()
+    } else {
+        None
+    };
+    let anchor_sha = pinned_git_base.as_deref().or(implicit_head_base.as_deref());
+    if let Some(base_sha) = anchor_sha {
         for rel_path in &manifest_rel_paths {
             match load_base_manifest_snapshot(&workspace, base_sha, rel_path) {
                 Ok(Some(snapshot)) => base_manifests.push(snapshot),
@@ -1721,6 +1752,16 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
             }
         }
     }
+    let trusted_quorum_owners: Option<BTreeSet<String>> = if base_manifests.is_empty() {
+        None
+    } else {
+        Some(
+            base_manifests
+                .iter()
+                .flat_map(|snapshot| snapshot.stages.iter().map(|contract| contract.id.clone()))
+                .collect(),
+        )
+    };
     let explicit_selection = opts.profile.is_some() || !opts.only.is_empty();
     let mut base_violations: Vec<String> = Vec::new();
     for base in &base_manifests {
@@ -1751,6 +1792,24 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     }
 
+    // Inside a git worktree, a live non-git-base verification cannot reliably
+    // distinguish base history from candidate commits, so candidate-authored
+    // manifest trust floors/protected paths could be stripped silently. Fail
+    // closed unless the operator either supplies --git-base or explicitly
+    // pins an operator trust floor (or asks for a dry-run plan).
+    if pinned_git_base.is_none()
+        && !opts.dry_run
+        && opts.trust_floor.is_none()
+        && implicit_head_base.is_some()
+    {
+        eprintln!(
+            "verify: git worktree detected without --git-base; pass --git-base <ref> \
+             (or --trust-floor <file>) so base-anchored trust floor and protected-path \
+             checks cannot be skipped silently (use --dry-run for planning)"
+        );
+        return ExitCode::from(2);
+    }
+
     let platform = match load_platform_floor_or(
         opts.trust_floor.as_deref(),
         PlatformTrustFloor::local_verify(),
@@ -1765,16 +1824,27 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
     for base in &base_manifests {
         project_floor = merge_trust_floor_strongest(&project_floor, &base.trust_floor);
     }
-    let effective = match merge_trust_overlay(&platform, &project_floor) {
+    let mut effective = match merge_trust_overlay(&platform, &project_floor) {
         Ok(effective) => effective,
         Err(violation) => {
             eprintln!(
                 "verify: trust overlay rejected [{}]: {violation}",
                 violation.code()
             );
+            if let Err(err) = emit_early_rejection(
+                &opts,
+                &ir.name,
+                "static_audit",
+                "trust-overlay-rejected",
+                &format!("[{}] {violation}", violation.code()),
+            ) {
+                eprintln!("verify: {err}");
+                return ExitCode::from(3);
+            }
             return ExitCode::from(1);
         }
     };
+    enforce_builtin_protected_paths(&mut effective.floor);
 
     let (changed, changed_provided) =
         match load_verify_changed(&opts.changed_source, &workspace, pinned_git_base.as_deref()) {
@@ -1784,6 +1854,13 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
+    if opts.trust_floor.is_some() && !platform.protected_paths.is_empty() && !changed_provided {
+        eprintln!(
+            "verify: --trust-floor declares protected_paths but no change list was supplied; \
+             pass --changed, --changed-nul, or --git-base so protected-path checks can run"
+        );
+        return ExitCode::from(2);
+    }
 
     // Enforce the effective floor's protected paths directly against the
     // change list, independent of whatever stage graph the candidate declared.
@@ -1810,6 +1887,16 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
     if opts.dry_run {
         if let Some(message) = &direct_protected_violation {
             eprintln!("verify: static_audit rejected: {message}");
+            if let Err(err) = emit_early_rejection(
+                &opts,
+                &ir.name,
+                "static_audit",
+                "protected-path-unsafe",
+                message,
+            ) {
+                eprintln!("verify: {err}");
+                return ExitCode::from(3);
+            }
             return ExitCode::from(1);
         }
         let plan = match build_plan(&ir, &effective.floor, &changed, changed_provided) {
@@ -1819,6 +1906,16 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
                     "verify: trust floor rejected pipeline [{}]: {violation}",
                     violation.code()
                 );
+                if let Err(err) = emit_early_rejection(
+                    &opts,
+                    &ir.name,
+                    "static_audit",
+                    "trust-floor-preflight",
+                    &format!("[{}] {violation}", violation.code()),
+                ) {
+                    eprintln!("verify: {err}");
+                    return ExitCode::from(3);
+                }
                 return ExitCode::from(1);
             }
             Err(err @ PreflightError::MissingChangedInput) => {
@@ -1838,6 +1935,17 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
             print_verify_dry_run(&plan);
         }
         return ExitCode::SUCCESS;
+    }
+
+    // A live `--all` run supplies no change list, so protected-path checks
+    // cannot be audited. Fail closed rather than silently skipping them;
+    // planning dry-runs remain allowed above.
+    if matches!(opts.changed_source, VerifyChangedSource::All) {
+        eprintln!(
+            "verify: --all cannot audit protected paths without a change list; \
+             use --git-base <ref> for a live run (or --dry-run for planning)"
+        );
+        return ExitCode::from(2);
     }
 
     // --- Native A/B verification (requires [ab_policy] + --git-base) ---
@@ -2067,6 +2175,16 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
                     "verify: trust floor rejected pipeline [{}]: {violation}",
                     violation.code()
                 );
+                if let Err(err) = emit_early_rejection(
+                    &opts,
+                    &ir.name,
+                    "static_audit",
+                    "trust-floor-preflight",
+                    &format!("[{}] {violation}", violation.code()),
+                ) {
+                    eprintln!("verify: {err}");
+                    return ExitCode::from(3);
+                }
                 return ExitCode::from(1);
             }
             PreflightError::MissingChangedInput => {
@@ -2100,7 +2218,7 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
     };
 
     let executor = SubprocessStageExecutor::new(resolve_bwrap_program(), resolve_host_home());
-    let mut outcome = run_pipeline(
+    let mut outcome = dag::run_pipeline_with_trusted_quorum_owners(
         &pipeline_ir,
         &effective.floor,
         &registry,
@@ -2109,6 +2227,7 @@ pub fn cmd_verify(args: &[String]) -> ExitCode {
         changed_provided,
         &baseline,
         &workspace,
+        trusted_quorum_owners.as_ref(),
     );
     if let Some(message) = &direct_protected_violation {
         enforce_direct_rejection(&mut outcome, message);

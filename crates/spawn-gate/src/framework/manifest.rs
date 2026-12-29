@@ -208,12 +208,7 @@ pub fn compile_manifest(
     toml_text: &str,
     opts: &ManifestCompileOptions<'_>,
 ) -> Result<GatePipelineIr, ManifestError> {
-    let manifest: GateManifestDto =
-        toml::from_str(toml_text).map_err(|err| ManifestError::Toml(err.to_string()))?;
-
-    if manifest.schema != MANIFEST_SCHEMA_V1 {
-        return Err(ManifestError::Schema(manifest.schema));
-    }
+    let manifest = parse_manifest_dto(toml_text)?;
     validate_identifier(&manifest.pipeline, "pipeline name")?;
     if let Some(default_profile) = &manifest.default_profile {
         validate_identifier(default_profile, "default_profile")?;
@@ -326,6 +321,14 @@ fn parse_manifest_dto(toml_text: &str) -> Result<GateManifestDto, ManifestError>
         toml::from_str(toml_text).map_err(|err| ManifestError::Toml(err.to_string()))?;
     if manifest.schema != MANIFEST_SCHEMA_V1 {
         return Err(ManifestError::Schema(manifest.schema));
+    }
+    if let Some(ab_policy) = &manifest.ab_policy {
+        ab_policy.validate().map_err(|detail| {
+            ManifestError::Ir(IrError::Field {
+                field: "ab_policy".to_string(),
+                detail,
+            })
+        })?;
     }
     Ok(manifest)
 }
@@ -445,6 +448,30 @@ pub fn validate_base_anchored_manifest_snapshot(
             Ok(()) => Vec::new(),
             Err(errors) => errors,
         };
+
+    // Base-anchored quorum integrity: a candidate-added stage must never be
+    // able to reference a base stage in a `quorum` combinator. Otherwise a
+    // candidate could add an aggregator (for example `required = 1` over one
+    // failing base stage plus a passing stage) and excuse the base stage's
+    // rejection without altering any base-anchored stage contract.
+    let base_stage_ids: BTreeSet<&str> = base.stages.iter().map(|c| c.id.as_str()).collect();
+    for cand_contract in &candidate.stages {
+        if base_stage_ids.contains(cand_contract.id.as_str()) {
+            continue;
+        }
+        for combinator in &cand_contract.stage.policy {
+            if let PolicyCombinatorIr::Quorum { stages, .. } = combinator {
+                for member in stages {
+                    if base_stage_ids.contains(member.as_str()) {
+                        violations.push(format!(
+                            "candidate-added stage `{}` quorum references base stage `{member}`",
+                            cand_contract.id
+                        ));
+                    }
+                }
+            }
+        }
+    }
 
     if candidate.default_profile != base.default_profile {
         violations.push(format!(
@@ -1327,5 +1354,92 @@ cmd = ["true"]
             validate_base_anchored_manifest_snapshot(&snapshot(base), &snapshot(&cache), false)
                 .expect_err("cache_inputs change must be rejected");
         assert!(err.iter().any(|m| m.contains("cache_inputs")), "{err:?}");
+    }
+
+    #[test]
+    fn audit130_candidate_added_quorum_over_base_stages_is_rejected() {
+        let base = r#"
+schema = "spawn.gate.v1"
+pipeline = "quorum-anchor"
+[[stage]]
+id = "bad1"
+cmd = ["/bin/false"]
+[[stage]]
+id = "fake_ok"
+cmd = ["/bin/true"]
+"#;
+        let cand = r#"
+schema = "spawn.gate.v1"
+pipeline = "quorum-anchor"
+[[stage]]
+id = "bad1"
+cmd = ["/bin/false"]
+[[stage]]
+id = "fake_ok"
+cmd = ["/bin/true"]
+[[stage]]
+id = "agg"
+depends_on = ["bad1", "fake_ok"]
+builtin = "pass"
+[stage.quorum]
+required = 1
+stages = ["bad1", "fake_ok"]
+"#;
+        let err = validate_base_anchored_manifest_snapshot(&snapshot(base), &snapshot(cand), false)
+            .expect_err("candidate-added quorum over base stages must be rejected");
+        assert!(
+            err.iter()
+                .any(|m| m.contains("candidate-added stage `agg`") && m.contains("bad1")),
+            "errors: {err:?}"
+        );
+    }
+
+    #[test]
+    fn audit130_ab_policy_glob_bounds_are_enforced() {
+        let long_pattern = format!("{}/**", "a/".repeat(65));
+        let manifest = format!(
+            r#"
+schema = "spawn.gate.v1"
+pipeline = "bounds"
+[ab_policy]
+meta_paths = ["{long_pattern}"]
+[[stage]]
+id = "s"
+cmd = ["/bin/true"]
+"#
+        );
+        assert!(
+            compile_manifest(
+                &manifest,
+                &ManifestCompileOptions::local_verify(None, &[], false)
+            )
+            .is_err(),
+            "over-long / too-many-segment ab_policy pattern must be rejected"
+        );
+        assert!(
+            parse_manifest_policy_snapshot(&manifest, ManifestTrustMode::LocalVerify).is_err(),
+            "snapshot parsing must also reject invalid ab_policy patterns"
+        );
+
+        let huge = "a".repeat(5000);
+        let manifest = format!(
+            r#"
+schema = "spawn.gate.v1"
+pipeline = "bounds"
+[ab_policy]
+non_prod_globs = ["{huge}"]
+[[stage]]
+id = "s"
+cmd = ["/bin/true"]
+"#
+        );
+        assert!(
+            compile_manifest(
+                &manifest,
+                &ManifestCompileOptions::local_verify(None, &[], false)
+            )
+            .is_err(),
+            "over-4096-byte ab_policy pattern must be rejected"
+        );
     }
 }
