@@ -1128,6 +1128,9 @@ const CREDENTIAL_ENV_PATH_VARS: &[&str] = &[
     "NPM_CONFIG_USERCONFIG",
     "PGPASSFILE",
     "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "CURL_HOME",
+    "WGETRC",
     "SSH_AUTH_SOCK",
 ];
 
@@ -1161,19 +1164,34 @@ fn lexical_normalize_absolute(path: &Path) -> Option<PathBuf> {
     Some(normalized)
 }
 
-/// Resolve the current process UID's home directory from `/proc/self/status`
-/// and `/etc/passwd` without any `unsafe` code. Used as a fail-closed fallback
-/// when `include_process_home` is active but `$HOME` is unset or empty (for
-/// example `env -i`), so default home credential roots (`~/.ssh`, `~/.aws`,
+/// Resolve the current process UID's home directory without any `unsafe` code:
+/// first through the standard library's deprecated `env::home_dir()` (which
+/// uses NSS/`getpwuid_r` on Unix when `$HOME` is unset or empty), then from
+/// `/proc/self/status` + `/etc/passwd` as a last-resort fallback. Used as a
+/// fail-closed fallback when `include_process_home` is active but the
+/// supplied `HOME` lookup is unset, empty, or non-absolute (for example
+/// `env -i`), so default home credential roots (`~/.ssh`, `~/.aws`,
 /// `~/.config/gh`, ...) are still denied. Returns `None` when the lookup is
 /// unavailable, malformed, or yields a non-absolute home path.
 fn current_uid_home_dir() -> Option<PathBuf> {
+    #[allow(deprecated)]
+    if let Some(home) = std::env::home_dir().and_then(|path| lexical_normalize_absolute(&path)) {
+        return Some(home);
+    }
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let uid = status.lines().find_map(|line| {
         let rest = line.strip_prefix("Uid:")?;
         rest.split_whitespace().next()?.parse::<u32>().ok()
     })?;
     let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    passwd_home_for_uid(&passwd, uid)
+}
+
+/// Return the normalized absolute home directory for `uid` from `/etc/passwd`
+/// contents. Empty, relative, or unnormalizable home fields are skipped so a
+/// malformed/duplicate matching-UID line never short-circuits a later valid
+/// entry.
+fn passwd_home_for_uid(passwd: &str, uid: u32) -> Option<PathBuf> {
     for line in passwd.lines() {
         let mut fields = line.split(':');
         let Some(_name) = fields.next() else {
@@ -1194,8 +1212,10 @@ fn current_uid_home_dir() -> Option<PathBuf> {
         let Some(home) = fields.next() else {
             continue;
         };
-        if uid_field.parse::<u32>().ok() == Some(uid) && !home.is_empty() {
-            return lexical_normalize_absolute(Path::new(home));
+        if uid_field.parse::<u32>().ok() == Some(uid)
+            && let Some(normalized) = lexical_normalize_absolute(Path::new(home))
+        {
+            return Some(normalized);
         }
     }
     None
@@ -3528,7 +3548,9 @@ mod audit97_profile_tests {
     use std::ffi::OsString;
     use std::path::Path;
 
-    use super::{CredentialEnvRoots, current_uid_home_dir, secret_entry_hit_with_roots};
+    use super::{
+        CredentialEnvRoots, current_uid_home_dir, passwd_home_for_uid, secret_entry_hit_with_roots,
+    };
 
     #[test]
     fn audit97_added_credential_env_path_vars_are_denied() {
@@ -3536,6 +3558,9 @@ mod audit97_profile_tests {
             match name {
                 "PGPASSFILE" => Some(OsString::from("/srv/pgpass")),
                 "GIT_CONFIG_GLOBAL" => Some(OsString::from("/srv/gitconfig")),
+                "GIT_CONFIG_SYSTEM" => Some(OsString::from("/srv/git-system-config")),
+                "CURL_HOME" => Some(OsString::from("/srv/curl-home")),
+                "WGETRC" => Some(OsString::from("/srv/wgetrc")),
                 "SSH_AUTH_SOCK" => Some(OsString::from("/srv/ssh-agent/sock")),
                 "AWS_WEB_IDENTITY_TOKEN_FILE" => Some(OsString::from("/srv/aws-web/token")),
                 _ => None,
@@ -3550,6 +3575,9 @@ mod audit97_profile_tests {
         for (path, expected) in [
             ("/srv/pgpass", "PGPASSFILE"),
             ("/srv/gitconfig", "GIT_CONFIG_GLOBAL"),
+            ("/srv/git-system-config", "GIT_CONFIG_SYSTEM"),
+            ("/srv/curl-home", "CURL_HOME"),
+            ("/srv/wgetrc", "WGETRC"),
             ("/srv/ssh-agent/sock", "SSH_AUTH_SOCK"),
             ("/srv/aws-web/token", "AWS_WEB_IDENTITY_TOKEN_FILE"),
         ] {
@@ -3742,5 +3770,23 @@ mod audit97_profile_tests {
                 "resolved UID home must not be /"
             );
         }
+    }
+
+    #[test]
+    fn passwd_lookup_skips_non_absolute_duplicate_uid_entries() {
+        let passwd = "\
+alice:x:1000:1000:Alice:relative/home:/bin/sh\n\
+bob:x:1001:1001:Bob:/home/bob:/bin/sh\n\
+alice2:x:1000:1000:Alice Duplicate:/srv/real-alice:/bin/sh\n";
+        assert_eq!(
+            passwd_home_for_uid(passwd, 1000),
+            Some(std::path::PathBuf::from("/srv/real-alice")),
+            "a non-absolute matching UID line must not abort the /etc/passwd scan"
+        );
+        assert_eq!(
+            passwd_home_for_uid(passwd, 1001),
+            Some(std::path::PathBuf::from("/home/bob"))
+        );
+        assert_eq!(passwd_home_for_uid(passwd, 4242), None);
     }
 }
