@@ -997,38 +997,235 @@ fn create_private_temp_dir(prefix: &str, counter: &AtomicU64) -> Result<PathBuf,
     Err(format!("could not allocate a unique temp dir `{prefix}`"))
 }
 
+/// Process-scoped private `HOME`/`XDG_CONFIG_HOME` directory for git
+/// invocations, with the `(dev, ino)` identity recorded at creation.
+struct IsolatedGitHome {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+/// Return an unpredictable lowercase-hex suffix from `/dev/urandom` (or a
+/// time/PID/counter fallback on non-Unix) so another same-UID process cannot
+/// predict and pre-plant contents inside a spawn-gate temp directory.
+fn random_temp_dir_suffix() -> Result<String, String> {
+    #[cfg(unix)]
+    {
+        let mut bytes = [0u8; 16];
+        let mut source = fs::File::open("/dev/urandom")
+            .map_err(|err| format!("open /dev/urandom for temp dir suffix: {err}"))?;
+        source
+            .read_exact(&mut bytes)
+            .map_err(|err| format!("read /dev/urandom for temp dir suffix: {err}"))?;
+        Ok(crate::cache::encode_hex(&bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        Ok(format!("{nanos:032x}{seq:016x}"))
+    }
+}
+
+/// Open a directory path with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` so a
+/// symlink or non-directory swapped in at the path is rejected atomically.
+#[cfg(unix)]
+fn open_isolated_git_home_dir(path: &Path) -> Result<fs::File, String> {
+    use rustix::fs::{Mode, OFlags};
+    let owned = rustix::fs::openat(
+        rustix::fs::CWD,
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|err| format!("open isolated git home `{}`: {err}", path.display()))?;
+    Ok(fs::File::from(owned))
+}
+
+/// Verify an open isolated git home descriptor: it is an owner-owned `0700`
+/// directory, matches the recorded `(dev, ino)` identity when expected, and is
+/// still completely empty (no planted `.gitconfig`/`git/attributes`/etc.).
+#[cfg(unix)]
+fn check_isolated_git_home_fd(
+    file: &fs::File,
+    path: &Path,
+    expected: Option<(u64, u64)>,
+) -> Result<(u64, u64), String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("fstat isolated git home `{}`: {err}", path.display()))?;
+    if !meta.file_type().is_dir() {
+        return Err(format!(
+            "isolated git home `{}` is not a directory",
+            path.display()
+        ));
+    }
+    if meta.uid() != rustix::process::getuid().as_raw() {
+        return Err(format!(
+            "isolated git home `{}` owner mismatch (uid {}, expected {})",
+            path.display(),
+            meta.uid(),
+            rustix::process::getuid().as_raw()
+        ));
+    }
+    if meta.mode() & 0o777 != 0o700 {
+        return Err(format!(
+            "isolated git home `{}` mode is {:04o}, expected 0700",
+            path.display(),
+            meta.mode() & 0o777
+        ));
+    }
+    if let Some((dev, ino)) = expected
+        && (meta.dev() != dev || meta.ino() != ino)
+    {
+        return Err(format!(
+            "isolated git home `{}` identity changed (expected dev={} ino={}, found dev={} ino={})",
+            path.display(),
+            dev,
+            ino,
+            meta.dev(),
+            meta.ino()
+        ));
+    }
+    let entries = rustix::fs::Dir::read_from(file)
+        .map_err(|err| format!("read isolated git home `{}`: {err}", path.display()))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|err| format!("read isolated git home `{}`: {err}", path.display()))?;
+        let name = entry.file_name().to_bytes();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        return Err(format!(
+            "isolated git home `{}` is not empty (found `{}`); refusing to run git",
+            path.display(),
+            String::from_utf8_lossy(name)
+        ));
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+/// Re-verify a cached isolated git home right before a git invocation.
+fn verify_isolated_git_home(home: &IsolatedGitHome) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let file = open_isolated_git_home_dir(&home.path)?;
+        check_isolated_git_home_fd(&file, &home.path, Some((home.dev, home.ino)))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(&home.path)
+            .map_err(|err| format!("stat isolated git home `{}`: {err}", home.path.display()))?;
+        if !meta.file_type().is_dir() {
+            return Err(format!(
+                "isolated git home `{}` is not a directory",
+                home.path.display()
+            ));
+        }
+        let mut entries = fs::read_dir(&home.path)
+            .map_err(|err| format!("read isolated git home `{}`: {err}", home.path.display()))?;
+        if let Some(entry) = entries.next() {
+            let entry = entry.map_err(|err| {
+                format!("read isolated git home `{}`: {err}", home.path.display())
+            })?;
+            return Err(format!(
+                "isolated git home `{}` is not empty (found `{}`); refusing to run git",
+                home.path.display(),
+                entry.file_name().to_string_lossy()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Create a fresh unpredictable `0700` directory for the isolated git home.
+///
+/// Audit 179 P2-1: the name includes 128 random bits plus the PID so it cannot
+/// be guessed/pre-planted, creation uses an atomic `0700` mkdir mode, and the
+/// resulting descriptor is verified (owner, mode, empty) with its `(dev, ino)`
+/// identity recorded for re-verification before every git spawn.
+fn create_isolated_git_home_dir() -> Result<IsolatedGitHome, String> {
+    reap_stale_temp_dirs_once();
+    let pid = std::process::id();
+    for _attempt in 0..64 {
+        let suffix = random_temp_dir_suffix()?;
+        let candidate = std::env::temp_dir().join(format!("spawn-gate-home-{pid}-{suffix}"));
+        #[cfg(unix)]
+        let res = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder.create(&candidate)
+        };
+        #[cfg(not(unix))]
+        let res = fs::create_dir(&candidate);
+        match res {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    let checked = open_isolated_git_home_dir(&candidate)
+                        .and_then(|file| check_isolated_git_home_fd(&file, &candidate, None));
+                    match checked {
+                        Ok((dev, ino)) => {
+                            return Ok(IsolatedGitHome {
+                                path: candidate,
+                                dev,
+                                ino,
+                            });
+                        }
+                        Err(err) => {
+                            let _ = fs::remove_dir_all(&candidate);
+                            return Err(err);
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    return Ok(IsolatedGitHome {
+                        path: candidate,
+                        dev: 0,
+                        ino: 0,
+                    });
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(format!("create isolated git home: {err}")),
+        }
+    }
+    Err("could not allocate a unique isolated git home directory".to_string())
+}
+
 /// Return a process-scoped private empty `0700` directory used as `HOME` and
 /// `XDG_CONFIG_HOME` for every git invocation so older Git versions (such as
 /// Git 2.20.1, which ignore `GIT_CONFIG_GLOBAL`) cannot read `$HOME/.gitconfig`
 /// or `$XDG_CONFIG_HOME/git/{config,attributes,ignore}`.
+///
+/// Audit 179 P2-1: the hidden directory is unpredictable, created atomically
+/// at mode `0700`, and its recorded `(dev, ino)` identity plus emptiness are
+/// re-verified on every call (i.e. immediately before every git spawn). Any
+/// planted `.gitconfig` or identity swap fails closed.
 fn isolated_git_home_dir() -> Result<PathBuf, String> {
-    static HOME_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
-    static HOME_SEQ: AtomicU64 = AtomicU64::new(0);
+    static HOME_DIR: OnceLock<Mutex<Option<IsolatedGitHome>>> = OnceLock::new();
     let tmp_root = std::env::temp_dir();
     let slot = HOME_DIR.get_or_init(|| Mutex::new(None));
     let mut guard = slot
         .lock()
         .map_err(|_| "isolated git home mutex poisoned".to_string())?;
     if let Some(existing) = guard.as_ref()
-        && existing.parent() == Some(tmp_root.as_path())
-        && let Ok(meta) = fs::symlink_metadata(existing)
-        && meta.file_type().is_dir()
+        && existing.path.parent() == Some(tmp_root.as_path())
     {
-        #[cfg(unix)]
-        let ok_owner = {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            meta.uid() == rustix::process::getuid().as_raw()
-                && (meta.permissions().mode() & 0o777) == 0o700
-        };
-        #[cfg(not(unix))]
-        let ok_owner = true;
-        if ok_owner {
-            return Ok(existing.clone());
-        }
+        verify_isolated_git_home(existing)?;
+        return Ok(existing.path.clone());
     }
-    let created = create_private_temp_dir("spawn-gate-home", &HOME_SEQ)?;
-    *guard = Some(created.clone());
-    Ok(created)
+    let created = create_isolated_git_home_dir()?;
+    let path = created.path.clone();
+    *guard = Some(created);
+    Ok(path)
 }
 
 /// Locate the git subcommand within `args`, skipping global option/value
@@ -2116,12 +2313,6 @@ fn is_default_ignored_untracked(path: &str) -> bool {
     path.split('/').any(|component| component == ".git")
 }
 
-/// Run a git command in the isolated temporary ignore-scan repository without
-/// inheriting operator/system git configuration.
-fn isolated_temp_repo_git(workspace: &Path, args: &[&str]) -> Result<Command, String> {
-    git_command(workspace, args)
-}
-
 fn base_ignored_paths(
     workspace: &Path,
     base_ref: &str,
@@ -2161,7 +2352,7 @@ fn base_ignored_paths(
     }
 
     let temp = TempScanDir::new()?;
-    let init = isolated_temp_repo_git(&temp.path, &["-c", "core.excludesFile=", "init", "-q"])?
+    let init = git_command(&temp.path, &["-c", "core.excludesFile=", "init", "-q"])?
         .output()
         .map_err(|err| format!("init temp ignore scan repo: {err}"))?;
     if !init.status.success() {
@@ -2178,7 +2369,7 @@ fn base_ignored_paths(
         fs::write(&dest, &bytes).map_err(|err| format!("write temp base .gitignore: {err}"))?;
     }
 
-    let mut child = isolated_temp_repo_git(
+    let mut child = git_command(
         &temp.path,
         &[
             "-c",
@@ -7852,6 +8043,99 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit179_p2_1_isolated_git_home_unpredictable_empty_and_identity_checked() {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+        // Two freshly created homes get distinct unpredictable 32-hex suffixes.
+        let first = create_isolated_git_home_dir().expect("first isolated home");
+        let second = create_isolated_git_home_dir().expect("second isolated home");
+        assert_ne!(
+            first.path, second.path,
+            "isolated home dir names must be fresh per creation"
+        );
+        for home in [&first, &second] {
+            let name = home.path.file_name().unwrap().to_str().unwrap();
+            let prefix = format!("spawn-gate-home-{}-", std::process::id());
+            let suffix = name
+                .strip_prefix(&prefix)
+                .expect("isolated home name carries pid + random suffix");
+            assert_eq!(
+                suffix.len(),
+                32,
+                "expected 128-bit hex suffix, got `{suffix}`"
+            );
+            assert!(
+                suffix
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
+                "suffix must be lowercase hex: `{suffix}`"
+            );
+            let meta = fs::symlink_metadata(&home.path).unwrap();
+            assert!(meta.file_type().is_dir());
+            assert_eq!(
+                meta.permissions().mode() & 0o777,
+                0o700,
+                "isolated git home must be created 0700"
+            );
+            assert_eq!(meta.dev(), home.dev);
+            assert_eq!(meta.ino(), home.ino);
+            verify_isolated_git_home(home).expect("fresh empty home verifies");
+        }
+
+        // The process-scoped cached home is verified and empty as well.
+        let cached = isolated_git_home_dir().expect("cached isolated git home");
+        let cached_meta = fs::symlink_metadata(&cached).unwrap();
+        assert!(cached_meta.file_type().is_dir());
+        assert_eq!(cached_meta.permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            fs::read_dir(&cached).unwrap().count(),
+            0,
+            "fresh isolated git home must be empty"
+        );
+
+        // A planted `.gitconfig` inside the recorded home must fail closed.
+        fs::write(
+            first.path.join(".gitconfig"),
+            "[core]\n\tfsmonitor = touch /tmp/pwned\n",
+        )
+        .unwrap();
+        let err =
+            verify_isolated_git_home(&first).expect_err("planted .gitconfig must be rejected");
+        assert!(
+            err.contains("not empty") && err.contains(".gitconfig"),
+            "unexpected error: {err}"
+        );
+        fs::remove_file(first.path.join(".gitconfig")).unwrap();
+        verify_isolated_git_home(&first).expect("empty home verifies again");
+
+        // Replacing the directory at the same path changes (dev, ino): reject.
+        let moved = first.path.with_extension("moved");
+        fs::rename(&first.path, &moved).unwrap();
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(&first.path).unwrap();
+        let err = verify_isolated_git_home(&first).expect_err("replaced home inode must fail");
+        assert!(err.contains("identity changed"), "unexpected error: {err}");
+        fs::remove_dir(&first.path).unwrap();
+        fs::rename(&moved, &first.path).unwrap();
+        verify_isolated_git_home(&first).expect("original home verifies after restore");
+
+        // A symlink swapped in at the home path must be rejected by O_NOFOLLOW.
+        let symlink_target = audit130_tmp("audit179-p2-1-target");
+        fs::remove_dir(&first.path).unwrap();
+        std::os::unix::fs::symlink(&symlink_target, &first.path).unwrap();
+        let err = verify_isolated_git_home(&first).expect_err("symlink home must fail closed");
+        assert!(
+            err.contains("open isolated git home"),
+            "unexpected error: {err}"
+        );
+        fs::remove_file(&first.path).unwrap();
+        let _ = fs::remove_dir_all(&symlink_target);
+        let _ = fs::remove_dir_all(&second.path);
     }
 
     #[cfg(unix)]

@@ -1298,16 +1298,32 @@ fn verify_existing_sealed_snapshot(
     }
 }
 
-/// Reopen a sealed snapshot right before a direct launch and verify its
+/// Reopen a sealed snapshot right before a launch and verify its
 /// `(dev, ino)` identity and SHA-256 against the sealed digest.
 ///
-/// Round 5 Fix 3: `symlink_metadata` is called FIRST and the path must name a
-/// regular file whose `(dev, ino)` already matches the sealed identity before
-/// `File::open` is attempted. A FIFO/socket swapped in at the sealed path
-/// would otherwise make `File::open` block (opening a FIFO O_RDONLY waits for
-/// a writer) and hang the stage far beyond its timeout; the pre-open lstat
-/// rejects it immediately. The opened handle's `fstat` identity and the
-/// streamed SHA-256 are then re-checked as before.
+/// Audit 179 P1-5: the open is atomic and never blocks on a swapped special
+/// file. On Unix the path is opened with
+/// `openat(..., O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)` and the
+/// returned descriptor is `fstat`ed before hashing:
+///
+/// * `O_NOFOLLOW` rejects a symlink swapped in at the sealed path;
+/// * `O_NONBLOCK` means a FIFO swapped in at the sealed path opens immediately
+///   instead of waiting for a writer (which would hang the stage far beyond
+///   its timeout), and the descriptor `fstat` then rejects it as non-regular
+///   before any bytes are read;
+/// * `O_CLOEXEC` keeps the verification descriptor from leaking to any child.
+///
+/// The type check, `(dev, ino)` identity check, and streamed SHA-256 all
+/// operate on that one opened descriptor, so there is no `lstat`/`open` race
+/// in which one inode is inspected and a different one is hashed.
+///
+/// Pre-spawn verification stays strictly bound to the verified sealed
+/// `(dev, ino)` identity: direct launches pass the snapshot path to `sh`/the
+/// kernel and bwrap binds source paths by name, and the direct-launch fd-guard
+/// trampoline closes inherited non-stdio descriptors above 2, so the verified
+/// descriptor cannot be kept open across spawn without weakening those
+/// invariants. The executor re-runs this verification immediately before
+/// `spawn` (and again after direct execution).
 ///
 /// # Errors
 ///
@@ -1315,47 +1331,42 @@ fn verify_existing_sealed_snapshot(
 /// its type/identity changed, or its bytes no longer match the sealed digest.
 pub fn verify_sealed_ref(reference: &SealedRef) -> Result<(), PluginError> {
     let display = reference.path.display().to_string();
-    // Round 5 Fix 3: lstat BEFORE open — reject a swapped FIFO/socket/device
-    // or an identity mismatch without ever blocking in `File::open`.
-    let pre = fs::symlink_metadata(&reference.path).map_err(|err| PluginError::SnapshotVerify {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags};
+        let owned = rustix::fs::openat(
+            rustix::fs::CWD,
+            &reference.path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|err| PluginError::SnapshotVerify {
+            name: display.clone(),
+            detail: format!("open sealed snapshot with O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC: {err}"),
+        })?;
+        fs::File::from(owned)
+    };
+    #[cfg(not(unix))]
+    let file = fs::File::open(&reference.path).map_err(|err| PluginError::SnapshotVerify {
         name: display.clone(),
-        detail: format!("lstat sealed snapshot before open: {err}"),
+        detail: format!("reopen sealed snapshot: {err}"),
     })?;
-    if !pre.file_type().is_file() {
+    // fstat the already-open descriptor (never re-open by path), then reject
+    // any non-regular file before reading a single byte.
+    let metadata = file.metadata().map_err(|err| PluginError::SnapshotVerify {
+        name: display.clone(),
+        detail: format!("fstat sealed snapshot: {err}"),
+    })?;
+    if !metadata.file_type().is_file() {
         return Err(PluginError::SnapshotVerify {
             name: display.clone(),
             detail: format!(
                 "sealed path is not a regular file (file type {:?}); a FIFO/socket \
                  or special file was swapped in at the sealed snapshot path",
-                pre.file_type()
+                metadata.file_type()
             ),
         });
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if pre.dev() != reference.dev || pre.ino() != reference.ino {
-            return Err(PluginError::SnapshotVerify {
-                name: display.clone(),
-                detail: format!(
-                    "pre-open identity mismatch: sealed (dev={},ino={}) path now \
-                     (dev={},ino={}); snapshot was replaced before reopen",
-                    reference.dev,
-                    reference.ino,
-                    pre.dev(),
-                    pre.ino()
-                ),
-            });
-        }
-    }
-    let file = fs::File::open(&reference.path).map_err(|err| PluginError::SnapshotVerify {
-        name: display.clone(),
-        detail: format!("reopen sealed snapshot: {err}"),
-    })?;
-    let metadata = file.metadata().map_err(|err| PluginError::SnapshotVerify {
-        name: display.clone(),
-        detail: format!("fstat sealed snapshot: {err}"),
-    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -3084,6 +3095,78 @@ mod tests {
         assert!(
             matches!(err, PluginError::SnapshotVerify { .. }),
             "expected SnapshotVerify, got {err:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit179_p1_5_verify_sealed_ref_atomic_open_rejects_swapped_fifo_and_symlink() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = unique_temp_dir("audit179-p1-5-sealed-swap");
+        let sealed_bytes = b"#!/bin/sh\necho sealed\n";
+        let sealed_path = dir.join("sealed.sh");
+        fs::write(&sealed_path, sealed_bytes).unwrap();
+        fs::set_permissions(&sealed_path, fs::Permissions::from_mode(0o500)).unwrap();
+        let meta = fs::symlink_metadata(&sealed_path).unwrap();
+        let reference = SealedRef {
+            path: sealed_path.clone(),
+            sha256: crate::cache::sha256_hex(sealed_bytes),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        };
+        verify_sealed_ref(&reference).expect("fresh sealed ref verifies");
+
+        // A symlink swapped in at the sealed path, pointing at a byte-identical
+        // inode whose (dev, ino) matches the sealed reference, must still be
+        // rejected atomically by O_NOFOLLOW (never followed).
+        let symlink_target = dir.join("target.sh");
+        fs::write(&symlink_target, sealed_bytes).unwrap();
+        let target_meta = fs::symlink_metadata(&symlink_target).unwrap();
+        let symlink_path = dir.join("symlink.sh");
+        std::os::unix::fs::symlink(&symlink_target, &symlink_path).unwrap();
+        let symlink_ref = SealedRef {
+            path: symlink_path,
+            sha256: crate::cache::sha256_hex(sealed_bytes),
+            dev: target_meta.dev(),
+            ino: target_meta.ino(),
+        };
+        let err =
+            verify_sealed_ref(&symlink_ref).expect_err("symlink at sealed path must fail closed");
+        assert!(
+            matches!(err, PluginError::SnapshotVerify { .. }),
+            "expected SnapshotVerify, got {err:?}"
+        );
+
+        // Replace the sealed path with a writerless FIFO. The atomic
+        // O_NONBLOCK open returns immediately, and the opened descriptor's
+        // fstat rejects the non-regular type before any bytes are read.
+        fs::remove_file(&sealed_path).unwrap();
+        let mkfifo = std::process::Command::new("mkfifo")
+            .arg(&sealed_path)
+            .status();
+        if !matches!(mkfifo, Ok(status) if status.success()) {
+            // mkfifo unavailable (or not permitted): nothing more to exercise.
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let swapped_ref = SealedRef {
+            path: sealed_path.clone(),
+            sha256: reference.sha256.clone(),
+            dev: reference.dev,
+            ino: reference.ino,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = verify_sealed_ref(&swapped_ref);
+            let _ = tx.send(matches!(result, Err(PluginError::SnapshotVerify { .. })));
+        });
+        let rejected = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("verify_sealed_ref on swapped FIFO returned within 5s (did open block?)");
+        assert!(
+            rejected,
+            "a FIFO swapped at the sealed snapshot path must fail closed with SnapshotVerify"
         );
         let _ = fs::remove_dir_all(&dir);
     }
