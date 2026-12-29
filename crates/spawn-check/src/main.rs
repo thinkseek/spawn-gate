@@ -8,7 +8,8 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
@@ -952,6 +953,10 @@ struct IncludeExportTables {
     /// `src/main.rs` candidates under the file's effective audit root).
     crate_roots: BTreeMap<String, String>,
     files: BTreeSet<String>,
+    /// Audit 185 P2-1: set when the worklist fixed-point solver exhausts its
+    /// evaluation budget before draining. Edge discovery treats this as an
+    /// unresolved edge (exit 2) rather than silently failing open.
+    solver_failure: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1020,6 +1025,7 @@ impl IncludeExportTables {
             parents,
             crate_roots,
             files,
+            solver_failure: None,
         };
         tables.solve_fixed_point();
         tables
@@ -1046,7 +1052,16 @@ impl IncludeExportTables {
     /// fine-grained reverse-dependency worklist with a bounded evaluation
     /// budget (Audit 179 P2-4). Only actions subscribed to a changed
     /// `(scope, name)` or `AllExports(scope)` are re-evaluated.
+    ///
+    /// Audit 185 P2-1: changed dependencies are batched per wave so a growing
+    /// export set does not re-trigger every glob consumer once per added name
+    /// (avoiding O(M^2*G) glob re-copies), and budget exhaustion is recorded
+    /// as a fail-closed solver failure instead of silently dropping aliases.
     fn solve_fixed_point(&mut self) {
+        self.solve_fixed_point_with_budget(None);
+    }
+
+    fn solve_fixed_point_with_budget(&mut self, budget_override: Option<usize>) {
         let mut actions: Vec<(IncludeModuleKey, IncludeExportAction)> = Vec::new();
         for (key, state) in &mut self.states {
             for action in std::mem::take(&mut state.actions) {
@@ -1059,27 +1074,52 @@ impl IncludeExportTables {
         let mut queue: VecDeque<usize> = (0..actions.len()).collect();
         let mut in_queue: Vec<bool> = vec![true; actions.len()];
         let mut reverse_deps: BTreeMap<IncludeDep, BTreeSet<usize>> = BTreeMap::new();
-        let max_evals = actions
-            .len()
-            .saturating_mul(32)
-            .saturating_add(4096)
-            .min(1_000_000);
+        let max_evals = budget_override.unwrap_or_else(|| {
+            actions
+                .len()
+                .saturating_mul(32)
+                .saturating_add(4096)
+                .min(1_000_000)
+        });
         let mut evals = 0usize;
-        while let Some(action_id) = queue.pop_front() {
-            if evals >= max_evals {
+        let mut failure: Option<String> = None;
+        while !queue.is_empty() {
+            // Process every action already queued for this wave, collecting
+            // changed dependencies; waiters are enqueued once after the wave
+            // so globs subscribe to the net export delta instead of being
+            // re-evaluated on every individual export addition.
+            let wave_len = queue.len();
+            let mut wave_changed: BTreeSet<IncludeDep> = BTreeSet::new();
+            let mut budget_hit = false;
+            for _ in 0..wave_len {
+                let Some(action_id) = queue.pop_front() else {
+                    break;
+                };
+                if evals >= max_evals {
+                    budget_hit = true;
+                    break;
+                }
+                evals += 1;
+                in_queue[action_id] = false;
+                let (owner_key, action) = &actions[action_id];
+                let mut deps = Vec::new();
+                let effects = self.evaluate_include_action(owner_key, action, &mut deps);
+                for dep in deps {
+                    reverse_deps.entry(dep).or_default().insert(action_id);
+                }
+                let changed_deps = self.apply_include_action_effects(owner_key, effects);
+                wave_changed.extend(changed_deps);
+            }
+            if budget_hit {
+                failure = Some(format!(
+                    "include alias worklist exhausted evaluation budget ({max_evals} evaluations) \
+                     before convergence with {} pending action(s)",
+                    queue.len().saturating_add(1)
+                ));
                 break;
             }
-            evals += 1;
-            in_queue[action_id] = false;
-            let (owner_key, action) = &actions[action_id];
-            let mut deps = Vec::new();
-            let effects = self.evaluate_include_action(owner_key, action, &mut deps);
-            for dep in deps {
-                reverse_deps.entry(dep).or_default().insert(action_id);
-            }
-            let changed_deps = self.apply_include_action_effects(owner_key, effects);
-            for dep in changed_deps {
-                if let Some(waiters) = reverse_deps.get(&dep) {
+            for dep in &wave_changed {
+                if let Some(waiters) = reverse_deps.get(dep) {
                     for &waiter in waiters {
                         if !in_queue[waiter] {
                             in_queue[waiter] = true;
@@ -1089,6 +1129,7 @@ impl IncludeExportTables {
                 }
             }
         }
+        self.solver_failure = failure;
     }
 
     fn apply_include_action_effects(
@@ -1337,6 +1378,15 @@ impl IncludeExportTables {
                 effects.exports.insert(name.clone());
             }
         }
+        // Audit 185 P1-1: glob imports (`use super::*; go!(...)`) must see the
+        // target scope's private `include_aliases` too (fail-closed privacy
+        // over-approximation), not just its publicly exported names.
+        for name in &state.include_aliases {
+            effects.include_aliases.insert(name.clone());
+            if exported {
+                effects.exports.insert(name.clone());
+            }
+        }
         for (name, targets) in &state.exported_module_aliases {
             effects
                 .module_aliases
@@ -1384,12 +1434,6 @@ impl IncludeExportTables {
             }
         }
         if target == owner_key {
-            for name in &state.include_aliases {
-                effects.include_aliases.insert(name.clone());
-                if exported {
-                    effects.exports.insert(name.clone());
-                }
-            }
             for (name, targets) in &state.module_aliases {
                 effects
                     .module_aliases
@@ -1836,6 +1880,53 @@ fn module_explicit_paths(attrs: &[syn::Attribute]) -> Vec<String> {
     paths
 }
 
+/// Audit 185 P1-3: whether any `use` declaration parsed from a `macro_rules!`
+/// RHS can bind an include macro alias (directly `std::include`, through an
+/// existing alias name, or by renaming a binding to `include`).
+fn macro_items_may_bind_include_alias(
+    items: &[syn::Item],
+    existing_include_aliases: &BTreeSet<String>,
+) -> bool {
+    items.iter().any(|item| match item {
+        syn::Item::Use(use_item) => {
+            use_tree_may_bind_include_alias(&use_item.tree, existing_include_aliases)
+        }
+        // An expansion-generated `extern crate std as s;` can compose with a
+        // later `use s::include as go;` in the invoking module, so treat it as
+        // include-alias-capable and fail closed.
+        syn::Item::ExternCrate(ext) => {
+            matches!(ident_name(&ext.ident).as_str(), "std" | "core")
+        }
+        _ => false,
+    })
+}
+
+fn use_tree_may_bind_include_alias(
+    tree: &syn::UseTree,
+    existing_include_aliases: &BTreeSet<String>,
+) -> bool {
+    match tree {
+        syn::UseTree::Path(path) => {
+            use_tree_may_bind_include_alias(&path.tree, existing_include_aliases)
+        }
+        syn::UseTree::Name(name) => {
+            let leaf = ident_name(&name.ident);
+            leaf == "include" || existing_include_aliases.contains(&leaf)
+        }
+        syn::UseTree::Rename(rename) => {
+            let leaf = ident_name(&rename.ident);
+            leaf == "include"
+                || existing_include_aliases.contains(&leaf)
+                || ident_name(&rename.rename) == "include"
+        }
+        syn::UseTree::Group(group) => group
+            .items
+            .iter()
+            .any(|item| use_tree_may_bind_include_alias(item, existing_include_aliases)),
+        syn::UseTree::Glob(_) => false,
+    }
+}
+
 fn flatten_include_use_tree(
     tree: &syn::UseTree,
     prefix: &mut Vec<String>,
@@ -2105,13 +2196,23 @@ impl AuditEdgeVisitor<'_> {
             {
                 return true;
             }
+            // Audit 185 P1-1: a private ancestor `use std::include as go;`
+            // is visible from descendant modules via `crate::go!`, `super::go!`,
+            // `self::go!` (and deeper `super::super::go!`), even though it is
+            // not publicly re-exported. Treat any resolved scope's
+            // `include_aliases` as visible (fail-closed privacy
+            // over-approximation) rather than restricting to the exact current
+            // or enclosing module.
+            if self
+                .include_tables
+                .state_for_scope(&key.0, &key.1)
+                .is_some_and(|state| state.include_aliases.contains(last))
+            {
+                return true;
+            }
             if key.0 == self.file_key
                 && (key.1 == self.module_scope || key.1 == enclosing_mod)
-                && (self.include_aliases.contains(last)
-                    || self
-                        .include_tables
-                        .state_for_scope(&key.0, &key.1)
-                        .is_some_and(|state| state.include_aliases.contains(last)))
+                && self.include_aliases.contains(last)
             {
                 return true;
             }
@@ -2128,8 +2229,13 @@ impl AuditEdgeVisitor<'_> {
         );
         let mut exports = BTreeSet::new();
         for key in resolved {
-            if let Some(names) = self.include_tables.exports_for_key(&key) {
-                exports.extend(names.iter().cloned());
+            if let Some(state) = self.include_tables.state_for_scope(&key.0, &key.1) {
+                exports.extend(state.exports.iter().cloned());
+                // Audit 185 P1-1: glob/use visibility includes private
+                // `include_aliases` in the target scope (fail-closed privacy
+                // over-approximation) so `use super::*; go!("evil.inc")`
+                // resolves a private ancestor alias.
+                exports.extend(state.include_aliases.iter().cloned());
             }
             if key.0 == self.file_key && key.1 == self.module_scope {
                 exports.extend(self.include_aliases.iter().cloned());
@@ -2442,7 +2548,7 @@ impl AuditEdgeVisitor<'_> {
                     cursor += 1;
                 }
                 let rhs: proc_macro2::TokenStream = tokens[start..end].iter().cloned().collect();
-                self.scan_macro_tokens(&rhs);
+                self.scan_macro_tokens(&rhs, true);
                 idx = if end < tokens.len() { end + 1 } else { end };
                 continue;
             }
@@ -2460,7 +2566,11 @@ impl AuditEdgeVisitor<'_> {
     /// real items, so grouped `use std::{include as inc};`,
     /// `use std::{self as s};`, `extern crate std as s;`, and reverse-order
     /// alias chains cannot hide an aliased include!.
-    fn scan_macro_tokens(&mut self, stream: &proc_macro2::TokenStream) {
+    /// Audit 185 P1-3: when this token stream is a `macro_rules!` expansion
+    /// RHS that can bind an include alias (even through another module's
+    /// `#[macro_use]` expansion), record an unresolved edge so cross-module
+    /// `mk!(); go!("evil.rs")` cannot silently bypass the include audit.
+    fn scan_macro_tokens(&mut self, stream: &proc_macro2::TokenStream, in_macro_rules_rhs: bool) {
         let mut include_items = Vec::new();
         if !collect_macro_include_items(stream, &mut include_items) {
             let line = stream
@@ -2474,18 +2584,87 @@ impl AuditEdgeVisitor<'_> {
             return;
         }
         if !include_items.is_empty() {
+            if in_macro_rules_rhs {
+                let existing_inc = self.include_aliases.clone();
+                let mut generates_include_alias =
+                    macro_items_may_bind_include_alias(&include_items, &existing_inc);
+                if !generates_include_alias {
+                    // Re-run the alias prescan from an empty include-alias set
+                    // to detect aliases that this RHS itself binds (e.g.
+                    // `use std::{self as s}; use s::include as inc;`), without
+                    // mutating the surrounding scope.
+                    let saved_inc = self.include_aliases.clone();
+                    let saved_roots = self.root_aliases.clone();
+                    let saved_mods = self.module_aliases.clone();
+                    self.include_aliases.clear();
+                    self.prescan_include_aliases_from_items(&include_items);
+                    generates_include_alias = !self.include_aliases.is_empty()
+                        || self.root_aliases != saved_roots
+                        || self.module_aliases != saved_mods;
+                    self.include_aliases = saved_inc;
+                    self.root_aliases = saved_roots;
+                    self.module_aliases = saved_mods;
+                }
+                if generates_include_alias {
+                    let line = include_items
+                        .first()
+                        .map_or(0, |item| item.span().start().line);
+                    self.push_unresolved(format!(
+                        "include alias generated by macro_rules! expansion at line {line}"
+                    ));
+                }
+            }
             self.prescan_include_aliases_from_items(&include_items);
         }
-        self.scan_macro_tokens_inner(stream);
+        self.scan_macro_tokens_inner(stream, in_macro_rules_rhs);
     }
 
     #[allow(clippy::too_many_lines)]
-    fn scan_macro_tokens_inner(&mut self, stream: &proc_macro2::TokenStream) {
+    fn scan_macro_tokens_inner(
+        &mut self,
+        stream: &proc_macro2::TokenStream,
+        in_macro_rules_rhs: bool,
+    ) {
         let trees: Vec<proc_macro2::TokenTree> = stream.clone().into_iter().collect();
         let mut i = 0usize;
         while i < trees.len() {
             if let proc_macro2::TokenTree::Group(group) = &trees[i] {
-                self.scan_macro_tokens_inner(&group.stream());
+                self.scan_macro_tokens_inner(&group.stream(), in_macro_rules_rhs);
+                i += 1;
+                continue;
+            }
+            // Audit 185 P1-2: inside a `macro_rules!` RHS a metavariable used
+            // as a macro path (`$m!($p)`, `$path::go!(...)`) is opaque to
+            // static resolution; fail closed with an unresolved edge instead
+            // of silently missing the expansion.
+            if in_macro_rules_rhs
+                && token_is_punct(&trees[i], '$')
+                && matches!(trees.get(i + 1), Some(proc_macro2::TokenTree::Ident(_)))
+            {
+                let mut cursor = i + 2;
+                while matches!(
+                    trees.get(cursor),
+                    Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == ':'
+                ) && matches!(
+                    trees.get(cursor + 1),
+                    Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == ':'
+                ) && matches!(
+                    trees.get(cursor + 2),
+                    Some(proc_macro2::TokenTree::Ident(_))
+                ) {
+                    cursor += 3;
+                }
+                if matches!(
+                    trees.get(cursor),
+                    Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '!'
+                ) {
+                    let line = trees[i].span().start().line;
+                    self.push_unresolved(format!(
+                        "macro invocation via macro_rules metavariable at line {line}"
+                    ));
+                    i = cursor + 1;
+                    continue;
+                }
                 i += 1;
                 continue;
             }
@@ -2833,7 +3012,7 @@ impl<'ast> Visit<'ast> for AuditEdgeVisitor<'_> {
                 ));
             }
         }
-        self.scan_macro_tokens(&node.tokens);
+        self.scan_macro_tokens(&node.tokens, false);
         visit::visit_macro(self, node);
     }
 }
@@ -3020,6 +3199,17 @@ fn collect_audit_state_edges(
     visitor.prescan_include_aliases_from_items(&file.items);
     for item in &file.items {
         visitor.visit_item(item);
+    }
+    if let Some(detail) = &tables.solver_failure {
+        edges.push(AuditEdge {
+            target: String::new(),
+            gated: false,
+            target_force: true,
+            explicit: true,
+            unresolved: Some(detail.clone()),
+            include_context: None,
+            mod_name: None,
+        });
     }
     edges
 }
@@ -4566,7 +4756,7 @@ fn git_config_bool_may_be_true(opt_val: Option<&[u8]>) -> bool {
         || trimmed == b"0")
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct RepoGitOverrides {
     cli_overrides: Vec<String>,
     env_overrides: Vec<(Vec<u8>, &'static str)>,
@@ -4584,15 +4774,104 @@ fn hardened_git_command_base(git_bin: &Path, repo: &str) -> Result<Command, Stri
     Ok(command)
 }
 
+/// Audit 185 P2-2: `GIT_NO_LAZY_FETCH` landed in Git 2.45.0, so repositories
+/// carrying partial-clone/promisor configuration are rejected on older Git
+/// versions instead of assuming the lazy-fetch disable env is honored.
+const GIT_NO_LAZY_FETCH_MIN_VERSION: (u32, u32) = (2, 45);
+
+/// Audit 185 P2-3: bounded wall-clock budget for the `git config --includes`
+/// probe so a hostile `.git/config` `[include] path = <FIFO>` cannot hang
+/// `spawn-check` forever.
+const GIT_CONFIG_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn drain_child_pipe<R: std::io::Read + Send + 'static>(
+    pipe: Option<R>,
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        let _ = tx.send(buf);
+    });
+    rx
+}
+
+/// Run a subprocess with a bounded wall-clock timeout, draining stdout/stderr
+/// on reader threads. On timeout the child is killed and reaped and `Err` is
+/// returned so callers fail closed.
+fn run_command_with_timeout(mut command: Command, timeout: Duration) -> Result<Output, String> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|err| format!("spawn subprocess with timeout failed: {err}"))?;
+    let stdout_rx = drain_child_pipe(child.stdout.take());
+    let stderr_rx = drain_child_pipe(child.stderr.take());
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("wait on subprocess with timeout failed: {err}"));
+            }
+        }
+    };
+    if timed_out {
+        return Err(format!(
+            "timed out after {} ms (child killed)",
+            timeout.as_millis()
+        ));
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let drain_timeout = remaining.max(Duration::from_millis(250));
+    let stdout = stdout_rx
+        .recv_timeout(drain_timeout)
+        .map_err(|_| "timed out draining subprocess stdout".to_string())?;
+    let stderr = stderr_rx
+        .recv_timeout(drain_timeout)
+        .map_err(|_| "timed out draining subprocess stderr".to_string())?;
+    let status = status.ok_or_else(|| "subprocess status unavailable".to_string())?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// Enumerate effective repository config (local + worktree config + `--includes`)
 /// using NUL-delimited raw bytes, enforce Git version fail-closed gates
-/// (`< 2.32` partial-clone/promisor rejection; `< 2.31` rejection of `=`/non-UTF-8
+/// (`< 2.45` partial-clone/promisor rejection; `< 2.31` rejection of `=`/non-UTF-8
 /// dangerous keys), and build CLI (`-c`) and env (`GIT_CONFIG_COUNT`) overrides
-/// (Audit 179 P0-1 / P2-1).
+/// (Audit 179 P0-1 / P2-1; Audit 185 P2-2/P2-3).
 fn repo_git_hardening_overrides(
     git_bin: &Path,
     repo: &str,
     version: (u32, u32),
+) -> Result<RepoGitOverrides, String> {
+    repo_git_hardening_overrides_with_timeout(git_bin, repo, version, GIT_CONFIG_PROBE_TIMEOUT)
+}
+
+fn repo_git_hardening_overrides_with_timeout(
+    git_bin: &Path,
+    repo: &str,
+    version: (u32, u32),
+    timeout: Duration,
 ) -> Result<RepoGitOverrides, String> {
     let mut probe = Command::new(git_bin);
     probe.arg("--no-pager").arg("-C").arg(repo);
@@ -4601,8 +4880,7 @@ fn repo_git_hardening_overrides(
     }
     harden_git_environment(&mut probe, Some(repo))?;
     probe.args(["config", "--includes", "--list", "-z"]);
-    let out = probe
-        .output()
+    let out = run_command_with_timeout(probe, timeout)
         .map_err(|err| format!("git config hardening probe failed: {err}"))?;
     if !out.status.success() {
         return Err(format!(
@@ -4625,20 +4903,26 @@ fn repo_git_hardening_overrides(
         };
         match kind {
             DangerousGitConfigKey::PartialClone => {
-                if version < (2, 32) {
+                if version < GIT_NO_LAZY_FETCH_MIN_VERSION {
                     return Err(format!(
                         "refusing repository with extensions.partialclone on git {}.{} \
-                         (git >= 2.32 required for GIT_NO_LAZY_FETCH)",
-                        version.0, version.1
+                         (git >= {}.{} required for GIT_NO_LAZY_FETCH)",
+                        version.0,
+                        version.1,
+                        GIT_NO_LAZY_FETCH_MIN_VERSION.0,
+                        GIT_NO_LAZY_FETCH_MIN_VERSION.1
                     ));
                 }
             }
             DangerousGitConfigKey::RemotePromisor => {
-                if version < (2, 32) && git_config_bool_may_be_true(opt_val) {
+                if version < GIT_NO_LAZY_FETCH_MIN_VERSION && git_config_bool_may_be_true(opt_val) {
                     return Err(format!(
                         "refusing repository with remote.*.promisor=true on git {}.{} \
-                         (git >= 2.32 required for GIT_NO_LAZY_FETCH)",
-                        version.0, version.1
+                         (git >= {}.{} required for GIT_NO_LAZY_FETCH)",
+                        version.0,
+                        version.1,
+                        GIT_NO_LAZY_FETCH_MIN_VERSION.0,
+                        GIT_NO_LAZY_FETCH_MIN_VERSION.1
                     ));
                 }
                 raw_overrides.insert((raw_key.to_vec(), "false"));
@@ -7565,5 +7849,252 @@ mod audit179_main_tests {
         assert!(git_config_bool_may_be_true(Some(b"true")));
         assert!(!git_config_bool_may_be_true(Some(b"false")));
         assert!(!git_config_bool_may_be_true(Some(b"0")));
+    }
+}
+
+#[cfg(test)]
+mod audit185_main_tests {
+    //! Audit 185 unit regression tests for solver fail-closed budget
+    //! exhaustion + M=300/G=100 glob fan-in (P2-1), Git 2.45 lazy-fetch
+    //! version gate (P2-2), and bounded FIFO include probe timeout (P2-3).
+    use super::j_slim_support::JTempDir;
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn p2_1_m300_g100_glob_fan_in_fast_without_budget_exhaustion() {
+        let root = PathBuf::from("/audit185_m300_g100");
+        let file_key = "/audit185_m300_g100/src/lib.rs".to_string();
+        let mut src = String::new();
+        src.push_str("mod m {\n");
+        for i in 0..300 {
+            let _ = writeln!(src, "    pub use std::include as a{i};");
+        }
+        src.push_str("}\n");
+        for g in 0..100 {
+            if g == 0 {
+                src.push_str(
+                    "mod g0 {\n    use crate::m::*;\n    pub fn f() { a0!(\"evil.inc\"); }\n}\n",
+                );
+            } else {
+                let _ = writeln!(src, "mod g{g} {{ use crate::m::*; }}");
+            }
+        }
+        let parsed_file = syn::parse_file(&src).expect("M300/G100 fixture parses");
+        let parsed = BTreeMap::from([(file_key.clone(), parsed_file)]);
+        let root_for = BTreeMap::from([(file_key.clone(), root.join("src"))]);
+
+        let start = Instant::now();
+        let tables = IncludeExportTables::build(&parsed, &root_for);
+        assert!(
+            tables.solver_failure.is_none(),
+            "valid M=300 G=100 fixture must not exhaust solver budget: {:?}",
+            tables.solver_failure
+        );
+        let edges = collect_audit_state_edges(&file_key, false, &parsed, &root_for, &tables);
+        let elapsed = start.elapsed();
+        assert!(
+            edges.iter().any(|e| e.target.ends_with("/src/evil.inc")),
+            "glob import must resolve a0 and emit evil.inc edge: {edges:?}"
+        );
+        assert!(
+            edges.iter().all(|e| e.unresolved.is_none()),
+            "valid M=300 G=100 fixture must not emit unresolved edges: {edges:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "M=300 G=100 glob fan-in must finish in < 1s, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn p2_1_solver_budget_exhaustion_fails_closed_as_unresolved_edge() {
+        let root = PathBuf::from("/audit185_budget");
+        let file_key = "/audit185_budget/src/lib.rs".to_string();
+        let parsed_file = syn::parse_file("use crate::m::go;\ngo!(\"evil.inc\");\n")
+            .expect("budget fixture parses");
+        let parsed = BTreeMap::from([(file_key.clone(), parsed_file)]);
+        let root_for = BTreeMap::from([(file_key.clone(), root.join("src"))]);
+        let mut tables = IncludeExportTables {
+            states: BTreeMap::from([(
+                (file_key.clone(), Vec::new()),
+                IncludeModuleState {
+                    actions: vec![IncludeExportAction::Use {
+                        segments: vec!["crate".to_string(), "m".to_string(), "go".to_string()],
+                        bound: "go".to_string(),
+                        exported: false,
+                    }],
+                    ..IncludeModuleState::default()
+                },
+            )]),
+            parents: BTreeMap::new(),
+            crate_roots: BTreeMap::new(),
+            files: BTreeSet::from([file_key.clone()]),
+            solver_failure: None,
+        };
+        tables.solve_fixed_point_with_budget(Some(0));
+        assert!(
+            tables
+                .solver_failure
+                .as_deref()
+                .is_some_and(|detail| detail.contains("exhausted evaluation budget")),
+            "budget exhaustion must record solver_failure: {:?}",
+            tables.solver_failure
+        );
+
+        let edges = collect_audit_state_edges(&file_key, false, &parsed, &root_for, &tables);
+        assert!(
+            edges.iter().any(|edge| edge
+                .unresolved
+                .as_deref()
+                .is_some_and(|detail| detail.contains("exhausted evaluation budget"))),
+            "budget exhaustion must surface as an unresolved edge (exit 2): {edges:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn p2_2_git_no_lazy_fetch_version_gate_is_2_45() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert_eq!(GIT_NO_LAZY_FETCH_MIN_VERSION, (2, 45));
+        let tmp = JTempDir::new("a185", "p22-version-gate");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).expect("create repo dir");
+        let script = tmp.path().join("fake-git");
+        fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'extensions.partialclone\\000origin\\000'\n",
+        )
+        .expect("write fake git");
+        let mut perms = fs::metadata(&script).expect("stat fake git").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).expect("chmod fake git");
+        let repo_str = repo.to_string_lossy().into_owned();
+
+        let err = repo_git_hardening_overrides_with_timeout(
+            &script,
+            &repo_str,
+            (2, 44),
+            Duration::from_secs(2),
+        )
+        .expect_err("partialclone on git 2.44 must be rejected");
+        assert!(
+            err.contains("2.45"),
+            "version gate error must name 2.45: {err}"
+        );
+        repo_git_hardening_overrides_with_timeout(
+            &script,
+            &repo_str,
+            (2, 45),
+            Duration::from_secs(2),
+        )
+        .expect("partialclone on git 2.45 is gated by GIT_NO_LAZY_FETCH support");
+
+        fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'remote.origin.promisor\\000true\\000'\n",
+        )
+        .expect("rewrite fake git for promisor");
+        let err = repo_git_hardening_overrides_with_timeout(
+            &script,
+            &repo_str,
+            (2, 44),
+            Duration::from_secs(2),
+        )
+        .expect_err("promisor=true on git 2.44 must be rejected");
+        assert!(err.contains("2.45"), "{err}");
+        let ok = repo_git_hardening_overrides_with_timeout(
+            &script,
+            &repo_str,
+            (2, 45),
+            Duration::from_secs(2),
+        )
+        .expect("promisor=true on git 2.45 is allowed with override");
+        assert!(
+            ok.cli_overrides
+                .iter()
+                .any(|arg| arg == "remote.origin.promisor=false"),
+            "promisor must be overridden false on git 2.45: {:?}",
+            ok.cli_overrides
+        );
+    }
+
+    #[cfg(unix)]
+    fn find_git_in_path() -> Option<PathBuf> {
+        let path_var = std::env::var_os("PATH")?;
+        std::env::split_paths(&path_var)
+            .map(|dir| dir.join("git"))
+            .find(|candidate| candidate.is_file())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn p2_3_git_config_probe_blocks_on_fifo_include_with_bounded_timeout() {
+        let Some(git_bin) = find_git_in_path() else {
+            // No git available in PATH: nothing to probe in this environment.
+            return;
+        };
+        let tmp = JTempDir::new("a185", "p23-fifo-probe");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).expect("create repo dir");
+        let init = Command::new(&git_bin)
+            .arg("init")
+            .arg("-q")
+            .arg(&repo)
+            .status()
+            .expect("run git init");
+        assert!(init.success(), "git init must succeed");
+
+        let fifo = tmp.path().join("blocking-fifo");
+        let mkfifo = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(mkfifo.success(), "mkfifo must succeed");
+
+        let config_path = repo.join(".git/config");
+        let mut config = fs::read_to_string(&config_path).expect("read repo config");
+        let _ = writeln!(config, "[include]\n\tpath = {}", fifo.display());
+        fs::write(&config_path, config).expect("write repo config with FIFO include");
+
+        let repo_str = repo.to_string_lossy().into_owned();
+        let start = Instant::now();
+        let err = repo_git_hardening_overrides_with_timeout(
+            &git_bin,
+            &repo_str,
+            (2, 52),
+            Duration::from_millis(300),
+        )
+        .expect_err("FIFO include must fail closed via bounded timeout");
+        let elapsed = start.elapsed();
+        assert!(
+            err.contains("timed out"),
+            "FIFO include error must describe timeout: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "FIFO include probe must be killed promptly, took {elapsed:?}"
+        );
+
+        // A clean repo still probes successfully after the timeout path.
+        let clean_repo = tmp.path().join("clean-repo");
+        fs::create_dir_all(&clean_repo).expect("create clean repo dir");
+        assert!(
+            Command::new(&git_bin)
+                .arg("init")
+                .arg("-q")
+                .arg(&clean_repo)
+                .status()
+                .expect("run git init clean")
+                .success()
+        );
+        repo_git_hardening_overrides_with_timeout(
+            &git_bin,
+            &clean_repo.to_string_lossy(),
+            (2, 52),
+            Duration::from_secs(2),
+        )
+        .expect("clean repo probe must still succeed after timeout");
     }
 }

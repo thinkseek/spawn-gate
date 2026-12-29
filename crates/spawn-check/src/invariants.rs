@@ -507,6 +507,11 @@ struct PurityVisitor<'a> {
     /// (`SystemTime` / `Instant`), used to flag `<local>.elapsed()` (Audit 67
     /// P2-2).
     clock_locals: BTreeMap<String, &'static str>,
+    /// Audit 185 P1-4: local variables bound to tuple/array values carrying
+    /// clock elements (`let p = (start,);`, `let a = [start];`) so later
+    /// destructuring (`let (t,) = p;`, `let [t] = a;`, `match p { (t,) => .. }`)
+    /// and field/index access (`p.0.elapsed()`) propagate clock types.
+    clock_containers: BTreeMap<String, ClockShape>,
     /// `const` / `static` bindings in scope whose type or initializer resolves
     /// to a clock (`SystemTime` / `Instant`), e.g. `const E: SystemTime = ...`
     /// (Audit 135 P1-4).
@@ -576,10 +581,13 @@ struct PurityVisitor<'a> {
     /// inference (`Bound(type_name)` binds a type, `Shadowed` hides an outer
     /// binding).
     temp_local_types: RefCell<BTreeMap<String, TempBinding<String>>>,
+    /// Audit 185 P1-4: temporary tuple/array clock-shape overrides active
+    /// during immutable expression inference.
+    temp_clock_containers: RefCell<BTreeMap<String, TempBinding<ClockShape>>>,
     /// Pending closure-parameter clock binding keyed by closure node pointer,
     /// installed by `visit_expr_method_call` / `visit_expr_call` for adapter
-    /// arguments.
-    pending_closure_clocks: RefCell<BTreeMap<usize, &'static str>>,
+    /// arguments. Each entry maps closure parameter indices to their clock.
+    pending_closure_clocks: RefCell<BTreeMap<usize, Vec<(usize, &'static str)>>>,
 }
 
 #[derive(Clone)]
@@ -588,9 +596,43 @@ enum TempBinding<T> {
     Bound(T),
 }
 
+/// Audit 185 P1-4: inferred clock shape of a local/value. `Tuple` preserves
+/// per-element shapes (including `Unknown`) and `Array` carries the element
+/// shape so destructuring matches the right tuple field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ClockShape {
+    Unknown,
+    Clock(&'static str),
+    Tuple(Vec<ClockShape>),
+    Array(Box<ClockShape>),
+}
+
+impl ClockShape {
+    fn flatten_clock(&self) -> Option<&'static str> {
+        match self {
+            ClockShape::Clock(clock) => Some(*clock),
+            ClockShape::Tuple(elems) => elems.iter().find_map(ClockShape::flatten_clock),
+            ClockShape::Array(elem) => elem.flatten_clock(),
+            ClockShape::Unknown => None,
+        }
+    }
+
+    fn tuple_field(&self, index: usize) -> Option<&ClockShape> {
+        match self {
+            ClockShape::Tuple(elems) => elems.get(index),
+            _ => None,
+        }
+    }
+
+    fn is_container(&self) -> bool {
+        matches!(self, ClockShape::Tuple(_) | ClockShape::Array(_))
+    }
+}
+
 #[derive(Default)]
 struct PatternBindings {
     clocks: Vec<(String, &'static str)>,
+    containers: Vec<(String, ClockShape)>,
     types: Vec<(String, String)>,
     trait_bounds: Vec<(String, Vec<String>)>,
 }
@@ -616,6 +658,7 @@ impl<'a> PurityVisitor<'a> {
             enclosing_self_type: None,
             enclosing_self_clock: None,
             clock_locals: BTreeMap::new(),
+            clock_containers: BTreeMap::new(),
             clock_consts: BTreeMap::new(),
             const_types: BTreeMap::new(),
             clock_assoc_consts: BTreeMap::new(),
@@ -637,6 +680,7 @@ impl<'a> PurityVisitor<'a> {
             inference_depth: Cell::new(0),
             temp_clock_locals: RefCell::new(BTreeMap::new()),
             temp_local_types: RefCell::new(BTreeMap::new()),
+            temp_clock_containers: RefCell::new(BTreeMap::new()),
             pending_closure_clocks: RefCell::new(BTreeMap::new()),
         }
     }
@@ -648,6 +692,7 @@ impl<'a> PurityVisitor<'a> {
 
     fn with_fn_scope(&mut self, sig: &syn::Signature, walk: impl FnOnce(&mut Self)) {
         let parent_clocks = std::mem::take(&mut self.clock_locals);
+        let parent_containers = std::mem::take(&mut self.clock_containers);
         let parent_local_types = std::mem::take(&mut self.local_types);
         let parent_local_traits = std::mem::take(&mut self.local_trait_bounds);
         let parent_bounds = self.type_param_bounds.clone();
@@ -656,6 +701,7 @@ impl<'a> PurityVisitor<'a> {
         walk(self);
         self.clear_inference_memo();
         self.clock_locals = parent_clocks;
+        self.clock_containers = parent_containers;
         self.local_types = parent_local_types;
         self.local_trait_bounds = parent_local_traits;
         self.type_param_bounds = parent_bounds;
@@ -897,6 +943,7 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
         self.visit_expr(&node.expr);
         for arm in &node.arms {
             let saved_clocks = self.clock_locals.clone();
+            let saved_containers = self.clock_containers.clone();
             let saved_types = self.local_types.clone();
             let saved_traits = self.local_trait_bounds.clone();
             let mut bound_names = Vec::new();
@@ -907,10 +954,49 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
             self.clear_inference_memo();
             visit::visit_arm(self, arm);
             self.clock_locals = saved_clocks;
+            self.clock_containers = saved_containers;
             self.local_types = saved_types;
             self.local_trait_bounds = saved_traits;
             self.clear_inference_memo();
         }
+    }
+
+    fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
+        // Audit 185 P1-4: bind loop pattern variables to the iterable's
+        // element clock (`for t in [start]`, `for t in o`) and restore them
+        // after the loop body.
+        self.visit_expr(&node.expr);
+        let saved_clocks = self.clock_locals.clone();
+        let saved_containers = self.clock_containers.clone();
+        let saved_types = self.local_types.clone();
+        let saved_traits = self.local_trait_bounds.clone();
+        let mut bound_names = Vec::new();
+        pat_bound_idents(&node.pat, &mut bound_names);
+        let mut bindings = PatternBindings::default();
+        let iterable_shape = self.expr_clock_shape(&node.expr).map(|shape| match shape {
+            ClockShape::Array(elem) => *elem,
+            other => other,
+        });
+        if let Some(shape) = iterable_shape.filter(|shape| shape.flatten_clock().is_some()) {
+            Self::collect_pattern_bindings_from_shape(&node.pat, &shape, &mut bindings);
+        } else if let Some(clock) = self
+            .receiver_clock_type(&node.expr)
+            .or_else(|| self.element_clock(&node.expr))
+        {
+            collect_pattern_clock(&node.pat, clock, &mut bindings);
+        }
+        self.apply_pattern_bindings(&bound_names, bindings);
+        self.clear_inference_memo();
+        for attr in &node.attrs {
+            self.visit_attribute(attr);
+        }
+        self.visit_pat(&node.pat);
+        self.visit_block(&node.body);
+        self.clock_locals = saved_clocks;
+        self.clock_containers = saved_containers;
+        self.local_types = saved_types;
+        self.local_trait_bounds = saved_traits;
+        self.clear_inference_memo();
     }
 
     fn visit_expr_let(&mut self, node: &'ast syn::ExprLet) {
@@ -932,6 +1018,7 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
         // never leak into sibling functions or later blocks.
         let parent_aliases = self.aliases.clone();
         let parent_clocks = self.clock_locals.clone();
+        let parent_containers = self.clock_containers.clone();
         let parent_local_types = self.local_types.clone();
         let parent_local_traits = self.local_trait_bounds.clone();
         let parent_clock_consts = self.clock_consts.clone();
@@ -979,6 +1066,7 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
         visit::visit_block(self, node);
         self.aliases = parent_aliases;
         self.clock_locals = parent_clocks;
+        self.clock_containers = parent_containers;
         self.local_types = parent_local_types;
         self.local_trait_bounds = parent_local_traits;
         self.clock_consts = parent_clock_consts;
@@ -1070,18 +1158,23 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
     }
 
     fn visit_expr_call(&mut self, node: &'ast ExprCall) {
-        // Audit 179 P2-3: propagate receiver clock into UFCS closure adapters
-        // (`Option::map(o, |t| t.elapsed())`, `Option::and_then(o, |t| ...)`).
+        // Audit 179 P2-3 / Audit 185 P1-5: propagate receiver clock into UFCS
+        // closure adapters (`Option::map(o, |t| ...)`, `Option::map_or(o, d,
+        // |t| ...)`, `Iterator::fold(it, init, |acc, t| ...)`, etc.), binding
+        // the clock element parameter at the right closure parameter index.
         let mut pending_closure_key = None;
-        if let Some((receiver, closure_arg, _)) = ufcs_closure_adapter_args(node)
-            && let Expr::Closure(closure) = peel_expr_wrappers(closure_arg)
-            && let Some(clock) = self
-                .receiver_clock_type(receiver)
-                .or_else(|| self.element_clock(receiver))
+        if let Some(adapter) = ufcs_closure_adapter(node)
+            && let Expr::Closure(closure) = peel_expr_wrappers(adapter.closure_arg)
         {
-            let key = std::ptr::from_ref(closure) as usize;
-            self.pending_closure_clocks.borrow_mut().insert(key, clock);
-            pending_closure_key = Some(key);
+            let bindings =
+                self.closure_adapter_bindings(adapter.spec, adapter.receiver, adapter.default_arg);
+            if !bindings.is_empty() {
+                let key = std::ptr::from_ref(closure) as usize;
+                self.pending_closure_clocks
+                    .borrow_mut()
+                    .insert(key, bindings);
+                pending_closure_key = Some(key);
+            }
         }
         visit::visit_expr_call(self, node);
         if let Some(key) = pending_closure_key {
@@ -1091,22 +1184,27 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
 
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
         let method = ident_name(&node.method);
-        // Audit 167 P2-3 / Audit 179 P2-3: for closure-taking adapters, bind
-        // the closure's first parameter to the receiver's clock while visiting
-        // the closure body.
+        // Audit 167 P2-3 / Audit 179 P2-3 / Audit 185 P1-5: for closure-taking
+        // adapters, bind the clock element closure parameter(s) to the
+        // receiver's clock while visiting the closure body.
         let mut pending_closure_key = None;
-        if matches!(
-            method.as_str(),
-            "map" | "and_then" | "filter_map" | "filter" | "take_while" | "skip_while"
-        ) && let Some(arg) = node.args.first()
+        if let Some(spec) = closure_adapter_spec(&method)
+            && let Some(arg) = node.args.get(spec.closure_arg_index)
             && let Expr::Closure(closure) = peel_expr_wrappers(arg)
-            && let Some(clock) = self
-                .receiver_clock_type(&node.receiver)
-                .or_else(|| self.element_clock(&node.receiver))
         {
-            let key = std::ptr::from_ref(closure) as usize;
-            self.pending_closure_clocks.borrow_mut().insert(key, clock);
-            pending_closure_key = Some(key);
+            let default_arg = if matches!(spec.kind, ClosureAdapterKind::TransformingDefault) {
+                node.args.first()
+            } else {
+                None
+            };
+            let bindings = self.closure_adapter_bindings(spec, &node.receiver, default_arg);
+            if !bindings.is_empty() {
+                let key = std::ptr::from_ref(closure) as usize;
+                self.pending_closure_clocks
+                    .borrow_mut()
+                    .insert(key, bindings);
+                pending_closure_key = Some(key);
+            }
         }
         // Audit 67 P2-2: `.elapsed()` on a `SystemTime` / `Instant` receiver is
         // a wall-clock/monotonic-clock read even when the receiver is the
@@ -1142,13 +1240,16 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
             return;
         }
         let saved_clocks = self.clock_locals.clone();
+        let saved_containers = self.clock_containers.clone();
         let saved_types = self.local_types.clone();
         let saved_traits = self.local_trait_bounds.clone();
         let mut bindings = PatternBindings::default();
-        if let Some(clock) = pending_clock
-            && let Some(first) = node.inputs.first()
-        {
-            collect_pattern_clock(first, clock, &mut bindings);
+        if let Some(pending) = pending_clock {
+            for (param_index, clock) in pending {
+                if let Some(input) = node.inputs.get(param_index) {
+                    collect_pattern_clock(input, clock, &mut bindings);
+                }
+            }
         }
         for input in &node.inputs {
             if let syn::Pat::Type(pat_type) = input {
@@ -1159,6 +1260,7 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
         self.clear_inference_memo();
         visit::visit_expr_closure(self, node);
         self.clock_locals = saved_clocks;
+        self.clock_containers = saved_containers;
         self.local_types = saved_types;
         self.local_trait_bounds = saved_traits;
         self.clear_inference_memo();
@@ -1413,19 +1515,28 @@ impl PurityVisitor<'_> {
     fn apply_pattern_bindings(&mut self, shadowed: &[String], bindings: PatternBindings) {
         for name in shadowed {
             self.clock_locals.remove(name);
+            self.clock_containers.remove(name);
             self.local_types.remove(name);
             self.local_trait_bounds.remove(name);
         }
         for (name, ty) in bindings.types {
+            self.clock_containers.remove(&name);
             self.local_types.insert(name, ty);
         }
         for (name, bounds) in bindings.trait_bounds {
             self.local_trait_bounds.insert(name, bounds);
         }
         for (name, clock) in bindings.clocks {
+            self.clock_containers.remove(&name);
             self.clock_locals.insert(name.clone(), clock);
             self.local_types.remove(&name);
             self.local_trait_bounds.remove(&name);
+        }
+        for (name, shape) in bindings.containers {
+            self.clock_locals.remove(&name);
+            self.local_types.remove(&name);
+            self.local_trait_bounds.remove(&name);
+            self.clock_containers.insert(name, shape);
         }
     }
 
@@ -1436,8 +1547,8 @@ impl PurityVisitor<'_> {
     }
 
     fn collect_ident_from_type(&self, name: String, ty: &syn::Type, out: &mut PatternBindings) {
-        if let Some(clock) = self.type_clock(ty) {
-            out.clocks.push((name, clock));
+        if let Some(shape) = self.type_clock_shape(ty) {
+            Self::bind_shape_to_ident(name, shape, out);
         } else {
             let names = self.resolve_type_names(ty);
             if let Some(first) = names.first() {
@@ -1446,6 +1557,166 @@ impl PurityVisitor<'_> {
                     out.trait_bounds.push((name, names[1..].to_vec()));
                 }
             }
+        }
+    }
+
+    fn bind_shape_to_ident(name: String, shape: ClockShape, out: &mut PatternBindings) {
+        match shape {
+            ClockShape::Clock(clock) => out.clocks.push((name, clock)),
+            shape if shape.is_container() => out.containers.push((name, shape)),
+            _ => {}
+        }
+    }
+
+    /// Audit 185 P1-4: clock shape of a declared type (`(Instant,)`,
+    /// `[Instant; 2]`, `[Instant]`, `Option<Instant>`), or `None` for
+    /// non-clock user types so ordinary type-name binding still applies.
+    fn type_clock_shape(&self, ty: &syn::Type) -> Option<ClockShape> {
+        match peel_type_wrappers(ty) {
+            syn::Type::Tuple(ty_tuple) => Some(ClockShape::Tuple(
+                ty_tuple
+                    .elems
+                    .iter()
+                    .map(|elem| self.type_clock_shape(elem).unwrap_or(ClockShape::Unknown))
+                    .collect(),
+            )),
+            syn::Type::Array(array) => Some(ClockShape::Array(Box::new(
+                self.type_clock_shape(&array.elem)
+                    .unwrap_or(ClockShape::Unknown),
+            ))),
+            syn::Type::Slice(slice) => Some(ClockShape::Array(Box::new(
+                self.type_clock_shape(&slice.elem)
+                    .unwrap_or(ClockShape::Unknown),
+            ))),
+            _ => self.type_clock(ty).map(ClockShape::Clock),
+        }
+    }
+
+    /// Audit 185 P1-4: clock shape of an expression (tuple/array literals,
+    /// variables bound to tuple/array clock shapes, field/index access, and
+    /// scalar clock receivers).
+    fn expr_clock_shape(&self, expr: &Expr) -> Option<ClockShape> {
+        match peel_expr_wrappers(expr) {
+            Expr::Tuple(tuple) => Some(ClockShape::Tuple(
+                tuple
+                    .elems
+                    .iter()
+                    .map(|elem| self.expr_clock_shape(elem).unwrap_or(ClockShape::Unknown))
+                    .collect(),
+            )),
+            Expr::Array(array) => {
+                let elem_shape = array
+                    .elems
+                    .iter()
+                    .find_map(|elem| {
+                        self.expr_clock_shape(elem)
+                            .filter(ClockShape::is_container)
+                            .or_else(|| {
+                                self.expr_clock_shape(elem)
+                                    .filter(|shape| shape.flatten_clock().is_some())
+                            })
+                    })
+                    .unwrap_or(ClockShape::Unknown);
+                Some(ClockShape::Array(Box::new(elem_shape)))
+            }
+            Expr::Repeat(repeat) => Some(ClockShape::Array(Box::new(
+                self.expr_clock_shape(&repeat.expr)
+                    .unwrap_or(ClockShape::Unknown),
+            ))),
+            Expr::Path(path) if path.qself.is_none() && path.path.segments.len() == 1 => {
+                let name = ident_name(&path.path.segments.first()?.ident);
+                if let Some(override_shape) = self.temp_clock_containers.borrow().get(&name) {
+                    return match override_shape {
+                        TempBinding::Bound(shape) => Some(shape.clone()),
+                        TempBinding::Shadowed => None,
+                    };
+                }
+                if let Some(shape) = self.clock_containers.get(&name) {
+                    return Some(shape.clone());
+                }
+                self.receiver_clock_type(expr).map(ClockShape::Clock)
+            }
+            Expr::Field(field) => {
+                let base_shape = self.expr_clock_shape(&field.base)?;
+                if !base_shape.is_container() {
+                    return self.receiver_clock_type(expr).map(ClockShape::Clock);
+                }
+                match &field.member {
+                    syn::Member::Unnamed(index) => {
+                        base_shape.tuple_field(index.index as usize).cloned()
+                    }
+                    syn::Member::Named(_) => self.receiver_clock_type(expr).map(ClockShape::Clock),
+                }
+            }
+            Expr::Index(index) => {
+                let base_shape = self.expr_clock_shape(&index.expr)?;
+                match base_shape {
+                    ClockShape::Array(elem) => Some(*elem),
+                    ClockShape::Tuple(elems) => {
+                        if let Expr::Lit(lit) = peel_expr_wrappers(&index.index)
+                            && let syn::Lit::Int(int) = &lit.lit
+                            && let Ok(idx) = int.base10_parse::<usize>()
+                        {
+                            elems.get(idx).cloned()
+                        } else {
+                            elems
+                                .iter()
+                                .find(|shape| shape.flatten_clock().is_some())
+                                .cloned()
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            Expr::Try(try_expr) => self.expr_clock_shape(&try_expr.expr),
+            _ => self.receiver_clock_type(expr).map(ClockShape::Clock),
+        }
+    }
+
+    /// Audit 185 P1-4: bind pattern variables against a known inferred
+    /// tuple/array clock shape (used for `let (t,) = p;`, `let [t] = a;`,
+    /// `match p { (t,) => ... }`, and `for` loop patterns).
+    fn collect_pattern_bindings_from_shape(
+        pat: &syn::Pat,
+        shape: &ClockShape,
+        out: &mut PatternBindings,
+    ) {
+        match pat {
+            syn::Pat::Ident(pat_ident) => {
+                Self::bind_shape_to_ident(ident_name(&pat_ident.ident), shape.clone(), out);
+                if let Some((_, subpat)) = &pat_ident.subpat {
+                    Self::collect_pattern_bindings_from_shape(subpat, shape, out);
+                }
+            }
+            syn::Pat::Type(pat_type) => {
+                Self::collect_pattern_bindings_from_shape(&pat_type.pat, shape, out);
+            }
+            syn::Pat::Paren(paren) => {
+                Self::collect_pattern_bindings_from_shape(&paren.pat, shape, out);
+            }
+            syn::Pat::Reference(reference) => {
+                Self::collect_pattern_bindings_from_shape(&reference.pat, shape, out);
+            }
+            syn::Pat::Tuple(pat_tuple) => {
+                if let ClockShape::Tuple(elems) = shape {
+                    for (elem_pat, elem_shape) in pat_tuple.elems.iter().zip(elems.iter()) {
+                        Self::collect_pattern_bindings_from_shape(elem_pat, elem_shape, out);
+                    }
+                }
+            }
+            syn::Pat::Slice(pat_slice) => {
+                if let ClockShape::Array(elem) = shape {
+                    for elem_pat in &pat_slice.elems {
+                        Self::collect_pattern_bindings_from_shape(elem_pat, elem, out);
+                    }
+                }
+            }
+            syn::Pat::Or(pat_or) => {
+                for case in &pat_or.cases {
+                    Self::collect_pattern_bindings_from_shape(case, shape, out);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1462,7 +1733,12 @@ impl PurityVisitor<'_> {
         let peeled_ty = peel_type_wrappers(ty);
         match pat {
             syn::Pat::Ident(pat_ident) => {
-                self.collect_ident_from_type(ident_name(&pat_ident.ident), ty, out);
+                let name = ident_name(&pat_ident.ident);
+                if let Some(shape) = self.type_clock_shape(ty) {
+                    Self::bind_shape_to_ident(name.clone(), shape, out);
+                } else {
+                    self.collect_ident_from_type(name, ty, out);
+                }
                 if let Some((_, subpat)) = &pat_ident.subpat {
                     self.collect_pattern_bindings_from_type(subpat, ty, out);
                 }
@@ -1562,13 +1838,18 @@ impl PurityVisitor<'_> {
         out: &mut PatternBindings,
     ) {
         let peeled_expr = peel_expr_wrappers(expr);
+        let expr_shape = self.expr_clock_shape(expr);
         match pat {
             syn::Pat::Type(pat_type) => {
                 self.collect_pattern_bindings_from_expr(&pat_type.pat, expr, out);
             }
             syn::Pat::Ident(pat_ident) => {
                 let name = ident_name(&pat_ident.ident);
-                if let Some(clock) = self.receiver_clock_type(expr) {
+                if let Some(shape) = &expr_shape
+                    && (shape.is_container() || matches!(shape, ClockShape::Clock(_)))
+                {
+                    Self::bind_shape_to_ident(name, shape.clone(), out);
+                } else if let Some(clock) = self.receiver_clock_type(expr) {
                     out.clocks.push((name, clock));
                 } else if let Some(ty_name) = self.expr_type_name(expr) {
                     out.types.push((name, ty_name));
@@ -1593,6 +1874,10 @@ impl PurityVisitor<'_> {
                     {
                         self.collect_pattern_bindings_from_expr(elem_pat, elem_expr, out);
                     }
+                } else if let Some(ClockShape::Tuple(elems)) = &expr_shape {
+                    for (elem_pat, elem_shape) in pat_tuple.elems.iter().zip(elems.iter()) {
+                        Self::collect_pattern_bindings_from_shape(elem_pat, elem_shape, out);
+                    }
                 }
             }
             syn::Pat::Slice(pat_slice) => match peeled_expr {
@@ -1606,7 +1891,13 @@ impl PurityVisitor<'_> {
                         self.collect_pattern_bindings_from_expr(elem_pat, &rep.expr, out);
                     }
                 }
-                _ => {}
+                _ => {
+                    if let Some(ClockShape::Array(elem)) = &expr_shape {
+                        for elem_pat in &pat_slice.elems {
+                            Self::collect_pattern_bindings_from_shape(elem_pat, elem, out);
+                        }
+                    }
+                }
             },
             syn::Pat::TupleStruct(pat_ts) => {
                 self.collect_tuple_struct_pattern_bindings(pat_ts, expr, peeled_expr, out);
@@ -3739,27 +4030,53 @@ impl PurityVisitor<'_> {
         }
     }
 
+    fn closure_adapter_type_name(
+        &self,
+        spec: ClosureAdapterSpec,
+        receiver: &Expr,
+        closure_arg: &Expr,
+        default_arg: Option<&Expr>,
+    ) -> Option<String> {
+        let bindings = self.closure_adapter_bindings(spec, receiver, default_arg);
+        if !bindings.is_empty()
+            && let Some(ty) =
+                self.closure_body_type_name_with_param_bindings(closure_arg, &bindings)
+        {
+            return Some(ty);
+        }
+        if matches!(spec.kind, ClosureAdapterKind::TransformingDefault)
+            && let Some(default_arg) = default_arg
+            && let Some(clock) = self
+                .receiver_clock_type(default_arg)
+                .or_else(|| self.closure_body_clock(default_arg))
+        {
+            return Some(clock.to_string());
+        }
+        if is_option_or_result_constructor_path(closure_arg) {
+            return self
+                .branch_type_name(receiver)
+                .or_else(|| self.element_type_name(receiver));
+        }
+        self.closure_body_type_name(closure_arg)
+    }
+
     fn expr_type_name_call(&self, call: &ExprCall) -> Option<String> {
-        if let Some((receiver, closure_arg, is_transforming)) = ufcs_closure_adapter_args(call) {
-            if !is_transforming {
-                return self
-                    .branch_type_name(receiver)
-                    .or_else(|| self.element_type_name(receiver));
-            }
-            if let Some(clock) = self
-                .receiver_clock_type(receiver)
-                .or_else(|| self.element_clock(receiver))
-                && let Some(ty) = self.closure_body_type_name_with_binding(closure_arg, clock)
-            {
-                return Some(ty);
-            }
-            if is_option_or_result_constructor_path(closure_arg) {
-                return self
-                    .branch_type_name(receiver)
-                    .or_else(|| self.element_type_name(receiver));
-            }
-            if let Some(ty) = self.closure_body_type_name(closure_arg) {
-                return Some(ty);
+        if let Some(adapter) = ufcs_closure_adapter(call) {
+            match adapter.spec.kind {
+                ClosureAdapterKind::Preserving => {
+                    return self
+                        .branch_type_name(adapter.receiver)
+                        .or_else(|| self.element_type_name(adapter.receiver));
+                }
+                ClosureAdapterKind::DiagnosticOnly => {}
+                ClosureAdapterKind::Transforming | ClosureAdapterKind::TransformingDefault => {
+                    return self.closure_adapter_type_name(
+                        adapter.spec,
+                        adapter.receiver,
+                        adapter.closure_arg,
+                        adapter.default_arg,
+                    );
+                }
             }
         }
         let Expr::Path(path) = &*call.func else {
@@ -3854,28 +4171,38 @@ impl PurityVisitor<'_> {
         ) {
             return self.branch_type_name(&method_call.receiver);
         }
-        // Audit 167 P2-3 / Audit 179 P2-3: preserve clock/type through
-        // map/and_then/filter_map and common pass-through iterator adapters,
-        // propagating the receiver clock into closure parameters.
-        if matches!(method.as_str(), "map" | "and_then" | "filter_map") {
-            if let Some(arg) = method_call.args.first() {
-                if let Some(clock) = self
-                    .receiver_clock_type(&method_call.receiver)
-                    .or_else(|| self.element_clock(&method_call.receiver))
-                    && let Some(ty) = self.closure_body_type_name_with_binding(arg, clock)
-                {
-                    return Some(ty);
-                }
-                if method == "filter_map" && is_option_or_result_constructor_path(arg) {
-                    return self
+        // Audit 167 P2-3 / Audit 179 P2-3 / Audit 185 P1-5: preserve
+        // clock/type through closure adapters and common pass-through iterator
+        // adapters, propagating the receiver clock into closure parameters.
+        if let Some(spec) = closure_adapter_spec(&method) {
+            match spec.kind {
+                ClosureAdapterKind::Preserving => {
+                    if let Some(ty) = self
                         .branch_type_name(&method_call.receiver)
-                        .or_else(|| self.element_type_name(&method_call.receiver));
+                        .or_else(|| self.element_type_name(&method_call.receiver))
+                    {
+                        return Some(ty);
+                    }
                 }
-                if let Some(ty) = self.closure_body_type_name(arg) {
-                    return Some(ty);
+                ClosureAdapterKind::DiagnosticOnly => {}
+                ClosureAdapterKind::Transforming | ClosureAdapterKind::TransformingDefault => {
+                    let default_arg =
+                        if matches!(spec.kind, ClosureAdapterKind::TransformingDefault) {
+                            method_call.args.first()
+                        } else {
+                            None
+                        };
+                    if let Some(arg) = method_call.args.get(spec.closure_arg_index) {
+                        return self.closure_adapter_type_name(
+                            spec,
+                            &method_call.receiver,
+                            arg,
+                            default_arg,
+                        );
+                    }
+                    return None;
                 }
             }
-            return None;
         }
         if is_passthrough_iter_adapter(&method)
             && let Some(ty) = self
@@ -3977,6 +4304,10 @@ impl PurityVisitor<'_> {
             Expr::Loop(loop_expr) => self.block_break_clock(&loop_expr.body),
             Expr::Call(call) => self.receiver_clock_type_call(call),
             Expr::MethodCall(method_call) => self.receiver_clock_type_method_call(method_call),
+            // Audit 185 P1-4: tuple/array literals propagate element clock
+            // types (e.g. `(start,).0.elapsed()`, `[start].first()`),
+            // complemented by the precise field/index/shape paths below.
+            Expr::Tuple(_) | Expr::Array(_) | Expr::Repeat(_) => self.element_clock(expr),
             _ => None,
         };
         if direct.is_some() {
@@ -4034,6 +4365,18 @@ impl PurityVisitor<'_> {
     }
 
     fn receiver_clock_type_field(&self, field: &syn::ExprField) -> Option<&'static str> {
+        // Audit 185 P1-4: tuple field access `(start,).0.elapsed()` and
+        // `p.0.elapsed()` for a local bound to a tuple shape selects the
+        // exact element clock (an unknown element must not inherit a sibling's
+        // clock).
+        if let Some(base_shape) = self.expr_clock_shape(&field.base)
+            && base_shape.is_container()
+            && let syn::Member::Unnamed(index) = &field.member
+        {
+            return base_shape
+                .tuple_field(index.index as usize)
+                .and_then(ClockShape::flatten_clock);
+        }
         let field_key = match &field.member {
             syn::Member::Named(ident) => ident_name(ident),
             syn::Member::Unnamed(index) => index.index.to_string(),
@@ -4053,27 +4396,15 @@ impl PurityVisitor<'_> {
     }
 
     fn receiver_clock_type_call(&self, call: &ExprCall) -> Option<&'static str> {
-        if let Some((receiver, closure_arg, is_transforming)) = ufcs_closure_adapter_args(call) {
-            if !is_transforming {
-                return self
-                    .receiver_clock_type(receiver)
-                    .or_else(|| self.element_clock(receiver));
-            }
-            if let Some(clock) = self
-                .receiver_clock_type(receiver)
-                .or_else(|| self.element_clock(receiver))
-                && let Some(propagated) = self.closure_body_clock_with_binding(closure_arg, clock)
-            {
-                return Some(propagated);
-            }
-            if is_option_or_result_constructor_path(closure_arg) {
-                return self
-                    .receiver_clock_type(receiver)
-                    .or_else(|| self.element_clock(receiver));
-            }
-            if let Some(clock) = self.closure_body_clock(closure_arg) {
-                return Some(clock);
-            }
+        if let Some(adapter) = ufcs_closure_adapter(call)
+            && let Some(clock) = self.closure_adapter_result_clock(
+                adapter.spec,
+                adapter.receiver,
+                adapter.closure_arg,
+                adapter.default_arg,
+            )
+        {
+            return Some(clock);
         }
         let Expr::Path(path) = &*call.func else {
             return None;
@@ -4170,26 +4501,19 @@ impl PurityVisitor<'_> {
         {
             return Some(clock);
         }
-        // Audit 167 P2-3 / Audit 179 P2-3: map/and_then/filter_map closure
-        // pass-through; bind the closure's first parameter to the receiver's
-        // clock so `o.map(|t| { let u = t; u })` and `o.map(|t| t.elapsed())`
-        // propagate.
-        if matches!(method.as_str(), "map" | "and_then" | "filter_map")
-            && let Some(arg) = method_call.args.first()
-        {
-            if let Some(clock) = self
-                .receiver_clock_type(&method_call.receiver)
-                .or_else(|| self.element_clock(&method_call.receiver))
-                && let Some(propagated) = self.closure_body_clock_with_binding(arg, clock)
+        // Audit 167 P2-3 / Audit 179 P2-3 / Audit 185 P1-5: closure-taking
+        // Option/Result/Iterator adapters bind the element closure parameter
+        // to the receiver clock and propagate the closure result clock.
+        if let Some(spec) = closure_adapter_spec(&method) {
+            let default_arg = if matches!(spec.kind, ClosureAdapterKind::TransformingDefault) {
+                method_call.args.first()
+            } else {
+                None
+            };
+            if let Some(arg) = method_call.args.get(spec.closure_arg_index)
+                && let Some(clock) =
+                    self.closure_adapter_result_clock(spec, &method_call.receiver, arg, default_arg)
             {
-                return Some(propagated);
-            }
-            if method == "filter_map" && is_option_or_result_constructor_path(arg) {
-                return self
-                    .receiver_clock_type(&method_call.receiver)
-                    .or_else(|| self.element_clock(&method_call.receiver));
-            }
-            if let Some(clock) = self.closure_body_clock(arg) {
                 return Some(clock);
             }
         }
@@ -4301,6 +4625,7 @@ impl PurityVisitor<'_> {
         }
         let mut saved_clocks: Vec<(String, Option<TempBinding<&'static str>>)> = Vec::new();
         let mut saved_types: Vec<(String, Option<TempBinding<String>>)> = Vec::new();
+        let mut saved_containers: Vec<(String, Option<TempBinding<ClockShape>>)> = Vec::new();
         for local in locals {
             let mut bound_names = Vec::new();
             pat_bound_idents(&local.pat, &mut bound_names);
@@ -4319,11 +4644,12 @@ impl PurityVisitor<'_> {
                 &bindings,
                 &mut saved_clocks,
                 &mut saved_types,
+                &mut saved_containers,
             );
             self.clear_inference_memo();
         }
         let result = walk();
-        self.pop_temp_inference_bindings(saved_clocks, saved_types);
+        self.pop_temp_inference_bindings(saved_clocks, saved_types, saved_containers);
         self.clear_inference_memo();
         result
     }
@@ -4334,9 +4660,11 @@ impl PurityVisitor<'_> {
         bindings: &PatternBindings,
         saved_clocks: &mut Vec<(String, Option<TempBinding<&'static str>>)>,
         saved_types: &mut Vec<(String, Option<TempBinding<String>>)>,
+        saved_containers: &mut Vec<(String, Option<TempBinding<ClockShape>>)>,
     ) {
         let mut clocks = self.temp_clock_locals.borrow_mut();
         let mut types = self.temp_local_types.borrow_mut();
+        let mut containers = self.temp_clock_containers.borrow_mut();
         for name in shadowed {
             saved_clocks.push((
                 name.clone(),
@@ -4345,6 +4673,10 @@ impl PurityVisitor<'_> {
             saved_types.push((
                 name.clone(),
                 types.insert(name.clone(), TempBinding::Shadowed),
+            ));
+            saved_containers.push((
+                name.clone(),
+                containers.insert(name.clone(), TempBinding::Shadowed),
             ));
         }
         for (name, ty) in &bindings.types {
@@ -4356,11 +4688,33 @@ impl PurityVisitor<'_> {
                 name.clone(),
                 clocks.insert(name.clone(), TempBinding::Shadowed),
             ));
+            saved_containers.push((
+                name.clone(),
+                containers.insert(name.clone(), TempBinding::Shadowed),
+            ));
         }
         for (name, clock) in &bindings.clocks {
             saved_clocks.push((
                 name.clone(),
                 clocks.insert(name.clone(), TempBinding::Bound(*clock)),
+            ));
+            saved_types.push((
+                name.clone(),
+                types.insert(name.clone(), TempBinding::Shadowed),
+            ));
+            saved_containers.push((
+                name.clone(),
+                containers.insert(name.clone(), TempBinding::Shadowed),
+            ));
+        }
+        for (name, shape) in &bindings.containers {
+            saved_containers.push((
+                name.clone(),
+                containers.insert(name.clone(), TempBinding::Bound(shape.clone())),
+            ));
+            saved_clocks.push((
+                name.clone(),
+                clocks.insert(name.clone(), TempBinding::Shadowed),
             ));
             saved_types.push((
                 name.clone(),
@@ -4373,6 +4727,7 @@ impl PurityVisitor<'_> {
         &self,
         saved_clocks: Vec<(String, Option<TempBinding<&'static str>>)>,
         saved_types: Vec<(String, Option<TempBinding<String>>)>,
+        saved_containers: Vec<(String, Option<TempBinding<ClockShape>>)>,
     ) {
         {
             let mut clocks = self.temp_clock_locals.borrow_mut();
@@ -4400,6 +4755,19 @@ impl PurityVisitor<'_> {
                 }
             }
         }
+        {
+            let mut containers = self.temp_clock_containers.borrow_mut();
+            for (name, previous) in saved_containers.into_iter().rev() {
+                match previous {
+                    Some(prev) => {
+                        containers.insert(name, prev);
+                    }
+                    None => {
+                        containers.remove(&name);
+                    }
+                }
+            }
+        }
     }
 
     /// Temporarily apply `shadowed` erasures and `bindings` to immutable
@@ -4411,15 +4779,26 @@ impl PurityVisitor<'_> {
         bindings: &PatternBindings,
         walk: impl FnOnce() -> T,
     ) -> T {
-        if shadowed.is_empty() && bindings.clocks.is_empty() && bindings.types.is_empty() {
+        if shadowed.is_empty()
+            && bindings.clocks.is_empty()
+            && bindings.containers.is_empty()
+            && bindings.types.is_empty()
+        {
             return walk();
         }
         let mut saved_clocks = Vec::new();
         let mut saved_types = Vec::new();
-        self.push_temp_inference_bindings(shadowed, bindings, &mut saved_clocks, &mut saved_types);
+        let mut saved_containers = Vec::new();
+        self.push_temp_inference_bindings(
+            shadowed,
+            bindings,
+            &mut saved_clocks,
+            &mut saved_types,
+            &mut saved_containers,
+        );
         self.clear_inference_memo();
         let result = walk();
-        self.pop_temp_inference_bindings(saved_clocks, saved_types);
+        self.pop_temp_inference_bindings(saved_clocks, saved_types, saved_containers);
         self.clear_inference_memo();
         result
     }
@@ -4462,7 +4841,8 @@ impl PurityVisitor<'_> {
     }
 
     /// Clock classification of array/repeat/tuple element expressions
-    /// (Audit 158 P1-6 `Expr::Index`).
+    /// (Audit 158 P1-6 `Expr::Index`). Audit 185 P1-4: also consult inferred
+    /// tuple/array container shapes of local variables.
     fn element_clock(&self, expr: &Expr) -> Option<&'static str> {
         match peel_expr_wrappers(expr) {
             Expr::Array(array) => array
@@ -4474,7 +4854,12 @@ impl PurityVisitor<'_> {
                 .elems
                 .iter()
                 .find_map(|elem| self.receiver_clock_type(elem)),
-            _ => None,
+            _ => self.expr_clock_shape(expr).and_then(|shape| match shape {
+                ClockShape::Array(elem) => elem.flatten_clock(),
+                ClockShape::Tuple(elems) => elems.iter().find_map(ClockShape::flatten_clock),
+                ClockShape::Clock(clock) => Some(clock),
+                ClockShape::Unknown => None,
+            }),
         }
     }
 
@@ -4512,12 +4897,85 @@ impl PurityVisitor<'_> {
         }
     }
 
-    /// Clock classification of a closure body with its first parameter bound
-    /// to `clock` (Audit 167 P2-3 / Audit 179 P2-3 `o.map(|t| { let u = t; u })`).
-    fn closure_body_clock_with_binding(
+    /// Param bindings for one closure adapter: clock element parameter(s) plus
+    /// an optional accumulator/init parameter (`fold(init, |acc, t| ..)`).
+    fn closure_adapter_bindings(
+        &self,
+        spec: ClosureAdapterSpec,
+        receiver: &Expr,
+        default_arg: Option<&Expr>,
+    ) -> Vec<(usize, &'static str)> {
+        let mut bindings = Vec::new();
+        if let Some(clock) = self
+            .receiver_clock_type(receiver)
+            .or_else(|| self.element_clock(receiver))
+        {
+            for &index in spec.element_param_indices {
+                bindings.push((index, clock));
+            }
+        }
+        if let Some(param_index) = spec.default_param_index
+            && let Some(default_arg) = default_arg
+            && let Some(clock) = self
+                .receiver_clock_type(default_arg)
+                .or_else(|| self.closure_body_clock(default_arg))
+            && !bindings.iter().any(|(index, _)| *index == param_index)
+        {
+            bindings.push((param_index, clock));
+        }
+        bindings
+    }
+
+    /// Result clock classification of a closure adapter call.
+    fn closure_adapter_result_clock(
+        &self,
+        spec: ClosureAdapterSpec,
+        receiver: &Expr,
+        closure_arg: &Expr,
+        default_arg: Option<&Expr>,
+    ) -> Option<&'static str> {
+        match spec.kind {
+            ClosureAdapterKind::Preserving => self
+                .receiver_clock_type(receiver)
+                .or_else(|| self.element_clock(receiver)),
+            ClosureAdapterKind::DiagnosticOnly => None,
+            ClosureAdapterKind::Transforming | ClosureAdapterKind::TransformingDefault => {
+                let bindings = self.closure_adapter_bindings(spec, receiver, default_arg);
+                if !bindings.is_empty()
+                    && let Some(propagated) =
+                        self.closure_body_clock_with_param_bindings(closure_arg, &bindings)
+                {
+                    return Some(propagated);
+                }
+                if matches!(spec.kind, ClosureAdapterKind::TransformingDefault)
+                    && let Some(default_arg) = default_arg
+                    && let Some(clock) = self
+                        .receiver_clock_type(default_arg)
+                        .or_else(|| self.closure_body_clock(default_arg))
+                {
+                    return Some(clock);
+                }
+                if is_option_or_result_constructor_path(closure_arg)
+                    && let Some(clock) = self
+                        .receiver_clock_type(receiver)
+                        .or_else(|| self.element_clock(receiver))
+                {
+                    return Some(clock);
+                }
+                if let Some(clock) = self.closure_body_clock(closure_arg) {
+                    return Some(clock);
+                }
+                None
+            }
+        }
+    }
+
+    /// Clock classification of a closure body with arbitrary parameter indices
+    /// bound to clocks (`fold(init, |acc, t| ...)`, `reduce(|a, b| ...)`).
+    fn closure_body_clock_with_param_bindings(
         &self,
         expr: &Expr,
-        clock: &'static str,
+        param_bindings: &[(usize, &'static str)],
     ) -> Option<&'static str> {
         let Expr::Closure(closure) = peel_expr_wrappers(expr) else {
             return None;
@@ -4527,19 +4985,22 @@ impl PurityVisitor<'_> {
             pat_bound_idents(input, &mut shadowed);
         }
         let mut bindings = PatternBindings::default();
-        if let Some(first) = closure.inputs.first() {
-            collect_pattern_clock(first, clock, &mut bindings);
+        for &(param_index, clock) in param_bindings {
+            if let Some(input) = closure.inputs.get(param_index) {
+                collect_pattern_clock(input, clock, &mut bindings);
+            }
         }
         self.with_temp_inference_bindings(&shadowed, &bindings, || {
             self.receiver_clock_type(&closure.body)
         })
     }
 
-    /// Type name of a closure body with its first parameter bound to `clock`.
-    fn closure_body_type_name_with_binding(
+    /// Type name of a closure body with arbitrary parameter indices bound to
+    /// clocks (Audit 185 P1-5).
+    fn closure_body_type_name_with_param_bindings(
         &self,
         expr: &Expr,
-        clock: &'static str,
+        param_bindings: &[(usize, &'static str)],
     ) -> Option<String> {
         let Expr::Closure(closure) = peel_expr_wrappers(expr) else {
             return None;
@@ -4549,8 +5010,10 @@ impl PurityVisitor<'_> {
             pat_bound_idents(input, &mut shadowed);
         }
         let mut bindings = PatternBindings::default();
-        if let Some(first) = closure.inputs.first() {
-            collect_pattern_clock(first, clock, &mut bindings);
+        for &(param_index, clock) in param_bindings {
+            if let Some(input) = closure.inputs.get(param_index) {
+                collect_pattern_clock(input, clock, &mut bindings);
+            }
         }
         self.with_temp_inference_bindings(&shadowed, &bindings, || {
             self.branch_type_name(&closure.body)
@@ -5312,23 +5775,100 @@ fn is_option_or_result_constructor_path(expr: &Expr) -> bool {
         .is_some_and(|seg| matches!(ident_name(&seg.ident).as_str(), "Some" | "Ok"))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClosureAdapterKind {
+    /// Closure result value determines the adapter result (`map`, `and_then`,
+    /// `filter_map`, `flat_map`, `map_while`, `find_map`, `reduce`).
+    Transforming,
+    /// Like `Transforming`, but a default/init argument also participates
+    /// (`map_or`, `map_or_else`, `fold`).
+    TransformingDefault,
+    /// Adapter preserves the receiver's element clock (`filter`, `take_while`,
+    /// `skip_while`, `inspect`, `find`).
+    Preserving,
+    /// Closure is audited for diagnostics only; the adapter result is not a
+    /// clock container (`is_some_and`, `for_each`, `any`, `all`, `position`,
+    /// `try_for_each`).
+    DiagnosticOnly,
+}
+
+#[derive(Clone, Copy)]
+struct ClosureAdapterSpec {
+    /// Index of the closure argument within the method argument list (or UFCS
+    /// arguments after the receiver).
+    closure_arg_index: usize,
+    /// Closure parameter indices that receive the receiver's clock element.
+    element_param_indices: &'static [usize],
+    /// Optional closure parameter index bound to the default/init clock
+    /// (`fold(init, |acc, t| ...)` binds `acc` at index 0).
+    default_param_index: Option<usize>,
+    kind: ClosureAdapterKind,
+}
+
+fn closure_adapter_spec(method: &str) -> Option<ClosureAdapterSpec> {
+    let spec = match method {
+        "map" | "and_then" | "filter_map" | "flat_map" | "map_while" | "find_map" => {
+            ClosureAdapterSpec {
+                closure_arg_index: 0,
+                element_param_indices: &[0],
+                default_param_index: None,
+                kind: ClosureAdapterKind::Transforming,
+            }
+        }
+        "reduce" => ClosureAdapterSpec {
+            closure_arg_index: 0,
+            element_param_indices: &[0, 1],
+            default_param_index: None,
+            kind: ClosureAdapterKind::Transforming,
+        },
+        "map_or" | "map_or_else" => ClosureAdapterSpec {
+            closure_arg_index: 1,
+            element_param_indices: &[0],
+            default_param_index: None,
+            kind: ClosureAdapterKind::TransformingDefault,
+        },
+        "fold" => ClosureAdapterSpec {
+            closure_arg_index: 1,
+            element_param_indices: &[1],
+            default_param_index: Some(0),
+            kind: ClosureAdapterKind::TransformingDefault,
+        },
+        "filter" | "take_while" | "skip_while" | "inspect" | "find" => ClosureAdapterSpec {
+            closure_arg_index: 0,
+            element_param_indices: &[0],
+            default_param_index: None,
+            kind: ClosureAdapterKind::Preserving,
+        },
+        "is_some_and" | "for_each" | "any" | "all" | "position" | "try_for_each" => {
+            ClosureAdapterSpec {
+                closure_arg_index: 0,
+                element_param_indices: &[0],
+                default_param_index: None,
+                kind: ClosureAdapterKind::DiagnosticOnly,
+            }
+        }
+        _ => return None,
+    };
+    Some(spec)
+}
+
+struct UfcsClosureAdapter<'a> {
+    receiver: &'a Expr,
+    closure_arg: &'a Expr,
+    default_arg: Option<&'a Expr>,
+    spec: ClosureAdapterSpec,
+}
+
 /// Match UFCS adapter calls such as `Option::map(o, |t| t)`,
-/// `Option::and_then(o, |t| Some(t))`, `Result::map(r, ...)`,
-/// `Iterator::filter_map(it, ...)`, or `<Option<Instant>>::map(o, ...)`.
-/// Returns `(receiver_expr, closure_arg, is_transforming)`.
-fn ufcs_closure_adapter_args(call: &ExprCall) -> Option<(&Expr, &Expr, bool)> {
-    if call.args.len() != 2 {
-        return None;
-    }
+/// `Option::and_then(o, |t| Some(t))`, `Option::map_or(o, default, |t| t)`,
+/// `Iterator::fold(it, init, |acc, t| ...)`, `<Option<Instant>>::map(o, ...)`.
+fn ufcs_closure_adapter(call: &ExprCall) -> Option<UfcsClosureAdapter<'_>> {
+    let receiver = call.args.first()?;
     let Expr::Path(path) = &*call.func else {
         return None;
     };
     let last = ident_name(&path.path.segments.last()?.ident);
-    let is_transforming = match last.as_str() {
-        "map" | "and_then" | "filter_map" => true,
-        "filter" | "take_while" | "skip_while" => false,
-        _ => return None,
-    };
+    let spec = closure_adapter_spec(&last)?;
     let valid_owner = if path.qself.is_some() {
         true
     } else if path.path.segments.len() >= 2 {
@@ -5340,10 +5880,18 @@ fn ufcs_closure_adapter_args(call: &ExprCall) -> Option<(&Expr, &Expr, bool)> {
     if !valid_owner {
         return None;
     }
-    let mut args = call.args.iter();
-    let receiver = args.next()?;
-    let closure_arg = args.next()?;
-    Some((receiver, closure_arg, is_transforming))
+    let closure_arg = call.args.get(spec.closure_arg_index + 1)?;
+    let default_arg = if matches!(spec.kind, ClosureAdapterKind::TransformingDefault) {
+        call.args.get(1)
+    } else {
+        None
+    };
+    Some(UfcsClosureAdapter {
+        receiver,
+        closure_arg,
+        default_arg,
+        spec,
+    })
 }
 
 fn unwrap_option_or_result_type(ty: &syn::Type) -> Option<&syn::Type> {
