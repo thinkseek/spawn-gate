@@ -923,14 +923,32 @@ pub fn validate_identifier(value: &str, what: &str) -> Result<(), IrError> {
     Ok(())
 }
 
+/// Hard upper bound on any repo-relative path or glob declared in the IR,
+/// manifest, protected-path rules, or A/B policy configuration.
+pub const MAX_RELATIVE_PATH_BYTES: usize = 4096;
+/// Hard upper bound on the number of `/`-separated components in a
+/// repo-relative path or glob.
+pub const MAX_RELATIVE_PATH_SEGMENTS: usize = 64;
+
 /// Validate a repo-relative path or glob string: no NUL/control/DEL bytes,
-/// no leading `/` (absolute), and no literal `..` path component. Glob
+/// no leading `/` (absolute), no literal `..` path component, at most
+/// [`MAX_RELATIVE_PATH_BYTES`] bytes, and at most
+/// [`MAX_RELATIVE_PATH_SEGMENTS`] non-empty path components. Glob
 /// metacharacters (`*`, `?`) are permitted.
 pub fn validate_relative_safe_path(value: &str) -> Result<(), IrError> {
     if value.is_empty() {
         return Err(IrError::UnsafePath {
             value: value.to_string(),
             reason: "path is empty".to_string(),
+        });
+    }
+    if value.len() > MAX_RELATIVE_PATH_BYTES {
+        return Err(IrError::UnsafePath {
+            value: value.to_string(),
+            reason: format!(
+                "path is {} bytes, exceeding the {MAX_RELATIVE_PATH_BYTES} byte bound",
+                value.len()
+            ),
         });
     }
     if value.contains('\0') || value.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}') {
@@ -945,12 +963,22 @@ pub fn validate_relative_safe_path(value: &str) -> Result<(), IrError> {
             reason: "absolute paths are not allowed in the IR".to_string(),
         });
     }
+    let mut segments = 0usize;
     for component in value.split('/') {
         if component == ".." {
             return Err(IrError::UnsafePath {
                 value: value.to_string(),
                 reason: "path contains a `..` traversal component".to_string(),
             });
+        }
+        if !component.is_empty() {
+            segments += 1;
+            if segments > MAX_RELATIVE_PATH_SEGMENTS {
+                return Err(IrError::UnsafePath {
+                    value: value.to_string(),
+                    reason: format!("path exceeds the {MAX_RELATIVE_PATH_SEGMENTS} segment bound"),
+                });
+            }
         }
     }
     Ok(())
@@ -1306,6 +1334,12 @@ pub(crate) fn validate_pipeline(ir: &GatePipelineIr) -> Result<(), IrError> {
         });
     }
     validate_identifier(&ir.name, "pipeline name")?;
+    if let Some(ab_policy) = &ir.ab_policy {
+        ab_policy.validate().map_err(|detail| IrError::Field {
+            field: "ab_policy".to_string(),
+            detail,
+        })?;
+    }
     if ir.trust_floor.max_timeout_s == 0 {
         return Err(IrError::Bound {
             context: "trust_floor.max_timeout_s".to_string(),

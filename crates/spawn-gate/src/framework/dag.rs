@@ -377,50 +377,60 @@ pub fn glob_match(pattern: &str, path: &str) -> bool {
     match_segments(&pattern_parts, &path_parts)
 }
 
-/// DP over pattern segments and path segments.
+/// Rolling-row DP over pattern segments and path segments: O(pattern x text)
+/// time and O(text) auxiliary memory (no `(p+1) x (t+1)` matrix allocation).
 fn match_segments(pat: &[&str], text: &[&str]) -> bool {
-    let p = pat.len();
     let t = text.len();
-    let mut dp = vec![vec![false; t + 1]; p + 1];
-    dp[0][0] = true;
-    for i in 1..=p {
-        if pat[i - 1] == "**" {
-            dp[i][0] = dp[i - 1][0];
+    let mut prev = vec![false; t + 1];
+    let mut cur = vec![false; t + 1];
+    prev[0] = true;
+    for &pattern_segment in pat {
+        cur.fill(false);
+        if pattern_segment == "**" {
+            cur[0] = prev[0];
             for j in 1..=t {
-                // `**` matches zero segments (dp[i-1][j]) or consumes one
-                // more path segment (dp[i][j-1]).
-                dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
+                // `**` matches zero segments (`prev[j]`) or consumes one
+                // more path segment (`cur[j - 1]`).
+                cur[j] = prev[j] || cur[j - 1];
             }
         } else {
             for j in 1..=t {
-                dp[i][j] = dp[i - 1][j - 1] && segment_glob(pat[i - 1], text[j - 1]);
+                cur[j] = prev[j - 1] && segment_glob(pattern_segment, text[j - 1]);
             }
         }
+        std::mem::swap(&mut prev, &mut cur);
     }
-    dp[p][t]
+    prev[t]
 }
 
-/// Glob match within a single path segment (`*`/`?`, no `/`).
+/// Glob match within a single path segment (`*`/`?`, no `/`) using the
+/// two-pointer wildcard algorithm: O(1) auxiliary memory and no DP matrix.
 fn segment_glob(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
-    let mut dp = vec![vec![false; t.len() + 1]; p.len() + 1];
-    dp[0][0] = true;
-    for i in 1..=p.len() {
-        if p[i - 1] == '*' {
-            dp[i][0] = dp[i - 1][0];
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut star_match = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            star_match = ti;
+            pi += 1;
+        } else if let Some(star_pi) = star {
+            pi = star_pi + 1;
+            star_match += 1;
+            ti = star_match;
+        } else {
+            return false;
         }
     }
-    for i in 1..=p.len() {
-        for j in 1..=t.len() {
-            dp[i][j] = match p[i - 1] {
-                '*' => dp[i - 1][j] || dp[i][j - 1],
-                '?' => dp[i - 1][j - 1],
-                c => c == t[j - 1] && dp[i - 1][j - 1],
-            };
-        }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
     }
-    dp[p.len()][t.len()]
+    pi == p.len()
 }
 
 // ---------------------------------------------------------------------------
@@ -1253,6 +1263,18 @@ struct RunContext<'a> {
     /// accepted quorum owner (P1-7); populated during stage execution and
     /// consumed once by the final aggregation.
     quorum_excused: Arc<Mutex<BTreeSet<String>>>,
+    /// When base-anchored, only quorum owners whose stage id belongs to the
+    /// caller-supplied trusted/base stage set may record excusals.
+    trusted_quorum_owners: Option<&'a BTreeSet<String>>,
+}
+
+impl RunContext<'_> {
+    /// Whether a stage is allowed to own quorum excusals under the current
+    /// (possibly base-anchored) trust boundary.
+    fn quorum_owner_trusted(&self, owner_stage_id: &str) -> bool {
+        self.trusted_quorum_owners
+            .is_none_or(|trusted| trusted.contains(owner_stage_id))
+    }
 }
 
 /// Evaluate a stage-owned `quorum` combinator inline against the settled
@@ -1594,6 +1616,7 @@ fn run_stage(
         && quorum_all_accepted
         && !quorum_member_sets.is_empty()
         && !attempts.is_empty()
+        && ctx.quorum_owner_trusted(&stage.id)
         && let Ok(mut excused) = ctx.quorum_excused.lock()
     {
         for members in &quorum_member_sets {
@@ -1714,7 +1737,6 @@ fn floor_execution_findings(
 
 /// Run the full pipeline and produce the deterministic outcome summary.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_lines)] // wave scheduling plus serial/parallel execution and aggregation
 pub fn run_pipeline(
     ir: &GatePipelineIr,
     floor: &EffectiveTrustFloor,
@@ -1724,6 +1746,37 @@ pub fn run_pipeline(
     changed_provided: bool,
     baseline: &BTreeMap<String, f64>,
     workspace: &Path,
+) -> PipelineRunOutcome {
+    run_pipeline_with_trusted_quorum_owners(
+        ir,
+        floor,
+        registry,
+        executor,
+        changed,
+        changed_provided,
+        baseline,
+        workspace,
+        None,
+    )
+}
+
+/// Run the full pipeline with an explicit base-anchored quorum trust set:
+/// when `trusted_quorum_owners` is `Some`, only stages whose ids belong to
+/// that base/trusted set may record quorum excusals for other stages. A
+/// candidate-added aggregator stage therefore cannot excuse a failing base
+/// stage even if it is accepted.
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)] // wave scheduling plus serial/parallel execution and aggregation
+pub fn run_pipeline_with_trusted_quorum_owners(
+    ir: &GatePipelineIr,
+    floor: &EffectiveTrustFloor,
+    registry: &PluginRegistry,
+    executor: &dyn StageExecutor,
+    changed: &[String],
+    changed_provided: bool,
+    baseline: &BTreeMap<String, f64>,
+    workspace: &Path,
+    trusted_quorum_owners: Option<&BTreeSet<String>>,
 ) -> PipelineRunOutcome {
     let started = Instant::now();
     let waves = compute_waves(ir);
@@ -1780,6 +1833,7 @@ pub fn run_pipeline(
         baseline,
         scenario_seals: &scenario_seals,
         quorum_excused: Arc::clone(&quorum_excused),
+        trusted_quorum_owners,
     };
 
     let mut records: BTreeMap<String, StageRecord> = BTreeMap::new();
@@ -2155,6 +2209,132 @@ mod tests {
         ));
         assert!(glob_match("a?c", "abc"));
         assert!(!glob_match("a?c", "ac"));
+    }
+
+    #[test]
+    fn audit130_glob_rolling_rows_two_pointer_and_path_bounds() {
+        // Two-pointer intra-segment wildcard matching stays correct on
+        // backtracking-heavy patterns.
+        assert!(segment_glob("*a*a*a*a*b", &format!("{}b", "a".repeat(64))));
+        assert!(!segment_glob("*a*a*a*a*b", &"a".repeat(64)));
+        assert!(segment_glob("a?c*", "abcdef"));
+        assert!(!segment_glob("a?c*z", "abcdef"));
+
+        // Rolling-row segment matching across many segments (no matrix).
+        let segments: Vec<String> = (0..256).map(|i| format!("s{i}")).collect();
+        let text = segments.join("/");
+        let mut pattern_segments = segments.clone();
+        pattern_segments[128] = "**".to_string();
+        pattern_segments[130] = "s13*".to_string();
+        let pattern = pattern_segments.join("/");
+        assert!(glob_match(&pattern, &text));
+        assert!(glob_match("**/**/a", "x/y/z/a"));
+        assert!(glob_match("a/**/b", "a/b"));
+
+        // Hard byte/segment bounds on declared relative paths/globs.
+        let ok64: String = (0..64)
+            .map(|i| format!("s{i}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        assert!(
+            crate::framework::ir::validate_relative_safe_path(&ok64).is_ok(),
+            "64 segments must stay allowed"
+        );
+        let bad65: String = (0..65)
+            .map(|i| format!("s{i}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        assert!(
+            crate::framework::ir::validate_relative_safe_path(&bad65).is_err(),
+            "65 segments must be rejected"
+        );
+        assert!(
+            crate::framework::ir::validate_relative_safe_path(&"a".repeat(4097)).is_err(),
+            "4097-byte path must be rejected"
+        );
+        assert!(
+            crate::framework::ir::validate_relative_safe_path(&"a".repeat(4096)).is_ok(),
+            "4096-byte path must stay allowed"
+        );
+    }
+
+    #[test]
+    fn audit130_quorum_excusals_require_trusted_owner_when_base_anchored() {
+        struct BuiltinOnlyExecutor;
+        impl StageExecutor for BuiltinOnlyExecutor {
+            fn execute(
+                &self,
+                _request: &StageExecRequest,
+            ) -> Result<StageExecResult, crate::framework::plugin::StageExecError> {
+                panic!("builtin-only pipeline must not invoke the executor");
+            }
+        }
+
+        let json = r#"{
+          "schema_version": 1, "name": "q", "version": 1,
+          "trust_floor": {"protected_paths": [], "min_sandbox": "none",
+            "require_static_audit": false, "forbid_empty_tests": false, "max_timeout_s": 100},
+          "plugins": [], "policies": {},
+          "stages": [
+            {"id": "bad1", "kind": "build", "depends_on": [], "when_changed": [],
+             "sandbox": "none", "timeout_s": 5, "concurrency": "serial",
+             "cache_inputs": [], "env": {},
+             "action": {"kind": "builtin", "name": "fail"}, "policy": []},
+            {"id": "fake_ok", "kind": "build", "depends_on": [], "when_changed": [],
+             "sandbox": "none", "timeout_s": 5, "concurrency": "serial",
+             "cache_inputs": [], "env": {},
+             "action": {"kind": "builtin", "name": "pass"}, "policy": []},
+            {"id": "agg", "kind": "judge", "depends_on": ["bad1", "fake_ok"],
+             "when_changed": [], "sandbox": "none", "timeout_s": 5,
+             "concurrency": "serial", "cache_inputs": [], "env": {},
+             "action": {"kind": "builtin", "name": "pass"},
+             "policy": [{"kind": "quorum", "required": 1, "stages": ["bad1", "fake_ok"]}]}
+          ],
+          "topo_order": ["bad1", "fake_ok", "agg"]
+        }"#;
+        let ir = crate::framework::ir::parse_pipeline_ir(json).expect("IR parses");
+        let floor = EffectiveTrustFloor {
+            protected_paths: vec![],
+            min_sandbox: SandboxLevel::None,
+            require_static_audit: false,
+            forbid_empty_tests: false,
+            max_timeout_s: 100,
+            protected_path_sources: BTreeSet::new(),
+        };
+        let registry = PluginRegistry::empty();
+        let executor = BuiltinOnlyExecutor;
+        let workspace = std::env::temp_dir();
+        let changed: Vec<String> = Vec::new();
+        let baseline = BTreeMap::new();
+
+        // Unrestricted library call: the candidate-added owner can excuse.
+        let unrestricted = run_pipeline(
+            &ir, &floor, &registry, &executor, &changed, false, &baseline, &workspace,
+        );
+        assert_eq!(unrestricted.overall, PipelineOverall::Passed);
+
+        // Base-anchored trust set excludes candidate-added `agg`: its quorum
+        // cannot excuse the failing base stage.
+        let base_owners: BTreeSet<String> = ["bad1", "fake_ok"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let anchored = run_pipeline_with_trusted_quorum_owners(
+            &ir,
+            &floor,
+            &registry,
+            &executor,
+            &changed,
+            false,
+            &baseline,
+            &workspace,
+            Some(&base_owners),
+        );
+        assert_eq!(
+            anchored.overall,
+            PipelineOverall::Rejected,
+            "candidate-added quorum owner must not excuse base stage rejection"
+        );
     }
 
     #[test]

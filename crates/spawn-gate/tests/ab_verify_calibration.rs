@@ -517,6 +517,62 @@ max_unproven_prod_loc = 10
     assert_eq!(j["stage_progress"]["rank"], 60);
 }
 
+// Audit 130 P2-1: low-ROI unproven-LOC bloat guard must also apply to
+// MetaAbLocked (not only PairedAbRequired).
+#[test]
+fn audit130_low_roi_bloat_rejects_meta_ab_locked_non_improved_large_pr() {
+    let fx = Fixture::new("low-roi-meta");
+    fx.write("bench.sh", &bench_script("0.30"));
+    fx.write(
+        "gate.toml",
+        r#"schema = "spawn.gate.v1"
+pipeline = "roi-meta"
+[ab_policy]
+meta_paths = ["meta/**"]
+[[stage]]
+id = "build"
+kind = "build"
+cmd = ["/bin/true"]
+[[stage]]
+id = "bench"
+kind = "benchmark"
+depends_on = ["build"]
+cmd = ["/bin/sh", "bench.sh"]
+[stage.paired_ab]
+runs = 3
+warmup = 1
+max_unproven_prod_loc = 10
+"#,
+    );
+    fx.commit("base");
+    fx.write(
+        "meta/surface.rs",
+        &(0..30)
+            .map(|i| format!("pub fn surface_{i}() {{}}\n"))
+            .collect::<String>(),
+    );
+    fx.commit("feat: touch verification surface");
+
+    let out = fx.run_verify(&[]);
+    assert_eq!(exit_code(&out), 1, "low-roi must reject MetaAbLocked");
+    let j = Fixture::json_stdout(&out);
+    assert_eq!(j["ab_policy"]["policy"], "meta_ab_locked");
+    let b = &j["benchmarks"][0];
+    assert_eq!(b["verdict"]["verdict"], "neutral_plateau");
+    assert_eq!(
+        b["low_roi_bloat"], true,
+        "MetaAbLocked must enforce max_unproven_prod_loc"
+    );
+    assert!(
+        j["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["rule"] == "low-roi-bloat")
+    );
+    assert_eq!(j["stage_progress"]["rank"], 60);
+}
+
 // ---------------------------------------------------------------------------
 // 5. meta_ab_locked classification.
 // ---------------------------------------------------------------------------
