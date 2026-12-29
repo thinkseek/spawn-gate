@@ -924,12 +924,49 @@ fn post_read_path_identity_matches(canonical: &Path, fd_meta: &fs::Metadata) -> 
     true
 }
 
+/// Open `path` atomically without following a final symlink or blocking on a
+/// special file, then `fstat` the returned descriptor and require a regular
+/// file. On Unix this is
+/// `openat(..., O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)` + `fstat`:
+/// `O_NOFOLLOW` rejects a symlink swapped in at `path`, `O_NONBLOCK` makes a
+/// FIFO swapped in at `path` open immediately instead of waiting for a writer
+/// (and `fstat` then rejects it as non-regular before any bytes are read), and
+/// `O_CLOEXEC` keeps the descriptor from leaking to any child. All type,
+/// identity, and content checks operate on this one opened descriptor, so
+/// there is no `lstat`/blocking-open race in which one inode is inspected and
+/// a different one is read or hashed.
+fn open_regular_file_atomic(path: &Path) -> std::io::Result<(fs::File, fs::Metadata)> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags};
+        let owned = rustix::fs::openat(
+            rustix::fs::CWD,
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?;
+        fs::File::from(owned)
+    };
+    #[cfg(not(unix))]
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("not a regular file (file type {:?})", metadata.file_type()),
+        ));
+    }
+    Ok((file, metadata))
+}
+
 /// Canonicalize `base/entrypoint`, verify containment inside `base`, lstat the
 /// canonical path and require a regular file BEFORE opening (so a FIFO/socket/
-/// device/directory can never block `File::open`), open the file ONCE,
-/// `fstat` the handle and verify `(dev, ino)` matches the pre-open lstat, read
-/// all bytes from that handle, hash them, re-verify the path identity after
-/// the read, and re-verify canonical containment after the read.
+/// device/directory can never block the open), open the file ONCE through the
+/// atomic no-follow non-blocking helper, `fstat` the handle and verify
+/// `(dev, ino)` matches the pre-open lstat, read all bytes from that handle,
+/// hash them, re-verify the path identity after the read, and re-verify
+/// canonical containment after the read.
 fn open_confined_source(
     base: &Path,
     entrypoint: &str,
@@ -949,18 +986,15 @@ fn open_confined_source(
         });
     }
     // Round 4 Fix 3: lstat (no symlink follow) the canonical path BEFORE the
-    // open and require a regular file. A FIFO with no writer would otherwise
-    // make `File::open` block indefinitely; sockets/devices/directories must
-    // be rejected fast and fail closed.
+    // open and require a regular file. The atomic no-follow non-blocking open
+    // below guarantees a FIFO swapped in after this lstat still returns
+    // immediately and fails closed on the descriptor `fstat` instead of
+    // hanging `File::open`.
     let lstat = fs::symlink_metadata(&canonical).map_err(|_| not_file())?;
     if !lstat.file_type().is_file() {
         return Err(not_file());
     }
-    let file = fs::File::open(&canonical).map_err(|_| not_file())?;
-    let metadata = file.metadata().map_err(|_| not_file())?;
-    if !metadata.is_file() {
-        return Err(not_file());
-    }
+    let (file, metadata) = open_regular_file_atomic(&canonical).map_err(|_| not_file())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -1054,16 +1088,8 @@ pub fn sha256_confined_rel(root: &Path, rel: &str) -> Result<String, String> {
     if !lstat.file_type().is_file() {
         return Err(format!("cache input `{rel}` is not a regular file"));
     }
-    let file =
-        fs::File::open(&canonical).map_err(|err| format!("open cache input `{rel}`: {err}"))?;
-    let metadata = file
-        .metadata()
-        .map_err(|err| format!("fstat cache input `{rel}`: {err}"))?;
-    if !metadata.is_file() {
-        return Err(format!(
-            "cache input `{rel}` is not a regular file after open"
-        ));
-    }
+    let (file, metadata) = open_regular_file_atomic(&canonical)
+        .map_err(|err| format!("open cache input `{rel}`: {err}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -1215,42 +1241,18 @@ fn verify_existing_sealed_snapshot(
     locked_mode: u32,
 ) -> Result<Option<(PathBuf, u64, u64)>, PluginError> {
     let name = path.display().to_string();
-    let pre = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
+    let (mut file, meta) = match open_regular_file_atomic(path) {
+        Ok(opened) => opened,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
             return Err(PluginError::SnapshotWrite {
                 name: name.clone(),
-                detail: format!("lstat existing sealed snapshot: {err}"),
+                detail: format!(
+                    "open existing sealed snapshot with O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC: {err}"
+                ),
             });
         }
     };
-    if !pre.file_type().is_file() {
-        return Err(PluginError::SnapshotWrite {
-            name: name.clone(),
-            detail: "existing sealed snapshot is not a regular file".to_string(),
-        });
-    }
-    let mut file = match fs::File::open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(PluginError::SnapshotWrite {
-                name: name.clone(),
-                detail: format!("open existing sealed snapshot: {err}"),
-            });
-        }
-    };
-    let meta = file.metadata().map_err(|err| PluginError::SnapshotWrite {
-        name: name.clone(),
-        detail: format!("fstat existing sealed snapshot: {err}"),
-    })?;
-    if !meta.is_file() {
-        return Err(PluginError::SnapshotWrite {
-            name: name.clone(),
-            detail: "existing sealed snapshot handle is not a regular file".to_string(),
-        });
-    }
     let expected_len = expected_bytes.len() as u64;
     if meta.len() < expected_len {
         // Winner is still writing (or a truncated file); retry briefly.
@@ -1331,42 +1333,11 @@ fn verify_existing_sealed_snapshot(
 /// its type/identity changed, or its bytes no longer match the sealed digest.
 pub fn verify_sealed_ref(reference: &SealedRef) -> Result<(), PluginError> {
     let display = reference.path.display().to_string();
-    #[cfg(unix)]
-    let file = {
-        use rustix::fs::{Mode, OFlags};
-        let owned = rustix::fs::openat(
-            rustix::fs::CWD,
-            &reference.path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|err| PluginError::SnapshotVerify {
+    let (file, metadata) =
+        open_regular_file_atomic(&reference.path).map_err(|err| PluginError::SnapshotVerify {
             name: display.clone(),
             detail: format!("open sealed snapshot with O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC: {err}"),
         })?;
-        fs::File::from(owned)
-    };
-    #[cfg(not(unix))]
-    let file = fs::File::open(&reference.path).map_err(|err| PluginError::SnapshotVerify {
-        name: display.clone(),
-        detail: format!("reopen sealed snapshot: {err}"),
-    })?;
-    // fstat the already-open descriptor (never re-open by path), then reject
-    // any non-regular file before reading a single byte.
-    let metadata = file.metadata().map_err(|err| PluginError::SnapshotVerify {
-        name: display.clone(),
-        detail: format!("fstat sealed snapshot: {err}"),
-    })?;
-    if !metadata.file_type().is_file() {
-        return Err(PluginError::SnapshotVerify {
-            name: display.clone(),
-            detail: format!(
-                "sealed path is not a regular file (file type {:?}); a FIFO/socket \
-                 or special file was swapped in at the sealed snapshot path",
-                metadata.file_type()
-            ),
-        });
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -3169,6 +3140,105 @@ mod tests {
             "a FIFO swapped at the sealed snapshot path must fail closed with SnapshotVerify"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit185_p2_4_sibling_helpers_reject_fifo_and_symlink_without_blocking() {
+        fn assert_prompt_reject(label: &str, call: impl FnOnce() -> bool + Send + 'static) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(call());
+            });
+            let rejected = rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("{label} returned within 5s (did open block?)"));
+            assert!(rejected, "{label} must fail closed");
+        }
+
+        let dir = unique_temp_dir("audit185-p2-4-sibling-special");
+        let root = fs::canonicalize(&*dir).unwrap();
+        let outside = unique_temp_dir("audit185-p2-4-outside");
+        let outside_file = outside.join("outside.sh");
+        fs::write(&outside_file, b"#!/bin/sh\necho outside\n").unwrap();
+        let mkfifo = std::process::Command::new("mkfifo")
+            .arg(dir.join("pipe.fifo"))
+            .status();
+        if !matches!(mkfifo, Ok(status) if status.success()) {
+            return;
+        }
+        std::os::unix::fs::symlink(&outside_file, dir.join("escape.sh")).unwrap();
+        std::os::unix::fs::symlink(dir.join("pipe.fifo"), dir.join("fifo-link.sh")).unwrap();
+        fs::write(dir.join("ok.sh"), b"#!/bin/sh\necho ok\n").unwrap();
+
+        // 1. open_confined_source
+        assert_prompt_reject("open_confined_source FIFO", {
+            let base = root.clone();
+            move || open_confined_source(&base, "pipe.fifo", "fifo").is_err()
+        });
+        assert_prompt_reject("open_confined_source symlink escape", {
+            let base = root.clone();
+            move || {
+                matches!(
+                    open_confined_source(&base, "escape.sh", "escape"),
+                    Err(PluginError::Escape { .. })
+                )
+            }
+        });
+        assert_prompt_reject("open_confined_source symlink-to-FIFO", {
+            let base = root.clone();
+            move || open_confined_source(&base, "fifo-link.sh", "fifo-link").is_err()
+        });
+
+        // 2. sha256_confined_rel
+        assert_prompt_reject("sha256_confined_rel FIFO", {
+            let root = root.clone();
+            move || sha256_confined_rel(&root, "pipe.fifo").is_err()
+        });
+        assert_prompt_reject("sha256_confined_rel symlink escape", {
+            let root = root.clone();
+            move || sha256_confined_rel(&root, "escape.sh").is_err()
+        });
+        assert_prompt_reject("sha256_confined_rel symlink-to-FIFO", {
+            let root = root.clone();
+            move || sha256_confined_rel(&root, "fifo-link.sh").is_err()
+        });
+
+        // 3. verify_existing_sealed_snapshot
+        let sealed_bytes = b"#!/bin/sh\necho sealed\n";
+        let target = dir.join("sealed-target.sh");
+        fs::write(&target, sealed_bytes).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        let symlink_path = dir.join("sealed-link.sh");
+        std::os::unix::fs::symlink(&target, &symlink_path).unwrap();
+        assert_prompt_reject("verify_existing_sealed_snapshot FIFO", {
+            let path = dir.join("pipe.fifo");
+            move || verify_existing_sealed_snapshot(&path, sealed_bytes, 0o500).is_err()
+        });
+        assert_prompt_reject("verify_existing_sealed_snapshot symlink", {
+            let path = symlink_path.clone();
+            move || verify_existing_sealed_snapshot(&path, sealed_bytes, 0o500).is_err()
+        });
+        assert_prompt_reject("verify_existing_sealed_snapshot symlink-to-FIFO", {
+            let path = dir.join("fifo-link.sh");
+            move || verify_existing_sealed_snapshot(&path, sealed_bytes, 0o500).is_err()
+        });
+
+        // Sanity: regular files still succeed through all three helpers.
+        let src = open_confined_source(&root, "ok.sh", "ok").expect("regular file opens");
+        assert_eq!(src.bytes, b"#!/bin/sh\necho ok\n");
+        assert_eq!(
+            sha256_confined_rel(&root, "ok.sh").expect("regular file hashes"),
+            crate::cache::sha256_hex(b"#!/bin/sh\necho ok\n")
+        );
+        assert!(
+            verify_existing_sealed_snapshot(&target, sealed_bytes, 0o500)
+                .expect("regular sealed snapshot verifies")
+                .is_some()
+        );
     }
 
     #[test]

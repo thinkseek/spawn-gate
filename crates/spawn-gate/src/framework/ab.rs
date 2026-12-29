@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -704,7 +704,7 @@ impl AbViolation {
 /// - `protocol.allow=never` plus explicit per-protocol overrides
 ///   (`file`/`ext`/`ssh`/`http`/`https`/`git`): blocks partial-clone / remote
 ///   lazy fetches even when repo config sets `protocol.<name>.allow=always` or
-///   when running on Git `< 2.32` without `GIT_NO_LAZY_FETCH`;
+///   when running on Git `< 2.45` without `GIT_NO_LAZY_FETCH`;
 /// - `core.trustctime=true`, `core.checkStat=default`, `core.ignoreStat=false`:
 ///   prevents stat-cache loosening;
 /// - `core.ignoreCase=false`: prevents case-folding from hiding files.
@@ -754,6 +754,10 @@ const STALE_TEMP_DIR_PREFIXES: [&str; 3] = [
     "spawn-gate-home-",
 ];
 
+/// Wall-clock bound on the read-only repository config probe so a hostile
+/// `.git/config` `[include] path = <FIFO>` can never hang the gate.
+const REPO_CONFIG_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Parse a `git --version` stdout line (e.g. `git version 2.20.1`) into
 /// `(major, minor)`.
 fn parse_git_version(stdout: &str) -> Option<(u32, u32)> {
@@ -773,7 +777,7 @@ const fn git_supports_config_count(version: (u32, u32)) -> bool {
 }
 
 const fn git_supports_no_lazy_fetch(version: (u32, u32)) -> bool {
-    version.0 > 2 || (version.0 == 2 && version.1 >= 32)
+    version.0 > 2 || (version.0 == 2 && version.1 >= 45)
 }
 
 const fn git_supports_attr_source(version: (u32, u32)) -> bool {
@@ -1715,16 +1719,114 @@ fn git_config_bool_is_truthy(val: Option<&[u8]>) -> bool {
         || trimmed == b"0")
 }
 
+/// Collect a bounded drain of one child output stream after its deadline.
+fn collect_bounded_stream(
+    rx: &std::sync::mpsc::Receiver<(Vec<u8>, std::io::Result<usize>)>,
+    handle: std::thread::JoinHandle<()>,
+    deadline: Instant,
+    label: &str,
+    stream: &str,
+) -> Result<Vec<u8>, String> {
+    let remaining = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(100));
+    match rx.recv_timeout(remaining) {
+        Ok((buf, Ok(_))) => {
+            handle
+                .join()
+                .map_err(|_| format!("{label} {stream} reader panicked"))?;
+            Ok(buf)
+        }
+        Ok((_, Err(err))) => {
+            handle
+                .join()
+                .map_err(|_| format!("{label} {stream} reader panicked"))?;
+            Err(format!("failed to read {label} {stream}: {err}"))
+        }
+        Err(_) => Err(format!(
+            "timed out draining {label} {stream} after child exit"
+        )),
+    }
+}
+
+/// Run `cmd` with a wall-clock timeout while draining stdout/stderr on
+/// background threads so a chatty or blocked child cannot deadlock on a full
+/// pipe. On timeout or wait error the child is killed and reaped and the call
+/// fails closed; streams are drained only up to the same deadline.
+fn run_bounded_output(cmd: &mut Command, timeout: Duration, label: &str) -> Result<Output, String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("failed to spawn {label}: {err}"))?;
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("{label} stdout/stderr pipes unavailable"));
+    };
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut pipe = stdout;
+        let mut buf = Vec::new();
+        let result = pipe.read_to_end(&mut buf);
+        let _ = stdout_tx.send((buf, result));
+    });
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+    let stderr_thread = std::thread::spawn(move || {
+        let mut pipe = stderr;
+        let mut buf = Vec::new();
+        let result = pipe.read_to_end(&mut buf);
+        let _ = stderr_tx.send((buf, result));
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "{label} timed out after {}ms; killed child",
+                        timeout.as_millis()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed to wait for {label}: {err}"));
+            }
+        }
+    };
+    let stdout = collect_bounded_stream(&stdout_rx, stdout_thread, deadline, label, "stdout")?;
+    let stderr = collect_bounded_stream(&stderr_rx, stderr_thread, deadline, label, "stderr")?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// Safely read repo-local (including `[include]` / worktree config) config
 /// entries in one pass and collect:
 /// - every `filter.<name>.*` subsection name (including empty `""`!),
 /// - every `protocol.<name>.allow` subsection name not already hardcoded,
 /// - whether `extensions.partialclone` or `remote.<name>.promisor` is active.
 fn discover_repo_config_hazards(workspace: &Path) -> Result<RepoConfigHazards, String> {
+    discover_repo_config_hazards_with_timeout(workspace, REPO_CONFIG_PROBE_TIMEOUT)
+}
+
+/// Bounded-timeout implementation of [`discover_repo_config_hazards`].
+fn discover_repo_config_hazards_with_timeout(
+    workspace: &Path,
+    timeout: Duration,
+) -> Result<RepoConfigHazards, String> {
     let (mut cmd, git_version) =
         build_base_git_command(workspace, &[], &["config", "--includes", "--list", "-z"])?;
-    let output = cmd
-        .output()
+    let output = run_bounded_output(&mut cmd, timeout, "git config --includes --list -z")
         .map_err(|err| format!("failed to inspect repository git config for hazards: {err}"))?;
     if !output.status.success() {
         return Err(format!(
@@ -1850,7 +1952,7 @@ pub(crate) fn git_command(workspace: &Path, args: &[&str]) -> Result<Command, St
         {
             return Err(format!(
                 "refusing to run git {}.{}: repository enables partial-clone/promisor remote \
-                 and GIT_NO_LAZY_FETCH is unavailable (Git >= 2.32 required)",
+                 and GIT_NO_LAZY_FETCH is unavailable (Git >= 2.45 required)",
                 hazards.git_version.0, hazards.git_version.1
             ));
         }
@@ -7547,7 +7649,7 @@ mod tests {
             );
         } else {
             let err = git_raw_output(&clone, &["cat-file", "blob", "HEAD:big.txt"])
-                .expect_err("Git < 2.32 must fail closed on partial-clone/promisor repo");
+                .expect_err("Git < 2.45 must fail closed on partial-clone/promisor repo");
             assert!(err.contains("GIT_NO_LAZY_FETCH"), "err: {err}");
         }
         assert!(
@@ -7555,6 +7657,41 @@ mod tests {
             "remote.origin.uploadpack executed during lazy fetch!"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit185_p2_3_git_config_fifo_include_path_times_out_fail_closed() {
+        let dir = audit130_tmp("audit185-p2-3-fifo-include");
+        audit130_init_repo(&dir);
+        let fifo = dir.join("include.fifo");
+        let status = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        if !status.success() {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        audit130_git(
+            &dir,
+            &["config", "--local", "include.path", fifo.to_str().unwrap()],
+        );
+
+        let started = Instant::now();
+        let err = discover_repo_config_hazards_with_timeout(&dir, Duration::from_millis(250))
+            .map(|_| ())
+            .expect_err("FIFO include.path must time out and fail closed");
+        let elapsed = started.elapsed();
+        assert!(
+            err.contains("timed out") && err.contains("git config") && err.contains("killed child"),
+            "err: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "bounded config probe took {elapsed:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -8213,7 +8350,8 @@ mod tests {
         assert!(!git_supports_config_count((2, 20)));
         assert!(git_supports_config_count((2, 31)));
         assert!(!git_supports_no_lazy_fetch((2, 31)));
-        assert!(git_supports_no_lazy_fetch((2, 32)));
+        assert!(!git_supports_no_lazy_fetch((2, 44)));
+        assert!(git_supports_no_lazy_fetch((2, 45)));
         assert!(!git_supports_attr_source((2, 41)));
         assert!(git_supports_attr_source((2, 42)));
 
