@@ -14,34 +14,10 @@
 //! `syn::Meta`, and recurses into `#[cfg_attr(cond, ...)]` payloads.
 
 use syn::spanned::Spanned;
-use syn::{Attribute, Item, Meta, Token};
+use syn::{Attribute, Item, Meta};
 use toml::Value as TomlValue;
 
-use crate::{CheckKind, Diagnostic, Severity};
-
-/// Parse a comma-separated attribute payload (`Meta` list). syn 3 no longer
-/// implements `Parse` for `Punctuated` directly, so the terminated list is
-/// parsed through a small wrapper.
-pub(crate) fn parse_meta_entries(
-    tokens: &proc_macro2::TokenStream,
-) -> Result<Vec<Meta>, syn::Error> {
-    struct MetaEntries(Vec<Meta>);
-
-    impl syn::parse::Parse for MetaEntries {
-        fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
-            let mut entries = Vec::new();
-            while !input.is_empty() {
-                entries.push(input.parse::<Meta>()?);
-                if input.peek(Token![,]) {
-                    input.parse::<Token![,]>()?;
-                }
-            }
-            Ok(MetaEntries(entries))
-        }
-    }
-
-    syn::parse2::<MetaEntries>(tokens.clone()).map(|entries| entries.0)
-}
+use crate::{CheckKind, Diagnostic, Severity, ident_name, parse_meta_entries, path_is_named};
 
 /// Audit a `Cargo.toml` manifest for lint inheritance and build-time hooks.
 pub fn audit_cargo_manifest(path: &str, toml_source: &str, is_new_crate: bool) -> Vec<Diagnostic> {
@@ -436,17 +412,6 @@ fn root_has_unconditional_forbid_unsafe(attrs: &[Attribute]) -> bool {
     })
 }
 
-/// Whether `path` is an unqualified single-segment identifier named `name`,
-/// ignoring a raw-identifier prefix (`r#forbid` matches `forbid`).
-fn path_is_named(path: &syn::Path, name: &str) -> bool {
-    path.leading_colon.is_none()
-        && path.segments.len() == 1
-        && path.segments.iter().next().is_some_and(|segment| {
-            let raw = segment.ident.to_string();
-            raw.strip_prefix("r#").unwrap_or(&raw) == name
-        })
-}
-
 struct LintAttrInspector<'a> {
     path: &'a str,
     allowed: &'a [&'a str],
@@ -482,10 +447,7 @@ impl LintAttrInspector<'_> {
             .path
             .segments
             .last()
-            .map(|segment| {
-                let raw = segment.ident.to_string();
-                raw.strip_prefix("r#").unwrap_or(&raw).to_string()
-            })
+            .map(|segment| ident_name(&segment.ident))
             .unwrap_or_default();
         match directive.as_str() {
             "forbid" | "deny" | "allow" | "expect" => self.inspect_lint_list(&directive, list),
@@ -519,10 +481,7 @@ impl LintAttrInspector<'_> {
             let segments: Vec<String> = path
                 .segments
                 .iter()
-                .map(|segment| {
-                    let raw = segment.ident.to_string();
-                    raw.strip_prefix("r#").unwrap_or(&raw).to_string()
-                })
+                .map(|segment| ident_name(&segment.ident))
                 .collect();
             let lint_name = segments.join("::");
             if directive == "allow" || directive == "expect" {
