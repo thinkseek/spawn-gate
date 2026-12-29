@@ -9281,3 +9281,55 @@ fn r11_f8_systemd_probe_uses_validated_plan_env_path_marker() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[cfg(unix)]
+#[test]
+fn audit86_p2_5_extra_inherited_fd_is_absent_inside_real_bwrap_sandbox() {
+    let Some(bwrap) = r5_bwrap_or_skip("AUDIT86_P2_5") else {
+        return;
+    };
+    let file = std::fs::File::open("/etc/hostname").expect("open fixture file");
+    let inherited = rustix::io::dup(&file).expect("dup non-CLOEXEC inherited fd");
+    let raw_fd = std::os::fd::AsRawFd::as_raw_fd(&inherited);
+    assert!(raw_fd > 2, "inherited fd must be > 2: {raw_fd}");
+
+    let workload =
+        format!("if [ -e /proc/self/fd/{raw_fd} ]; then echo FD_PRESENT; else echo FD_CLOSED; fi");
+    let mut mounts = r5_real_fhs_mounts();
+    mounts.push(MountSpec::Tmpfs {
+        dst: PathBuf::from("/tmp"),
+        size_bytes: None,
+    });
+    let profile = SandboxProfile {
+        kind: SandboxKind::Engine {
+            engine_id: "codex".to_string(),
+        },
+        name: "audit86-p25-extra-fd".to_string(),
+        workdir: None,
+        mounts,
+        env: EnvPolicy::default(),
+        isolation: r4_isolation(false, NetworkPolicy::Inherited),
+        limits: ResourceLimits::default(),
+        command: vec!["/bin/sh".to_string(), "-c".to_string(), workload],
+    };
+    let backend = BwrapBackend {
+        bwrap_program: bwrap,
+        ..BwrapBackend::default()
+    };
+    let plan = backend.plan(&profile).expect("plan compiles");
+    let output = plan
+        .prepare_launch()
+        .expect("prepare fd-guarded launch")
+        .output()
+        .expect("run real bwrap workload");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "real bwrap workload must succeed: stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert!(
+        stdout.contains("FD_CLOSED") && !stdout.contains("FD_PRESENT"),
+        "inherited fd {raw_fd} must be absent inside the sandbox: stdout={stdout:?} stderr={stderr:?}"
+    );
+}

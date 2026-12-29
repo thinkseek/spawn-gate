@@ -372,6 +372,44 @@ enum TrampolineKind {
     Python,
 }
 
+/// Lightweight trusted Perl fd-guard trampoline for pin-free Unix launches
+/// (Audit 86 P2-5). It avoids loading POSIX/Fcntl (keeps launch overhead near
+/// native) and closes every inherited fd > 2 via Perl's built-in `open`/`close`
+/// fd-handle binding before restoring escaped env keys and exec'ing the target.
+#[cfg(unix)]
+const PERL_FD_GUARD_SCRIPT: &str = r#"my $esc_prefix = shift @ARGV;
+my $spawn_k = shift @ARGV;
+my $spawn_prog = shift @ARGV;
+my @spawn_fds;
+if (opendir(my $spawn_dh, "/proc/self/fd")) {
+    @spawn_fds = grep { /^[0-9]+$/ } readdir($spawn_dh);
+    closedir($spawn_dh);
+} else {
+    @spawn_fds = (3 .. 1024);
+}
+my %spawn_keep = map { $_ => 1 } (3 .. 3 + $spawn_k - 1);
+for my $spawn_fd (@spawn_fds) {
+    next if $spawn_fd <= 2 || $spawn_keep{$spawn_fd};
+    if (open(my $spawn_rw, "+<&=$spawn_fd")) { close($spawn_rw); }
+    elsif (open(my $spawn_ro, "<&=$spawn_fd")) { close($spawn_ro); }
+    elsif (open(my $spawn_wo, ">&=$spawn_fd")) { close($spawn_wo); }
+}
+if (length($esc_prefix)) {
+    my $plen = length($esc_prefix);
+    for my $ek (grep { index($_, $esc_prefix) == 0 } keys %ENV) {
+        my $orig = substr($ek, $plen);
+        $ENV{$orig} = delete $ENV{$ek};
+    }
+}
+length($spawn_prog) or exit 127;
+exec { $spawn_prog } $spawn_prog, @ARGV;
+if ($!) {
+    my $spawn_errno = 0 + $!;
+    print STDERR "SPAWN_TRAMPOLINE_EXEC_ERR=$spawn_errno\n";
+}
+exit 127;
+"#;
+
 /// Prescribed Perl mask trampoline (Codex R11 F1), kept verbatim as the
 /// production contract.
 ///
@@ -406,6 +444,18 @@ for my $fd (3 .. 3 + $k - 1) {
     fcntl($fh, F_SETFD, 0) or POSIX::_exit(126);
     push @keep, $fh;
 }
+my %spawn_keep = map { $_ => 1 } (3 .. 3 + $k - 1);
+my @spawn_fds;
+if (opendir(my $spawn_dh, "/proc/self/fd")) {
+    @spawn_fds = grep { /^[0-9]+$/ } readdir($spawn_dh);
+    closedir($spawn_dh);
+} else {
+    @spawn_fds = (3 .. 1024);
+}
+for my $spawn_fd (@spawn_fds) {
+    next if $spawn_fd <= 2 || $spawn_keep{$spawn_fd};
+    POSIX::close($spawn_fd);
+}
 if (length($esc_prefix)) {
     my $plen = length($esc_prefix);
     for my $ek (grep { index($_, $esc_prefix) == 0 } keys %ENV) {
@@ -415,6 +465,10 @@ if (length($esc_prefix)) {
 }
 length($prog) or POSIX::_exit(127);
 exec { $prog } $prog, @ARGV;
+if ($!) {
+    my $spawn_errno = 0 + $!;
+    print STDERR "SPAWN_TRAMPOLINE_EXEC_ERR=$spawn_errno\n";
+}
 POSIX::_exit(127);
 "#;
 
@@ -467,6 +521,18 @@ for fd in range(3, 3 + k):
     except OSError:
         os._exit(126)
 
+keep_fds = set(range(3, 3 + k))
+try:
+    close_candidates = [int(name) for name in os.listdir("/proc/self/fd") if name.isdigit()]
+except OSError:
+    close_candidates = list(range(3, 1024))
+for fd in close_candidates:
+    if fd > 2 and fd not in keep_fds:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
 if prefix_b:
     for key in list(os.environb.keys()):
         if key.startswith(prefix_b):
@@ -476,7 +542,10 @@ if prefix_b:
 if not prog:
     os._exit(127)
 clean_env = {key: value for key, value in os.environb.items() if key in allowed_keys}
-os.execve(prog, [prog] + args, clean_env)
+try:
+    os.execve(prog, [prog] + args, clean_env)
+except OSError as exc:
+    sys.stderr.write("SPAWN_TRAMPOLINE_EXEC_ERR=%d\n" % exc.errno)
 os._exit(127)
 "#;
 
@@ -601,6 +670,14 @@ impl PreparedLaunch {
         &self.command
     }
 
+    /// Mutably borrow the underlying spawn command for stdio / process-group
+    /// configuration. For trampoline launches this is the trusted interpreter
+    /// command; the interpreter execs the target with the same stdio/process
+    /// group inherited.
+    pub fn command_mut(&mut self) -> &mut std::process::Command {
+        &mut self.command
+    }
+
     /// The native program path the plan resolved (e.g. the absolute bwrap or
     /// systemd-run path).
     #[must_use]
@@ -619,39 +696,6 @@ impl PreparedLaunch {
     #[must_use]
     pub fn pinned_mask_count(&self) -> usize {
         self.pinned_mask_count
-    }
-
-    /// Append one argument to the native target argv.
-    ///
-    /// The argument is appended to BOTH the trampoline command (after the
-    /// trampoline's `<esc_prefix> <k> <program>` words, so the interpreter
-    /// forwards it as part of the target `@ARGV`) and [`Self::target_args`],
-    /// keeping inspection coordinates consistent. Callers that append a
-    /// trailing workload after the plan's own `--` (the spawn-host engine view
-    /// appends `/bin/sh -c <workload>`) rely on this dual append.
-    pub fn arg<S: AsRef<OsStr>>(&mut self, arg: S) -> &mut Self {
-        self.target_args.push(arg.as_ref().to_owned());
-        self.command.arg(arg);
-        self
-    }
-
-    /// Append multiple arguments to the native target argv (see [`Self::arg`]).
-    pub fn args<I, S>(&mut self, args: I) -> &mut Self
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<OsStr>,
-    {
-        for arg in args {
-            self.target_args.push(arg.as_ref().to_owned());
-            self.command.arg(arg);
-        }
-        self
-    }
-
-    /// Set the working directory of the launch command.
-    pub fn current_dir<P: AsRef<Path>>(&mut self, dir: P) -> &mut Self {
-        self.command.current_dir(dir);
-        self
     }
 
     /// Configure the child's standard input. This marks stdin as explicitly
@@ -1429,6 +1473,42 @@ struct MaskSlot {
     raw_fd: i32,
 }
 
+/// Whether the current process holds any open file descriptor above 2 besides
+/// the directory descriptor used for this scan (Audit 86 P2-5). Returns `true`
+/// fail-closed when `/proc/self/fd` cannot be inspected so a launch falls back
+/// to the fd-guard trampoline.
+#[cfg(unix)]
+fn inherited_fds_above_2() -> bool {
+    use std::os::fd::AsRawFd;
+    let Ok(dir_fd) = rustix::fs::open(
+        c"/proc/self/fd",
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    ) else {
+        return true;
+    };
+    let outer_raw = dir_fd.as_raw_fd();
+    let Ok(dir) = rustix::fs::Dir::read_from(&dir_fd) else {
+        return true;
+    };
+    let inner_raw = dir.fd().ok().map(|fd| fd.as_raw_fd());
+    for entry in dir {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        let Ok(name) = core::str::from_utf8(entry.file_name().to_bytes()) else {
+            continue;
+        };
+        let Ok(fd) = name.parse::<i32>() else {
+            continue;
+        };
+        if fd > 2 && fd != outer_raw && Some(fd) != inner_raw {
+            return true;
+        }
+    }
+    false
+}
+
 impl ExecutionPlan {
     /// Re-validate every [`PinnedMount`] and every [`AuditedDir`] recorded in
     /// this plan.
@@ -1688,9 +1768,10 @@ impl ExecutionPlan {
         Ok(mask_pins.len())
     }
 
-    /// Build the spawn command for a prepared launch: the R11 per-mask
-    /// trusted-interpreter trampoline when mask pins exist on Unix, otherwise
-    /// the native program with a cleared environment and the plan env map.
+    /// Build the spawn command for a prepared launch: on Unix always the
+    /// trusted-interpreter trampoline (synthesizing per-mask FDs and closing
+    /// inherited non-stdio FDs > 2 before exec); on non-Unix the native
+    /// program with a cleared environment and the plan env map.
     fn build_launch_command(
         program: &Path,
         env: &BTreeMap<String, OsString>,
@@ -1698,12 +1779,12 @@ impl ExecutionPlan {
         pinned_mask_count: usize,
     ) -> Result<std::process::Command, SandboxError> {
         #[cfg(unix)]
-        if pinned_mask_count > 0 {
-            // Codex R11 F1: distinct per-fd trusted-interpreter trampoline.
-            let (trampoline_program, trampoline_kind) = resolve_mask_trampoline()?;
-            let esc_prefix = mask_trampoline_esc_prefix(env);
-            let trampoline_env = mask_trampoline_env(env, &esc_prefix);
-            // Codex R11 F3: resolve the mask target through the validated plan
+        {
+            // Codex R11 F1 + Audit 86 P2-5: distinct per-fd trusted-interpreter
+            // trampoline. It is used even with zero mask pins so every launch
+            // closes inherited non-stdio FDs > 2 before exec'ing the target
+            // (bwrap / direct child).
+            // Codex R11 F3: resolve the target through the validated plan
             // PATH so the trampoline execs an absolute word. A bare word that
             // cannot be resolved becomes an EMPTY program argument; the
             // prescribed script then exits 127 (prepare_launch itself still
@@ -1713,11 +1794,28 @@ impl ExecutionPlan {
             } else {
                 crate::bwrap::resolve_program_in_env_path(program, env).unwrap_or_default()
             };
+            if pinned_mask_count == 0 && !inherited_fds_above_2() {
+                // No inherited non-stdio descriptors to close: spawn the
+                // target directly with zero trampoline overhead.
+                let mut native = std::process::Command::new(program);
+                native.args(argv);
+                native.env_clear();
+                native.envs(env);
+                return Ok(native);
+            }
+            let (trampoline_program, trampoline_kind) = resolve_mask_trampoline()?;
+            let esc_prefix = mask_trampoline_esc_prefix(env);
+            let trampoline_env = mask_trampoline_env(env, &esc_prefix);
             let k = pinned_mask_count.to_string();
             let mut trampoline = std::process::Command::new(&trampoline_program);
             match trampoline_kind {
                 TrampolineKind::Perl => {
-                    trampoline.arg("-e").arg(PERL_TRAMPOLINE_SCRIPT);
+                    let script = if pinned_mask_count == 0 {
+                        PERL_FD_GUARD_SCRIPT
+                    } else {
+                        PERL_TRAMPOLINE_SCRIPT
+                    };
+                    trampoline.arg("-e").arg(script);
                 }
                 TrampolineKind::Python => {
                     trampoline
@@ -1748,13 +1846,16 @@ impl ExecutionPlan {
             }
             trampoline.env_clear();
             trampoline.envs(trampoline_env);
-            return Ok(trampoline);
+            Ok(trampoline)
         }
-        let mut native = std::process::Command::new(program);
-        native.args(argv);
-        native.env_clear();
-        native.envs(env);
-        Ok(native)
+        #[cfg(not(unix))]
+        {
+            let mut native = std::process::Command::new(program);
+            native.args(argv);
+            native.env_clear();
+            native.envs(env);
+            Ok(native)
+        }
     }
 
     /// Build the [`std::process::Command`] that executes this plan with the
@@ -1799,6 +1900,24 @@ impl ExecutionPlan {
         command.envs(&self.env);
         Ok(command)
     }
+}
+
+/// Build a `Command` that runs `program` with `argv` and `env`, routed
+/// through the trusted Perl/Python fd-guard trampoline so inherited non-stdio
+/// FDs > 2 are closed before exec (Audit 86 P2-5). Used by direct-executor
+/// paths outside `PreparedLaunch` (e.g. spawn-gate's `sandbox: none` stage
+/// runner and host capability probes).
+///
+/// # Errors
+///
+/// Returns [`SandboxError::UnsupportedOnHost`] when no trusted absolute
+/// Perl/Python interpreter is available.
+pub fn build_fd_guarded_command(
+    program: &Path,
+    argv: &[OsString],
+    env: &BTreeMap<String, OsString>,
+) -> Result<std::process::Command, SandboxError> {
+    ExecutionPlan::build_launch_command(program, env, argv, 0)
 }
 
 /// Pluggable isolation backend compiler.
@@ -2117,9 +2236,21 @@ mod r7_backend_tests {
         let expected: Vec<&OsStr> = argv.iter().map(OsString::as_os_str).collect();
         assert_eq!(built_args, expected);
 
+        // Audit 86 P2-5: prepare_launch wraps the target argv in the trusted
+        // fd-guard trampoline; the reminted/spliced native argv lives in
+        // target_args and remains byte-for-byte unchanged.
         let prepared = plan.prepare_launch().expect("prepare_launch");
-        let prepared_args: Vec<&OsStr> = prepared.command().get_args().collect();
-        assert_eq!(prepared_args, expected);
+        let prepared_target: Vec<&OsStr> = prepared
+            .target_args()
+            .iter()
+            .map(OsString::as_os_str)
+            .collect();
+        assert_eq!(prepared_target, expected);
+        let command_args: Vec<&OsStr> = prepared.command().get_args().collect();
+        assert!(
+            command_args.ends_with(&expected),
+            "trampoline command must carry the native target argv suffix: {command_args:?}"
+        );
     }
 
     #[test]
@@ -2179,9 +2310,11 @@ mod r7_backend_tests {
         );
         assert_eq!(args_again[9], "workload-example");
 
-        // prepare_launch applies the same gated, prefix-bounded remint.
+        // prepare_launch applies the same gated, prefix-bounded remint; the
+        // native target argv coordinates live in target_args behind the
+        // trusted fd-guard trampoline prefix.
         let prepared = plan.prepare_launch().expect("prepare_launch");
-        let prepared_args = arg_strings(prepared.command());
+        let prepared_args = os_strings(prepared.target_args());
         assert!(prepared_args[1].starts_with(&prefix));
         assert_ne!(prepared_args[1], args[1]);
         assert_eq!(prepared_args[9], "workload-example");
@@ -4342,5 +4475,54 @@ mod r8_backend_tests {
             "leading --ro-bind before FOO=bar grants the cargo exception; \
              the trailing workload --bind must be ignored"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod audit86_backend_tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn p2_5_extra_inherited_fd_is_closed_before_exec() {
+        let file = std::fs::File::open("/etc/hostname").expect("open fixture file");
+        // `rustix::io::dup` is a safe `dup(2)` wrapper that does NOT set
+        // O_CLOEXEC / FD_CLOEXEC, simulating an inherited non-stdio fd > 2.
+        let inherited = rustix::io::dup(&file).expect("dup inherited fd");
+        let raw_fd = inherited.as_raw_fd();
+        assert!(raw_fd > 2, "duplicated fd must be > 2: {raw_fd}");
+
+        let script = format!(
+            "if [ -e /proc/self/fd/{raw_fd} ]; then echo FD_PRESENT; else echo FD_ABSENT; fi"
+        );
+        let plan = ExecutionPlan {
+            program: PathBuf::from("/bin/sh"),
+            argv: vec![OsString::from("-c"), OsString::from(script)],
+            env: BTreeMap::new(),
+            workdir: None,
+            cgroup: None,
+            notes: Vec::new(),
+            pinned_mounts: Vec::new(),
+            audited_dirs: Vec::new(),
+        };
+        let output = plan
+            .prepare_launch()
+            .expect("prepare_launch builds fd-guard trampoline")
+            .output()
+            .expect("run target child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "child must succeed: stdout={stdout:?} stderr={stderr:?}"
+        );
+        assert!(
+            stdout.contains("FD_ABSENT") && !stdout.contains("FD_PRESENT"),
+            "inherited fd {raw_fd} must be closed before exec: stdout={stdout:?} stderr={stderr:?}"
+        );
+
+        // The parent's own descriptor is still open (the closing happens in
+        // the child trampoline, not in the parent process).
+        rustix::io::fcntl_getfd(&inherited).expect("parent inherited fd stays valid");
     }
 }

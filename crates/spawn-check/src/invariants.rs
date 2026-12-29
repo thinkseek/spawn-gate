@@ -70,6 +70,8 @@ pub fn audit_core_purity(path: &str, source: &str) -> Vec<Diagnostic> {
         module_exports: BTreeMap::new(),
         inline_mod_depth: 0,
         clock_locals: BTreeMap::new(),
+        clock_fns: BTreeMap::new(),
+        clock_methods: BTreeMap::new(),
     };
     visitor.visit_file(&parsed);
     visitor.diagnostics
@@ -402,6 +404,12 @@ struct PurityVisitor<'a> {
     /// (`SystemTime` / `Instant`), used to flag `<local>.elapsed()` (Audit 67
     /// P2-2).
     clock_locals: BTreeMap<String, &'static str>,
+    /// Functions in scope whose return type resolves to a clock
+    /// (`SystemTime` / `Instant` or an alias), keyed by local name.
+    clock_fns: BTreeMap<String, &'static str>,
+    /// Methods in scope whose return type resolves to a clock, keyed by
+    /// method name.
+    clock_methods: BTreeMap<String, &'static str>,
 }
 
 impl<'ast> Visit<'ast> for PurityVisitor<'_> {
@@ -428,6 +436,7 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
             .collect();
         let items: Vec<&'ast syn::Item> = node.items.iter().collect();
         self.prescan_scope(&uses, &items);
+        self.prescan_clock_fns(&items);
         visit::visit_file(self, node);
     }
 
@@ -440,6 +449,8 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
         // and restore the parent map afterwards, so `use std::fs;` in `mod a`
         // (or `mod tests`) can never resolve bare paths in a sibling `mod b`.
         let parent_aliases = std::mem::take(&mut self.aliases);
+        let parent_clock_fns = std::mem::take(&mut self.clock_fns);
+        let parent_clock_methods = std::mem::take(&mut self.clock_methods);
         if let Some((_, items)) = &node.content {
             let uses: Vec<&'ast ItemUse> = items
                 .iter()
@@ -452,6 +463,7 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
             // order-independent as well.
             let item_refs: Vec<&'ast syn::Item> = items.iter().collect();
             self.prescan_scope(&uses, &item_refs);
+            self.prescan_clock_fns(&item_refs);
             let exports = self.collect_module_exports(items);
             if !exports.is_empty() {
                 self.module_exports.insert(ident_name(&node.ident), exports);
@@ -461,6 +473,8 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
         visit::visit_item_mod(self, node);
         self.inline_mod_depth -= 1;
         self.aliases = parent_aliases;
+        self.clock_fns = parent_clock_fns;
+        self.clock_methods = parent_clock_methods;
     }
 
     fn visit_item_type(&mut self, node: &'ast syn::ItemType) {
@@ -549,6 +563,8 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
         // never leak into sibling functions or later blocks.
         let parent_aliases = self.aliases.clone();
         let parent_clocks = self.clock_locals.clone();
+        let parent_clock_fns = self.clock_fns.clone();
+        let parent_clock_methods = self.clock_methods.clone();
         let uses: Vec<&'ast ItemUse> = node
             .stmts
             .iter()
@@ -566,6 +582,7 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
             })
             .collect();
         self.prescan_scope(&uses, &direct_items);
+        self.prescan_clock_fns(&direct_items);
         for stmt in &node.stmts {
             if let Stmt::Macro(macro_stmt) = stmt
                 && use_attrs_may_be_active_in_production(&macro_stmt.attrs)
@@ -576,6 +593,8 @@ impl<'ast> Visit<'ast> for PurityVisitor<'_> {
         visit::visit_block(self, node);
         self.aliases = parent_aliases;
         self.clock_locals = parent_clocks;
+        self.clock_fns = parent_clock_fns;
+        self.clock_methods = parent_clock_methods;
     }
 
     fn visit_item_use(&mut self, node: &'ast ItemUse) {
@@ -842,6 +861,51 @@ impl PurityVisitor<'_> {
         }
     }
 
+    /// Prescan function and method return types in one scope so helper calls
+    /// returning `SystemTime` / `Instant` (or aliases) participate in
+    /// `.elapsed()` receiver classification (Audit 86 P1-9).
+    fn prescan_clock_fns(&mut self, items: &[&syn::Item]) {
+        for item in items {
+            match item {
+                syn::Item::Fn(func) => {
+                    if let syn::ReturnType::Type(_, ty) = &func.sig.output
+                        && let Some(clock) = self.type_clock(ty)
+                    {
+                        self.clock_fns.insert(ident_name(&func.sig.ident), clock);
+                    }
+                }
+                syn::Item::Impl(impl_item) => {
+                    for impl_entry in &impl_item.items {
+                        if let syn::ImplItem::Fn(method) = impl_entry
+                            && let syn::ReturnType::Type(_, ty) = &method.sig.output
+                            && let Some(clock) = self.type_clock(ty)
+                        {
+                            self.clock_methods
+                                .insert(ident_name(&method.sig.ident), clock);
+                        }
+                    }
+                }
+                syn::Item::Trait(trait_item) => {
+                    for trait_entry in &trait_item.items {
+                        if let syn::TraitItem::Fn(method) = trait_entry
+                            && let syn::ReturnType::Type(_, ty) = &method.sig.output
+                            && let Some(clock) = self.type_clock(ty)
+                        {
+                            self.clock_methods
+                                .insert(ident_name(&method.sig.ident), clock);
+                        }
+                    }
+                }
+                syn::Item::Mod(module) => {
+                    if let Some((_, content)) = &module.content {
+                        self.prescan_clock_fns(&content.iter().collect::<Vec<_>>());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Scan a macro invocation token stream for forbidden paths and alias
     /// declarations using an explicit iterative worklist (Audit 67 P1-2: no
     /// silent depth cutoff; nested groups are traversed to arbitrary depth in
@@ -860,6 +924,13 @@ impl PurityVisitor<'_> {
                 TokenTree::Group(group) => {
                     *idx += 1;
                     stack.push((group.stream().clone().into_iter().collect(), 0));
+                }
+                TokenTree::Punct(punct) if punct.as_char() == '$' => {
+                    let current_idx = *idx;
+                    if is_macro_metavar_path_position(tokens, current_idx) && emit {
+                        self.push_macro_metavar_diag(punct.span());
+                    }
+                    *idx = current_idx + 1;
                 }
                 TokenTree::Punct(punct) if punct.as_char() == '<' => {
                     if let Some((next_idx, segments)) = parse_qualified_path_tokens(tokens, *idx) {
@@ -888,21 +959,21 @@ impl PurityVisitor<'_> {
                     let current_idx = *idx;
                     match raw.as_str() {
                         "use" => {
-                            let rest: Vec<TokenTree> = tokens[current_idx + 1..].to_vec();
-                            self.handle_macro_use_decl(&rest, emit);
+                            self.handle_macro_use_decl(&tokens[current_idx + 1..], emit);
                             *idx = current_idx + 1;
                         }
                         "type" => {
-                            let rest: Vec<TokenTree> = tokens[current_idx + 1..].to_vec();
-                            self.handle_macro_type_decl(&rest, emit);
+                            self.handle_macro_type_decl(&tokens[current_idx + 1..], emit);
                             *idx = current_idx + 1;
                         }
                         "extern" => {
                             if let Some(TokenTree::Ident(next_ident)) = tokens.get(current_idx + 1)
                                 && *next_ident == "crate"
                             {
-                                let rest: Vec<TokenTree> = tokens[current_idx + 2..].to_vec();
-                                self.handle_macro_extern_crate_decl(&rest, emit);
+                                self.handle_macro_extern_crate_decl(
+                                    &tokens[current_idx + 2..],
+                                    emit,
+                                );
                             }
                             *idx = current_idx + 1;
                         }
@@ -1297,25 +1368,49 @@ impl PurityVisitor<'_> {
                 }
             }
             UseTree::Glob(glob) => {
-                // Codex High R2 P2-4 / R3 P2-6: a glob import under a forbidden
-                // host IO/clock submodule of `std` (the `fs`, `net`, `process`,
-                // and `env` siblings, including nested `use std::{fs::*};` and
-                // alias-rooted spellings such as `use s::fs::*;` with
-                // `use std as s;`) is itself a purity violation. `prefix`
-                // holds the accumulated raw path segments before `*`; resolve a
-                // leading alias through EVERY stored prefix (Codex High R10
-                // P2-2: conditional branches may give one local name several
-                // canonical prefixes) and flag the glob if ANY expansion lands
-                // on a forbidden submodule.
-                let forbidden_glob = self.canonicalize_segments_all(prefix).into_iter().find_map(
-                    |canonical_prefix| {
-                        if canonical_prefix.len() >= 2 && canonical_prefix[0] == "std" {
-                            forbidden_std_sub(&canonical_prefix[1])
+                // Codex High R2 P2-4 / R3 P2-6 / Audit 86 P1-1: a glob import
+                // under the whole `std` root, its `time` module, or a forbidden
+                // host IO submodule (`fs`, `net`, `process`, `env`), including
+                // nested `use std::{fs::*};` and alias-rooted spellings, is
+                // itself a purity violation. Resolve a leading alias through
+                // EVERY stored prefix and fail closed on the canonical `std`
+                // root (canonical prefix `["std"]`).
+                let mut forbidden_glob = self
+                    .canonicalize_segments_all(prefix)
+                    .into_iter()
+                    .find_map(|canonical_prefix| {
+                        if canonical_prefix.len() == 1 && canonical_prefix[0] == "std" {
+                            Some("std".to_string())
+                        } else if canonical_prefix.len() >= 2 && canonical_prefix[0] == "std" {
+                            forbidden_std_sub(&canonical_prefix[1]).or_else(|| {
+                                (canonical_prefix[1] == "time").then(|| "std::time".to_string())
+                            })
                         } else {
                             None
                         }
-                    },
-                );
+                    });
+                // Audit 86 P1-1: expand `use m::*;` against the inline module's
+                // recorded exports. Exported aliases are bound additively, and
+                // a module that re-exports `std` / forbidden types (or globs
+                // them itself) fails the glob closed.
+                if let Some(module_name) = glob_module_key(prefix)
+                    && let Some(exports) = self.module_exports.get(&module_name).cloned()
+                {
+                    if let Some(poisoned) = module_exports_poison(&exports) {
+                        forbidden_glob = Some(poisoned);
+                    }
+                    for (local_name, prefixes) in &exports {
+                        if local_name == "*" {
+                            continue;
+                        }
+                        self.bind_alias_prefixes_all(
+                            local_name,
+                            prefixes.iter().cloned().collect(),
+                            bind_std,
+                            false,
+                        );
+                    }
+                }
                 if let Some(canonical_name) = forbidden_glob
                     && emit
                 {
@@ -1449,7 +1544,46 @@ impl PurityVisitor<'_> {
                     self.collect_use_export_leaves(item, prefix, out);
                 }
             }
-            UseTree::Glob(_) => {}
+            UseTree::Glob(_) => {
+                // Audit 86 P1-1: propagate dangerous `std` glob re-exports
+                // (`pub use std::*;`, `pub use std::fs::*;`, ...) and globbed
+                // inline-module exports through the sentinel `"*"` export key
+                // so a later `use m::*;` fails closed.
+                let dangerous =
+                    self.canonicalize_segments_all(prefix)
+                        .into_iter()
+                        .find_map(|canonical| {
+                            if canonical.len() == 1 && canonical[0] == "std" {
+                                return Some("std".to_string());
+                            }
+                            reexport_dangerous(&canonical)
+                                .or_else(|| forbidden_path_segments(&canonical))
+                        });
+                if let Some(name) = dangerous {
+                    out.entry("*".to_string()).or_default().insert(vec![name]);
+                }
+                if let Some(module_name) = glob_module_key(prefix)
+                    && let Some(exports) = self.module_exports.get(&module_name).cloned()
+                {
+                    if let Some(poisoned) = module_exports_poison(&exports) {
+                        out.entry("*".to_string())
+                            .or_default()
+                            .insert(vec![poisoned]);
+                    } else {
+                        for (local, prefixes) in exports {
+                            if local == "*" {
+                                continue;
+                            }
+                            if prefixes.iter().any(|canonical| {
+                                reexport_dangerous(canonical).is_some()
+                                    || forbidden_path_segments(canonical).is_some()
+                            }) {
+                                out.entry(local).or_default().extend(prefixes);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1513,7 +1647,31 @@ impl PurityVisitor<'_> {
                 .items
                 .iter()
                 .find_map(|item| self.find_pub_reexport(item, prefix)),
-            UseTree::Glob(_) => None,
+            UseTree::Glob(glob) => {
+                // Audit 86 P1-1: `pub use std::*;` and `pub use m::*;` for a
+                // module re-exporting `std` / forbidden types fail closed at
+                // the file-scope re-export boundary too.
+                let direct =
+                    self.canonicalize_segments_all(prefix)
+                        .into_iter()
+                        .find_map(|canonical| {
+                            if canonical.len() == 1 && canonical[0] == "std" {
+                                return Some("std".to_string());
+                            }
+                            reexport_dangerous(&canonical)
+                                .or_else(|| forbidden_path_segments(&canonical))
+                        });
+                if let Some(found) = direct {
+                    return Some((glob.span(), format!("{found}::*")));
+                }
+                if let Some(module_name) = glob_module_key(prefix)
+                    && let Some(exports) = self.module_exports.get(&module_name)
+                    && let Some(poisoned) = module_exports_poison(exports)
+                {
+                    return Some((glob.span(), format!("{poisoned}::*")));
+                }
+                None
+            }
         }
     }
 
@@ -1850,6 +2008,11 @@ impl PurityVisitor<'_> {
                 {
                     return Some(*clock);
                 }
+                if let Some(qself) = &path.qself
+                    && let Some(clock) = self.type_clock(&qself.ty)
+                {
+                    return Some(clock);
+                }
                 self.expr_path_clock(path)
             }
             Expr::Paren(paren) => self.receiver_clock_type(&paren.expr),
@@ -1858,9 +2021,28 @@ impl PurityVisitor<'_> {
             Expr::Field(field) => self.receiver_clock_type(&field.base),
             Expr::Try(try_expr) => self.receiver_clock_type(&try_expr.expr),
             Expr::Call(call) => match &*call.func {
-                Expr::Path(path) => self.expr_path_clock(path),
+                Expr::Path(path) => self
+                    .expr_path_clock(path)
+                    .or_else(|| {
+                        path.path.segments.last().and_then(|segment| {
+                            let name = ident_name(&segment.ident);
+                            self.clock_fns
+                                .get(&name)
+                                .or_else(|| self.clock_methods.get(&name))
+                                .copied()
+                        })
+                    })
+                    .or_else(|| {
+                        path.qself
+                            .as_ref()
+                            .and_then(|qself| self.type_clock(&qself.ty))
+                    }),
                 _ => None,
             },
+            Expr::MethodCall(method_call) => self
+                .clock_methods
+                .get(&ident_name(&method_call.method))
+                .copied(),
             _ => None,
         }
     }
@@ -2281,6 +2463,23 @@ fn split_macro_token_chunks(tokens: &[TokenTree]) -> Vec<&[TokenTree]> {
     chunks
 }
 
+/// Whether the `$` at `pos` starts a macro metavariable used in a path
+/// position (`$a::$b`, `$a::fs`, `< $a >::...`), excluding `$crate`.
+fn is_macro_metavar_path_position(tokens: &[TokenTree], pos: usize) -> bool {
+    let Some(TokenTree::Ident(ident)) = tokens.get(pos + 1) else {
+        return false;
+    };
+    if normalize_ident(&ident.to_string()) == "crate" {
+        return false;
+    }
+    let double_colon_at = |idx: usize| {
+        tokens.get(idx).is_some_and(|tree| is_punct(tree, ':'))
+            && tokens.get(idx + 1).is_some_and(|tree| is_punct(tree, ':'))
+    };
+    double_colon_at(pos + 2)
+        || (tokens.get(pos + 2).is_some_and(|tree| is_punct(tree, '>')) && double_colon_at(pos + 3))
+}
+
 /// Whether the tokens immediately following `next` are `. elapsed`.
 fn is_elapsed_following(tokens: &[TokenTree], next: usize) -> bool {
     if next >= tokens.len() || !is_punct(&tokens[next], '.') {
@@ -2334,6 +2533,43 @@ fn parse_qualified_path_tokens(tokens: &[TokenTree], start: usize) -> Option<(us
         break;
     }
     Some((idx, segments))
+}
+
+/// Resolve the inline-module key for a glob use prefix (`m::*`,
+/// `crate::m::*`, `self::m::*`, `super::m::*`).
+fn glob_module_key(prefix: &[String]) -> Option<String> {
+    match prefix {
+        [single] => Some(normalize_ident(single)),
+        [first, second] if matches!(first.as_str(), "crate" | "self" | "super") => {
+            Some(normalize_ident(second))
+        }
+        [_, _, ..] => prefix.last().map(|segment| normalize_ident(segment)),
+        [] => None,
+    }
+}
+
+/// First dangerous canonical target among an inline module's exported aliases
+/// (including the sentinel `"*"` entry for glob re-exports).
+fn module_exports_poison(exports: &BTreeMap<String, BTreeSet<Vec<String>>>) -> Option<String> {
+    if let Some(poison) = exports.get("*") {
+        if let Some(first) = poison.iter().next() {
+            return Some(first.join("::"));
+        }
+        return Some("std".to_string());
+    }
+    for prefixes in exports.values() {
+        for canonical in prefixes {
+            if canonical.len() == 1 && canonical[0] == "std" {
+                return Some("std".to_string());
+            }
+            if let Some(found) =
+                reexport_dangerous(canonical).or_else(|| forbidden_path_segments(canonical))
+            {
+                return Some(found);
+            }
+        }
+    }
+    None
 }
 
 fn forbidden_std_sub(ident: &str) -> Option<String> {
@@ -3262,6 +3498,159 @@ fn alias_instant() { let _ = I::now(); }
             started.elapsed() < std::time::Duration::from_secs(5),
             "large-source audit took {:?}",
             started.elapsed()
+        );
+    }
+}
+
+#[cfg(test)]
+mod audit86_invariants_tests {
+    use super::*;
+
+    fn diags(src: &str) -> Vec<Diagnostic> {
+        audit_core_purity("crates/spawn-core/src/audit86.rs", src)
+            .into_iter()
+            .filter(|d| d.kind == CheckKind::ImpureCoreIo)
+            .collect()
+    }
+
+    #[test]
+    fn p1_1_std_root_glob_import_fails_closed() {
+        for (label, src) in [
+            ("bare", "use std::*;\n"),
+            ("pub", "pub use std::*;\n"),
+            ("alias", "use std as s;\nuse s::*;\n"),
+        ] {
+            let found = diags(src);
+            assert!(
+                !found.is_empty(),
+                "{label} std glob must be flagged: {found:?}"
+            );
+            assert!(
+                found.iter().any(|d| d.message.contains("std")),
+                "{label} diagnostic must name std: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn p1_1_inline_module_glob_exports_are_expanded_or_fail_closed() {
+        // Alias exported by an inline module and imported via `use m::*;`
+        // resolves the later `s::fs::read` through the glob binding.
+        let alias = r#"
+mod m { pub use std as s; }
+use m::*;
+fn f() { let _ = s::fs::read("x"); }
+"#;
+        let found = diags(alias);
+        assert!(
+            found.iter().any(|d| d.message.contains("`std::fs`")),
+            "glob-imported std alias must resolve: {found:?}"
+        );
+
+        // A module whose public glob re-exports `std::*` fails the outer glob
+        // closed instead of dropping the re-export on the floor.
+        let poisoned = r"
+mod m { pub use std::*; }
+use m::*;
+";
+        let found = diags(poisoned);
+        assert!(
+            found.iter().any(|d| d.message.contains("glob import")),
+            "glob of a std-glob module must fail closed: {found:?}"
+        );
+    }
+
+    #[test]
+    fn p1_2_macro_metavariable_paths_fail_closed() {
+        let two_segments = r#"
+macro_rules! m {
+    ($a:ident, $b:ident) => { $a::$b::read("x"); };
+}
+"#;
+        let found = diags(two_segments);
+        assert!(
+            found.iter().any(|d| d.message.contains("metavariable")),
+            "$a::$b path construction must fail closed: {found:?}"
+        );
+
+        let std_segment = r#"
+macro_rules! m {
+    ($a:ident) => { $a::fs::read("x"); };
+}
+"#;
+        let found = diags(std_segment);
+        assert!(
+            found.iter().any(|d| d.message.contains("metavariable")),
+            "$a::fs path construction must fail closed: {found:?}"
+        );
+
+        let crate_root = r#"
+macro_rules! m {
+    () => { $crate::fs::read("x"); };
+}
+"#;
+        let found = diags(crate_root);
+        assert!(
+            !found.iter().any(|d| d.message.contains("metavariable")),
+            "$crate is never a metavariable path violation: {found:?}"
+        );
+    }
+
+    #[test]
+    fn p1_9_helper_returned_clock_elapsed_is_flagged() {
+        let src = r"
+use std::time::{Instant, SystemTime};
+fn wall_helper() -> SystemTime { SystemTime::now() }
+fn mono_helper() -> Instant { Instant::now() }
+type Alias = SystemTime;
+fn alias_helper() -> Alias { SystemTime::UNIX_EPOCH }
+struct Clock;
+impl Clock {
+    fn stamp(&self) -> Instant { Instant::now() }
+}
+fn f(c: &Clock) {
+    let _ = wall_helper().elapsed();
+    let _ = mono_helper().elapsed();
+    let _ = alias_helper().elapsed();
+    let _ = c.stamp().elapsed();
+}
+";
+        let found = diags(src);
+        assert!(
+            found
+                .iter()
+                .filter(|d| d.message.contains("SystemTime::elapsed"))
+                .count()
+                >= 2,
+            "helper-returned SystemTime elapsed calls must flag: {found:?}"
+        );
+        assert!(
+            found
+                .iter()
+                .filter(|d| d.message.contains("Instant::elapsed"))
+                .count()
+                >= 2,
+            "helper-returned Instant elapsed calls must flag: {found:?}"
+        );
+    }
+
+    #[test]
+    fn p2_1_macro_use_scan_is_linear_on_many_tokens() {
+        let mut src = String::from("m! {\n");
+        for _ in 0..20_000 {
+            src.push_str("use a;\n");
+        }
+        src.push_str("}\n");
+        let started = std::time::Instant::now();
+        let found = diags(&src);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "20k macro use tokens took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            found.is_empty(),
+            "synthetic macro should be clean: {found:?}"
         );
     }
 }
