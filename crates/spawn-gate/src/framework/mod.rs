@@ -796,6 +796,9 @@ fn collect_git_changed_paths(
         ));
     }
 
+    let fresh_index = ab::ZeroStatIndexGuard::create(workspace)?;
+    let index_env = [("GIT_INDEX_FILE", fresh_index.index_path().as_os_str())];
+
     let range = format!("{git_base}...HEAD");
     let commands: [&[&str]; 3] = [
         &["diff", "--no-renames", "--name-only", "-z", &range, "--"],
@@ -812,7 +815,7 @@ fn collect_git_changed_paths(
 
     let mut paths: BTreeSet<String> = BTreeSet::new();
     for argv in commands {
-        let output = git_raw_output(workspace, argv)?;
+        let output = ab::git_raw_output_with_env(workspace, argv, &index_env)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(format!(
@@ -2656,6 +2659,72 @@ cmd = ["/bin/true"]
             json["violations"]
                 .as_array()
                 .is_some_and(|rows| !rows.is_empty())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit158_p0_3_p2_1_collect_git_changed_paths_beats_stat_spoof_and_ignore_case() {
+        let fx = Repo::new("audit158-changed-paths");
+        fx.write("src/Foo.rs", "pub fn orig_fn() -> u32 { 111 }\n");
+        fx.commit("base");
+
+        // Same-size edit + restore mtime + future `.git/index` mtime.
+        let target = fx.path("src/Foo.rs");
+        let orig_meta = fs::metadata(&target).unwrap();
+        let access_ts = rustix::fs::Timespec {
+            tv_sec: std::os::unix::fs::MetadataExt::atime(&orig_meta),
+            tv_nsec: std::os::unix::fs::MetadataExt::atime_nsec(&orig_meta),
+        };
+        let mod_ts = rustix::fs::Timespec {
+            tv_sec: std::os::unix::fs::MetadataExt::mtime(&orig_meta),
+            tv_nsec: std::os::unix::fs::MetadataExt::mtime_nsec(&orig_meta),
+        };
+        fs::write(&target, "pub fn evil_fn() -> u32 { 999 }\n").unwrap();
+        rustix::fs::utimensat(
+            rustix::fs::CWD,
+            &target,
+            &rustix::fs::Timestamps {
+                last_access: access_ts,
+                last_modification: mod_ts,
+            },
+            rustix::fs::AtFlags::empty(),
+        )
+        .expect("restore mtime");
+        let future_sec = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .cast_signed()
+            + 3600;
+        let future_ts = rustix::fs::Timespec {
+            tv_sec: future_sec,
+            tv_nsec: 0,
+        };
+        rustix::fs::utimensat(
+            rustix::fs::CWD,
+            fx.repo.join(".git/index"),
+            &rustix::fs::Timestamps {
+                last_access: future_ts,
+                last_modification: future_ts,
+            },
+            rustix::fs::AtFlags::empty(),
+        )
+        .expect("set future index mtime");
+
+        // Also enable core.ignoreCase=true and add differently-cased untracked file.
+        fx.git(&["config", "core.ignoreCase", "true"]);
+        fx.write("src/foo.rs", "pub fn untracked_case() {}\n");
+
+        let (paths, _, _) =
+            super::collect_git_changed_paths(&fx.repo, "HEAD").expect("collect_git_changed_paths");
+        assert!(
+            paths.iter().any(|p| p == "src/Foo.rs"),
+            "stat-cache-spoofed edit to src/Foo.rs must appear in changed paths: {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|p| p == "src/foo.rs"),
+            "core.ignoreCase=true must not hide src/foo.rs: {paths:?}"
         );
     }
 }

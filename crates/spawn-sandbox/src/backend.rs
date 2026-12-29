@@ -389,20 +389,22 @@ my $esc_prefix = shift @ARGV;
 my $spawn_k = shift @ARGV;
 my $spawn_prog = shift @ARGV;
 if (opendir(my $spawn_dh, "/proc/self/fd")) {
+    my $spawn_dir_fd = fileno($spawn_dh);
     while (defined(my $spawn_entry = readdir($spawn_dh))) {
         next unless $spawn_entry =~ /^[0-9]+$/;
         my $spawn_fd = 0 + $spawn_entry;
-        next if $spawn_fd <= 2 || ($spawn_fd >= 3 && $spawn_fd < 3 + $spawn_k);
+        next if $spawn_fd <= 2 || (defined($spawn_dir_fd) && $spawn_fd == $spawn_dir_fd) || ($spawn_fd >= 3 && $spawn_fd < 3 + $spawn_k);
         if (open(my $spawn_rw, "+<&=$spawn_fd")) { close($spawn_rw); }
         elsif (open(my $spawn_ro, "<&=$spawn_fd")) { close($spawn_ro); }
         elsif (open(my $spawn_wo, ">&=$spawn_fd")) { close($spawn_wo); }
     }
     closedir($spawn_dh);
 } elsif (opendir(my $spawn_dh, "/dev/fd")) {
+    my $spawn_dir_fd = fileno($spawn_dh);
     while (defined(my $spawn_entry = readdir($spawn_dh))) {
         next unless $spawn_entry =~ /^[0-9]+$/;
         my $spawn_fd = 0 + $spawn_entry;
-        next if $spawn_fd <= 2 || ($spawn_fd >= 3 && $spawn_fd < 3 + $spawn_k);
+        next if $spawn_fd <= 2 || (defined($spawn_dir_fd) && $spawn_fd == $spawn_dir_fd) || ($spawn_fd >= 3 && $spawn_fd < 3 + $spawn_k);
         if (open(my $spawn_rw, "+<&=$spawn_fd")) { close($spawn_rw); }
         elsif (open(my $spawn_ro, "<&=$spawn_fd")) { close($spawn_ro); }
         elsif (open(my $spawn_wo, ">&=$spawn_fd")) { close($spawn_wo); }
@@ -485,18 +487,20 @@ for my $fd (3 .. 3 + $k - 1) {
 }
 my %spawn_keep = map { $_ => 1 } (3 .. 3 + $k - 1);
 if (opendir(my $spawn_dh, "/proc/self/fd")) {
+    my $spawn_dir_fd = fileno($spawn_dh);
     while (defined(my $spawn_entry = readdir($spawn_dh))) {
         next unless $spawn_entry =~ /^[0-9]+$/;
         my $spawn_fd = 0 + $spawn_entry;
-        next if $spawn_fd <= 2 || $spawn_keep{$spawn_fd};
+        next if $spawn_fd <= 2 || (defined($spawn_dir_fd) && $spawn_fd == $spawn_dir_fd) || $spawn_keep{$spawn_fd};
         POSIX::close($spawn_fd);
     }
     closedir($spawn_dh);
 } elsif (opendir(my $spawn_dh, "/dev/fd")) {
+    my $spawn_dir_fd = fileno($spawn_dh);
     while (defined(my $spawn_entry = readdir($spawn_dh))) {
         next unless $spawn_entry =~ /^[0-9]+$/;
         my $spawn_fd = 0 + $spawn_entry;
-        next if $spawn_fd <= 2 || $spawn_keep{$spawn_fd};
+        next if $spawn_fd <= 2 || (defined($spawn_dir_fd) && $spawn_fd == $spawn_dir_fd) || $spawn_keep{$spawn_fd};
         POSIX::close($spawn_fd);
     }
     closedir($spawn_dh);
@@ -578,8 +582,8 @@ if os.path.islink("/dev/null"):
 
 prefix_b = esc_prefix.encode("utf-8", "surrogateescape")
 for fd in range(3, 3 + k):
-    o = os.open("/dev/null", os.O_RDONLY)
     try:
+        o = os.open("/dev/null", os.O_RDONLY)
         st = os.fstat(o)
         if not stat.S_ISCHR(st.st_mode):
             spawn_fd_fail()
@@ -5112,5 +5116,154 @@ os.execvp(sys.argv[2], sys.argv[2:])
                 "{label}: expected no_fd_source sentinel, got: {stderr}"
             );
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn audit158_p1_2_perl_trampolines_skip_opendir_fd_and_close_many_inherited_fds() {
+        const COUNT: u32 = 1600;
+        const LAUNCHER: &str = r#"import os, resource, sys
+count = int(sys.argv[1])
+soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+want = count + 128
+if hard != resource.RLIM_INFINITY and hard < want:
+    want = hard
+if soft < want:
+    resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+base = os.open("/dev/null", os.O_RDONLY)
+for target in range(20, 20 + count):
+    os.dup2(base, target, inheritable=True)
+os.close(base)
+os.execvp(sys.argv[2], sys.argv[2:])
+"#;
+
+        assert_eq!(
+            PERL_FD_GUARD_SCRIPT
+                .matches("my $spawn_dir_fd = fileno($spawn_dh);")
+                .count(),
+            2,
+            "PERL_FD_GUARD_SCRIPT must capture $spawn_dir_fd in both /proc/self/fd and /dev/fd loops"
+        );
+        assert_eq!(
+            PERL_TRAMPOLINE_SCRIPT
+                .matches("my $spawn_dir_fd = fileno($spawn_dh);")
+                .count(),
+            2,
+            "PERL_TRAMPOLINE_SCRIPT must capture $spawn_dir_fd in both /proc/self/fd and /dev/fd loops"
+        );
+
+        let executable = |path: &Path| {
+            std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
+        };
+        let Some(perl) = ["/usr/bin/perl", "/bin/perl"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|path| executable(path))
+        else {
+            return;
+        };
+        let Some(python) = ["/usr/bin/python3", "/bin/python3"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|path| executable(path))
+        else {
+            return;
+        };
+
+        // Open 1600 inheritable fds (spanning multiple getdents64 buffers on
+        // Linux so self-closing the opendir fd would abort readdir early and
+        // leak hundreds of fds!) and assert the exec'd child observes zero
+        // leaked fds above the kept window.
+        let hard_nofile = rustix::process::getrlimit(rustix::process::Resource::Nofile).maximum;
+        if hard_nofile.is_some_and(|maximum| maximum <= u64::from(COUNT + 64)) {
+            return;
+        }
+        let child_probe = "import os; fds = sorted(int(x) for x in os.listdir('/proc/self/fd') if x.isdigit() and int(x) > 2); print(','.join(str(x) for x in fds))";
+
+        for (label, script, k, expected_min_kept) in [
+            ("PERL_FD_GUARD_SCRIPT", PERL_FD_GUARD_SCRIPT, "0", None),
+            (
+                "PERL_TRAMPOLINE_SCRIPT",
+                PERL_TRAMPOLINE_SCRIPT,
+                "1",
+                Some(3),
+            ),
+        ] {
+            let output = std::process::Command::new(&python)
+                .arg("-c")
+                .arg(LAUNCHER)
+                .arg(COUNT.to_string())
+                .arg(&perl)
+                .arg("-e")
+                .arg(script)
+                .arg("")
+                .arg(k)
+                .arg(&python)
+                .arg("-c")
+                .arg(child_probe)
+                .arg(TOKEN)
+                .output()
+                .expect("run multi-fd Perl trampoline probe");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "{label} failed: stdout={stdout:?} stderr={stderr:?}"
+            );
+            let open_fds: Vec<i32> = stdout
+                .trim()
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .map(|s| s.parse::<i32>().expect("numeric fd"))
+                .collect();
+            // os.listdir('/proc/self/fd') opens 1 transient dirfd inside python;
+            // none of the 1600 inherited fds (20..1620) may remain open!
+            let leaked: Vec<i32> = open_fds
+                .iter()
+                .copied()
+                .filter(|&fd| (20..20 + COUNT.cast_signed()).contains(&fd))
+                .collect();
+            assert!(
+                leaked.is_empty(),
+                "{label} leaked {} inherited fds (first few: {:?})",
+                leaked.len(),
+                &leaked[..leaked.len().min(10)]
+            );
+            if let Some(kept) = expected_min_kept {
+                assert!(
+                    open_fds.contains(&kept),
+                    "{label} must preserve kept mask fd {kept}: open_fds={open_fds:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn audit158_p2_7_python_trampoline_catches_dev_null_open_oserror() {
+        let Some(python) = [Path::new("/usr/bin/python3"), Path::new("/bin/python3")]
+            .into_iter()
+            .find(|p| p.is_file())
+        else {
+            return;
+        };
+        let patched = PYTHON_TRAMPOLINE_SCRIPT.replace(
+            "os.open(\"/dev/null\", os.O_RDONLY)",
+            "os.open(\"/nonexistent-audit158/dev/null\", os.O_RDONLY)",
+        );
+        let output = std::process::Command::new(python)
+            .args(["-I", "-S", "-c", &patched, "", "1", "0", "/bin/true", TOKEN])
+            .output()
+            .expect("spawn python3 trampoline open-error test");
+        assert_eq!(
+            output.status.code(),
+            Some(126),
+            "os.open OSError must emit exit 126 (not Python traceback exit 1): stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!("SPAWN_TRAMPOLINE_FD_ERR={TOKEN}:no_fd_source")),
+            "expected authenticated no_fd_source sentinel, got: {stderr}"
+        );
     }
 }
