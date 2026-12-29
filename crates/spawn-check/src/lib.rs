@@ -79,15 +79,23 @@ pub(crate) const MAX_PARSE_ELSE_IF_DEPTH: usize = 128;
 
 /// Maximum closure chain (`|| || ...`) depth accepted before parsing. Each
 /// `||` nests another closure expression in the parsed AST.
-pub(crate) const MAX_PARSE_CLOSURE_DEPTH: usize = 128;
+pub(crate) const MAX_PARSE_CLOSURE_DEPTH: usize = 256;
 
-/// Maximum postfix call/field chain (`.method().method()...`) depth accepted
-/// before parsing. Each postfix segment nests another expression node.
-pub(crate) const MAX_PARSE_POSTFIX_DEPTH: usize = 128;
+/// Maximum postfix call/field chain (`.method().method()...`, `f()()...`,
+/// `a[b][c]...`) depth accepted before parsing. Each postfix segment nests
+/// another expression node.
+pub(crate) const MAX_PARSE_POSTFIX_DEPTH: usize = 256;
 
-/// Maximum binary operator chain (`1 + 1 + ...`) depth accepted before
-/// parsing. Each operator nests another binary expression node.
-pub(crate) const MAX_PARSE_BINARY_DEPTH: usize = 128;
+/// Maximum binary/cast/range operator chain (`1 + 1 + ...`, `x as T as U`,
+/// `a..b..c`) depth accepted before parsing. Each operator nests another
+/// expression node.
+pub(crate) const MAX_PARSE_BINARY_DEPTH: usize = 256;
+
+/// Maximum prefix/control expression nesting (`if if ...`, `return return`,
+/// `match match ...`, closure binders, `->` return-type chains) accepted
+/// before parsing. Each construct nests another recursive expression or type
+/// node.
+pub(crate) const MAX_PARSE_PREFIX_DEPTH: usize = 256;
 
 /// 1-based line and 1-based column of `byte_idx` in `source`.
 fn line_col_at_byte(source: &str, byte_idx: usize) -> (usize, usize) {
@@ -105,6 +113,7 @@ const LIMIT_ELSE_IF: &str = "else-if chain nesting";
 const LIMIT_CLOSURE: &str = "closure chain nesting";
 const LIMIT_POSTFIX: &str = "postfix call chain nesting";
 const LIMIT_BINARY: &str = "binary operator chain nesting";
+const LIMIT_PREFIX: &str = "prefix/control expression nesting";
 
 pub(crate) fn limit_for_reason(reason: &str) -> usize {
     match reason {
@@ -114,6 +123,7 @@ pub(crate) fn limit_for_reason(reason: &str) -> usize {
         LIMIT_CLOSURE => MAX_PARSE_CLOSURE_DEPTH,
         LIMIT_POSTFIX => MAX_PARSE_POSTFIX_DEPTH,
         LIMIT_BINARY => MAX_PARSE_BINARY_DEPTH,
+        LIMIT_PREFIX => MAX_PARSE_PREFIX_DEPTH,
         _ => MAX_PARSE_DELIMITER_DEPTH,
     }
 }
@@ -127,6 +137,7 @@ struct ChainCounters {
     closure: usize,
     postfix: usize,
     binary: usize,
+    prefix: usize,
 }
 
 impl ChainCounters {
@@ -134,6 +145,7 @@ impl ChainCounters {
         self.closure = self.closure.saturating_add(inner.closure);
         self.postfix = self.postfix.saturating_add(inner.postfix);
         self.binary = self.binary.saturating_add(inner.binary);
+        self.prefix = self.prefix.saturating_add(inner.prefix);
     }
 
     fn exceeded(&self) -> Option<&'static str> {
@@ -143,6 +155,8 @@ impl ChainCounters {
             Some(LIMIT_POSTFIX)
         } else if self.binary > MAX_PARSE_BINARY_DEPTH {
             Some(LIMIT_BINARY)
+        } else if self.prefix > MAX_PARSE_PREFIX_DEPTH {
+            Some(LIMIT_PREFIX)
         } else {
             None
         }
@@ -150,11 +164,13 @@ impl ChainCounters {
 }
 
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)]
 struct PreParseGuardState {
     /// Stack of plausible generic `<` openers; `true` marks an opener that is
     /// clearly a type/path/turbofish generic (uppercase type, turbofish, or
     /// nested inside an existing generic), `false` an ambiguous adjacent
-    /// comparison-looking opener. Only clear strong openers survive commas.
+    /// comparison-looking opener. Weak openers are cleared as soon as an
+    /// infix/comparison operator proves the `<` was a comparison.
     angle_stack: Vec<bool>,
     unary_run: usize,
     prev_unary: bool,
@@ -168,6 +184,30 @@ struct PreParseGuardState {
     else_if_base: usize,
     chains: ChainCounters,
     chain_stack: Vec<ChainCounters>,
+    /// Last identifier token was a non-keyword (candidate macro path segment
+    /// before `!`) and whether it was literally `macro_rules`.
+    last_ident_nonkeyword: bool,
+    last_ident_macro_rules: bool,
+    /// `ident!` was seen; the next delimiter group is an opaque macro token
+    /// stream whose contents are not parsed as Rust expressions.
+    pending_macro: bool,
+    /// `macro_rules! name {...}`: the next identifier is the macro name, not
+    /// the body delimiter.
+    pending_macro_rules_name: bool,
+    /// `#` (optionally followed by `!`) was seen; the next `[...]` group is
+    /// an attribute token stream.
+    pending_attr: bool,
+    /// `for` was seen; a following `<` opens a higher-ranked binder generic.
+    pending_for_generic: bool,
+    /// Trait-bound / type-bound context: `+` separates bounds parsed
+    /// iteratively by `syn`, not an expression binary chain.
+    in_bound_context: bool,
+    in_where_clause: bool,
+    in_trait_header: bool,
+    in_type_header: bool,
+    /// Inside a single-`|` closure parameter binder (`|a, b|`): commas are
+    /// parameter separators and must not reset the closure/prefix chain.
+    in_closure_binder: bool,
 }
 
 impl PreParseGuardState {
@@ -185,6 +225,15 @@ impl PreParseGuardState {
 
     fn reset_chains(&mut self) {
         self.chains = ChainCounters::default();
+    }
+
+    /// Drop ambiguous comparison-looking `<` openers (and anything opened
+    /// inside them) once an infix/comparison operator proves they were not
+    /// generic argument lists.
+    fn clear_weak_angles(&mut self) {
+        if let Some(first_weak) = self.angle_stack.iter().position(|strong| !*strong) {
+            self.angle_stack.truncate(first_weak);
+        }
     }
 
     fn push_delim(&mut self) {
@@ -208,7 +257,16 @@ impl PreParseGuardState {
         None
     }
 
+    fn record_prefix(&mut self, pos: usize) -> Option<(usize, &'static str)> {
+        self.chains.prefix = self.chains.prefix.saturating_add(1);
+        if self.chains.prefix > MAX_PARSE_PREFIX_DEPTH {
+            return Some((pos, LIMIT_PREFIX));
+        }
+        None
+    }
+
     fn record_binary(&mut self, pos: usize) -> Option<(usize, &'static str)> {
+        self.clear_weak_angles();
         if self.prev_expr_end {
             self.chains.binary = self.chains.binary.saturating_add(1);
             if self.chains.binary > MAX_PARSE_BINARY_DEPTH {
@@ -220,12 +278,26 @@ impl PreParseGuardState {
         None
     }
 
+    fn record_range(&mut self, pos: usize) -> Option<(usize, &'static str)> {
+        self.clear_weak_angles();
+        self.chains.binary = self.chains.binary.saturating_add(1);
+        if self.chains.binary > MAX_PARSE_BINARY_DEPTH {
+            return Some((pos, LIMIT_BINARY));
+        }
+        self.prev_expr_end = false;
+        self.reset_unary();
+        None
+    }
+
     fn record_postfix(&mut self, pos: usize) -> Option<(usize, &'static str)> {
         if self.prev_expr_end {
+            self.clear_weak_angles();
             self.chains.postfix = self.chains.postfix.saturating_add(1);
             if self.chains.postfix > MAX_PARSE_POSTFIX_DEPTH {
                 return Some((pos, LIMIT_POSTFIX));
             }
+        } else {
+            self.clear_weak_angles();
         }
         None
     }
@@ -235,15 +307,21 @@ impl PreParseGuardState {
         if self.chains.closure > MAX_PARSE_CLOSURE_DEPTH {
             return Some((pos, LIMIT_CLOSURE));
         }
+        self.chains.prefix = self.chains.prefix.saturating_add(1);
+        if self.chains.prefix > MAX_PARSE_PREFIX_DEPTH {
+            return Some((pos, LIMIT_PREFIX));
+        }
         self.prev_expr_end = false;
         self.reset_unary();
         None
     }
 
     fn ident(&mut self, word: &str, pos: usize) -> Option<(usize, &'static str)> {
-        if word == "if" {
+        let raw = word.starts_with("r#");
+        let is_for = !raw && word == "for";
+        self.pending_for_generic = is_for;
+        if !raw && word == "if" {
             self.reset_unary();
-            self.reset_chains();
             self.prev_expr_end = false;
             if self.pending_else {
                 self.pending_else = false;
@@ -257,43 +335,79 @@ impl PreParseGuardState {
             } else if self.else_if_depth > 0 && self.brace_depth <= self.else_if_base {
                 self.else_if_depth = 0;
             }
-            return None;
+            return self.record_prefix(pos);
         }
-        if matches!(word, "mut" | "const") {
+        if !raw && matches!(word, "mut" | "const") {
             // `*const *const ...`, `&mut &mut ...`: qualifier keywords are
             // part of the unary/constructor chain, never a chain break.
             self.clear_pending_else();
             return None;
         }
+        if !raw
+            && matches!(
+                word,
+                "while" | "match" | "loop" | "for" | "yield" | "become"
+            )
+        {
+            self.clear_pending_else();
+            self.reset_unary();
+            self.prev_expr_end = false;
+            return self.record_prefix(pos);
+        }
+        if !raw && matches!(word, "return" | "break") {
+            self.clear_pending_else();
+            self.reset_unary();
+            self.prev_expr_end = false;
+            return self.record_prefix(pos);
+        }
+        if !raw && word == "as" {
+            self.clear_pending_else();
+            self.reset_unary();
+            if self.prev_expr_end {
+                return self.record_binary(pos);
+            }
+            self.prev_expr_end = false;
+            return None;
+        }
+        if !raw && matches!(word, "dyn" | "impl") {
+            self.clear_pending_else();
+            self.reset_unary();
+            self.in_bound_context = true;
+            self.prev_expr_end = true;
+            return None;
+        }
+        if !raw && word == "trait" {
+            self.clear_pending_else();
+            self.reset_unary();
+            self.in_trait_header = true;
+            self.prev_expr_end = true;
+            return None;
+        }
+        if !raw && word == "type" {
+            self.clear_pending_else();
+            self.reset_unary();
+            self.in_type_header = true;
+            self.prev_expr_end = true;
+            return None;
+        }
+        if !raw && word == "where" {
+            self.clear_pending_else();
+            self.reset_unary();
+            self.in_where_clause = true;
+            self.prev_expr_end = true;
+            return None;
+        }
+        if !raw && matches!(word, "async" | "move") {
+            self.clear_pending_else();
+            self.reset_unary();
+            self.prev_expr_end = false;
+            return None;
+        }
         self.reset_unary();
         self.prev_expr_end = true;
-        if word == "else" {
+        if !raw && word == "else" {
             self.pending_else = true;
-            self.reset_chains();
-        } else if matches!(
-            word,
-            "let"
-                | "while"
-                | "for"
-                | "loop"
-                | "match"
-                | "return"
-                | "break"
-                | "continue"
-                | "fn"
-                | "struct"
-                | "enum"
-                | "impl"
-                | "trait"
-                | "use"
-                | "mod"
-                | "pub"
-                | "static"
-                | "type"
-        ) {
-            self.reset_chains();
-        }
-        if word != "else" && self.pending_else {
+        } else if self.pending_else && word != "else" {
             self.pending_else = false;
             self.else_if_depth = 0;
         }
@@ -314,6 +428,323 @@ impl PreParseGuardState {
         }
         (self.unary_run > MAX_PARSE_UNARY_DEPTH).then_some((pos, LIMIT_UNARY))
     }
+}
+
+/// Whether `word` is a Rust keyword (strict or reserved), used to tell a
+/// macro path identifier from a keyword before `!` (`if !(...)` is unary, not
+/// a macro invocation).
+fn is_rust_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "as" | "async"
+            | "await"
+            | "become"
+            | "box"
+            | "break"
+            | "const"
+            | "continue"
+            | "crate"
+            | "do"
+            | "dyn"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "final"
+            | "fn"
+            | "for"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "macro"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "override"
+            | "priv"
+            | "pub"
+            | "ref"
+            | "return"
+            | "self"
+            | "Self"
+            | "static"
+            | "struct"
+            | "super"
+            | "trait"
+            | "true"
+            | "try"
+            | "type"
+            | "typeof"
+            | "unsafe"
+            | "unsized"
+            | "use"
+            | "virtual"
+            | "where"
+            | "while"
+            | "yield"
+    )
+}
+
+/// If a raw string literal (`r"..."`, `r#"..."#`, `br"..."`, `cr"..."`,
+/// `br#"..."#`) starts at `i`, return the index just past its closing
+/// delimiter. Raw identifiers (`r#ident`) and ordinary identifiers starting
+/// with `r`/`br`/`cr` return `None` so the caller scans them as identifiers
+/// from the original index instead of dropping their leading bytes.
+fn raw_string_end(bytes: &[u8], i: usize) -> Option<usize> {
+    let after_r = if bytes.get(i) == Some(&b'r') {
+        i + 1
+    } else if matches!(bytes.get(i), Some(b'b' | b'c')) && bytes.get(i + 1) == Some(&b'r') {
+        i + 2
+    } else {
+        return None;
+    };
+    let mut j = after_r;
+    let mut hashes = 0usize;
+    while j < bytes.len() && bytes[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b'"') {
+        return None;
+    }
+    j += 1;
+    while j < bytes.len() {
+        if bytes[j] == b'"' {
+            let mut k = j + 1;
+            let mut matched = 0usize;
+            while matched < hashes && k < bytes.len() && bytes[k] == b'#' {
+                matched += 1;
+                k += 1;
+            }
+            if matched == hashes {
+                return Some(k);
+            }
+        }
+        j += 1;
+    }
+    Some(bytes.len())
+}
+
+/// Skip a balanced delimiter group starting at `start` as an opaque token
+/// stream (macro invocation body or attribute tokens). `base_depth` is the
+/// delimiter depth before opening this group. Returns the index just past the
+/// matching closing delimiter, `Ok(None)` if the group is unbalanced, or the
+/// delimiter-depth violation when nested groups exceed the bound.
+#[allow(clippy::too_many_lines)]
+fn skip_opaque_group(
+    source: &str,
+    bytes: &[u8],
+    start: usize,
+    base_depth: usize,
+) -> Result<Option<usize>, (usize, &'static str)> {
+    let expected_for = |b: u8| match b {
+        b'(' => b')',
+        b'[' => b']',
+        b'{' => b'}',
+        _ => 0,
+    };
+    let mut stack: Vec<u8> = Vec::new();
+    stack.push(expected_for(bytes[start]));
+    if base_depth + stack.len() > MAX_PARSE_DELIMITER_DEPTH {
+        return Err((start, LIMIT_DELIMITER));
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut block_depth = 1usize;
+            while i < bytes.len() && block_depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    block_depth += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    block_depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if let Some(end) = raw_string_end(bytes, i) {
+            i = end;
+            continue;
+        }
+        if b == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'\'' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                let mut j = i + 1;
+                j += 1;
+                if j < bytes.len() {
+                    j += 1;
+                }
+                while j < bytes.len() {
+                    if bytes[j] == b'\\' {
+                        j = (j + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[j] == b'\'' {
+                        j += 1;
+                        break;
+                    }
+                    j += 1;
+                }
+                i = j;
+            } else if i + 1 < bytes.len() {
+                let rest = &source[i + 1..];
+                let mut chars = rest.chars();
+                if let Some(ch) = chars.next() {
+                    if chars.next() == Some('\'') {
+                        i = i + 1 + ch.len_utf8() + 1;
+                    } else {
+                        let mut j = i + 1;
+                        while j < bytes.len()
+                            && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
+                        {
+                            j += 1;
+                        }
+                        if j == i + 1 {
+                            j += 1;
+                        }
+                        i = j;
+                    }
+                } else {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        match b {
+            b'(' | b'[' | b'{' => {
+                stack.push(expected_for(b));
+                if base_depth + stack.len() > MAX_PARSE_DELIMITER_DEPTH {
+                    return Err((i, LIMIT_DELIMITER));
+                }
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                if stack.last().copied() == Some(b) {
+                    stack.pop();
+                    if stack.is_empty() {
+                        return Ok(Some(i + 1));
+                    }
+                    i += 1;
+                } else {
+                    return Ok(None);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(None)
+}
+
+/// Peek past whitespace and comments after a `}`: whether the next token
+/// begins a new statement/item (used to reset statement-scoped chain counters
+/// without allowing expression chains to be split by block expressions).
+fn next_token_starts_statement(bytes: &[u8], from: usize) -> bool {
+    let mut i = from;
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut block_depth = 1usize;
+            while i < bytes.len() && block_depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    block_depth += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    block_depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        break;
+    }
+    let Some(&b) = bytes.get(i) else {
+        return true;
+    };
+    if matches!(b, b'#' | b'{' | b'}' | b'\'') {
+        return true;
+    }
+    if b.is_ascii_alphabetic() || b == b'_' {
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        let word = std::str::from_utf8(&bytes[start..i]).unwrap_or("");
+        return matches!(
+            word,
+            "fn" | "pub"
+                | "struct"
+                | "enum"
+                | "impl"
+                | "trait"
+                | "use"
+                | "mod"
+                | "static"
+                | "const"
+                | "type"
+                | "unsafe"
+                | "if"
+                | "while"
+                | "for"
+                | "loop"
+                | "match"
+                | "return"
+                | "break"
+                | "continue"
+                | "let"
+                | "extern"
+                | "async"
+                | "macro_rules"
+                | "where"
+                | "crate"
+                | "super"
+                | "self"
+                | "Self"
+        );
+    }
+    false
 }
 
 /// Whether a `<` at `pos` plausibly opens a generic argument list, and if so
@@ -347,23 +778,45 @@ fn angle_opener_plausible(state: &PreParseGuardState, bytes: &[u8], pos: usize) 
         return Some(true);
     }
     // Scan back the identifier preceding `<`: uppercase-initial type names are
-    // treated as definite generics (`Vec<`, `Option<`, `Result<`); lowercase
-    // adjacent spellings (`x<y`) are weak and reset at `,`/closing delimiters.
+    // treated as definite generics (`Vec<`, `Option<`, `Result<`); a generic
+    // list introduced by an item/declaration keyword (`fn f<`, `struct S<`,
+    // `impl<`, `trait T<`, `type A<`, `enum E<`) is also definite. Other
+    // lowercase adjacent spellings (`x<y`) are weak and cleared by infix
+    // operators.
     let mut start = pos - 1;
     while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
         start -= 1;
     }
     let first = bytes[start];
     if first.is_ascii_uppercase() {
-        Some(true)
-    } else {
-        Some(false)
+        return Some(true);
     }
+    // Look back one identifier word before this name (skipping whitespace).
+    let mut back = start;
+    while back > 0 && bytes[back - 1].is_ascii_whitespace() {
+        back -= 1;
+    }
+    let word_end = back;
+    while back > 0 && (bytes[back - 1].is_ascii_alphanumeric() || bytes[back - 1] == b'_') {
+        back -= 1;
+    }
+    if back < word_end {
+        let previous = &bytes[back..word_end];
+        if matches!(
+            previous,
+            b"fn" | b"struct" | b"enum" | b"trait" | b"type" | b"impl" | b"union" | b"where"
+        ) {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 /// Linear pre-parse scan for recursion-amplifying source shapes: delimiter,
-/// angle-bracket/generic, consecutive unary-prefix, and `else if` chain depth.
-/// Returns `(byte_offset, reason)` of the first construct exceeding its bound.
+/// angle-bracket/generic, consecutive unary-prefix, `else if` chain depth,
+/// closure/postfix/binary/prefix chains, ranges, casts, and return-type
+/// chains. Returns `(byte_offset, reason)` of the first construct exceeding
+/// its bound.
 #[allow(clippy::too_many_lines)]
 fn scan_preparse_limits(source: &str) -> Option<(usize, &'static str)> {
     let bytes = source.as_bytes();
@@ -402,45 +855,16 @@ fn scan_preparse_limits(source: &str) -> Option<(usize, &'static str)> {
             continue;
         }
         // Raw string literal (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`).
-        let raw_r = if b == b'r' {
-            Some(i)
-        } else if (b == b'b' || b == b'c') && i + 1 < bytes.len() && bytes[i + 1] == b'r' {
-            Some(i + 1)
-        } else {
-            None
-        };
-        if let Some(r_pos) = raw_r {
-            let mut j = r_pos + 1;
-            let mut hashes = 0usize;
-            while j < bytes.len() && bytes[j] == b'#' {
-                hashes += 1;
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'"' {
-                j += 1;
-                while j < bytes.len() {
-                    if bytes[j] == b'"' {
-                        let mut k = j + 1;
-                        let mut matched = 0usize;
-                        while matched < hashes && k < bytes.len() && bytes[k] == b'#' {
-                            matched += 1;
-                            k += 1;
-                        }
-                        if matched == hashes {
-                            j = k;
-                            break;
-                        }
-                    }
-                    j += 1;
-                }
-                state.clear_pending_else();
-                state.reset_unary();
-                state.prev_expr_end = true;
-                i = j;
-                continue;
-            }
-            // Not a raw string (e.g. raw identifier `r#ident`): advance one.
-            i += 1;
+        if let Some(end) = raw_string_end(bytes, i) {
+            state.clear_pending_else();
+            state.reset_unary();
+            state.prev_expr_end = true;
+            state.last_ident_nonkeyword = false;
+            state.last_ident_macro_rules = false;
+            state.pending_macro = false;
+            state.pending_attr = false;
+            state.pending_for_generic = false;
+            i = end;
             continue;
         }
         // Ordinary (and byte/C) string literal.
@@ -448,6 +872,11 @@ fn scan_preparse_limits(source: &str) -> Option<(usize, &'static str)> {
             state.clear_pending_else();
             state.reset_unary();
             state.prev_expr_end = true;
+            state.last_ident_nonkeyword = false;
+            state.last_ident_macro_rules = false;
+            state.pending_macro = false;
+            state.pending_attr = false;
+            state.pending_for_generic = false;
             i += 1;
             while i < bytes.len() {
                 if bytes[i] == b'\\' {
@@ -465,6 +894,11 @@ fn scan_preparse_limits(source: &str) -> Option<(usize, &'static str)> {
         // Character literal vs lifetime (`'a` / `'static` / `'_`).
         if b == b'\'' {
             state.clear_pending_else();
+            state.last_ident_nonkeyword = false;
+            state.last_ident_macro_rules = false;
+            state.pending_macro = false;
+            state.pending_attr = false;
+            state.pending_for_generic = false;
             if i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
                 let mut j = i + 1;
                 j += 1; // backslash
@@ -517,33 +951,102 @@ fn scan_preparse_limits(source: &str) -> Option<(usize, &'static str)> {
             }
             continue;
         }
-        // Identifier / keyword token.
+        // Identifier / keyword token (including raw identifier `r#ident` as
+        // ONE non-keyword identifier token).
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;
+            let is_raw_ident = b == b'r'
+                && bytes.get(i + 1) == Some(&b'#')
+                && bytes
+                    .get(i + 2)
+                    .is_some_and(|&c| c.is_ascii_alphabetic() || c == b'_');
+            if is_raw_ident {
+                i += 2;
+            }
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
             let word = &source[start..i];
+            if state.pending_macro && state.pending_macro_rules_name {
+                // `macro_rules! name { ... }`: consume the macro name and keep
+                // pending_macro so the following delimiter group is opaque.
+                state.pending_macro_rules_name = false;
+                state.pending_attr = false;
+                state.pending_for_generic = false;
+                state.reset_unary();
+                state.prev_expr_end = true;
+                state.last_ident_nonkeyword = !is_raw_ident && !is_rust_keyword(word);
+                state.last_ident_macro_rules = false;
+                continue;
+            }
+            state.pending_macro = false;
+            state.pending_attr = false;
             if let Some(violation) = state.ident(word, start) {
                 return Some(violation);
             }
+            state.last_ident_nonkeyword = !is_raw_ident && !is_rust_keyword(word);
+            state.last_ident_macro_rules = !is_raw_ident && word == "macro_rules";
             continue;
         }
         if b.is_ascii_digit() {
             state.clear_pending_else();
             state.reset_unary();
             state.prev_expr_end = true;
+            state.last_ident_nonkeyword = false;
+            state.last_ident_macro_rules = false;
+            state.pending_macro = false;
+            state.pending_attr = false;
+            state.pending_for_generic = false;
             i += 1;
             continue;
         }
         let pos = i;
         let next = bytes.get(i + 1).copied();
+        let saved_last_ident_nonkeyword = state.last_ident_nonkeyword;
+        let saved_last_ident_macro_rules = state.last_ident_macro_rules;
+        let for_generic = state.pending_for_generic;
+        state.last_ident_nonkeyword = false;
+        state.last_ident_macro_rules = false;
+        state.pending_for_generic = false;
+        if !matches!(b, b'(' | b'[' | b'{' | b'#' | b'!') {
+            state.pending_macro = false;
+            state.pending_attr = false;
+        }
         match b {
             b'(' | b'[' | b'{' => {
                 state.clear_pending_else();
+                if state.pending_macro || state.pending_attr {
+                    state.pending_macro = false;
+                    state.pending_macro_rules_name = false;
+                    state.pending_attr = false;
+                    match skip_opaque_group(source, bytes, pos, depth) {
+                        Ok(Some(end)) => {
+                            state.reset_unary();
+                            state.prev_expr_end = true;
+                            i = end;
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(violation) => return Some(violation),
+                    }
+                }
+                let was_expr_end = state.prev_expr_end;
+                if (b == b'(' || b == b'[')
+                    && was_expr_end
+                    && let Some(violation) = state.record_postfix(pos)
+                {
+                    return Some(violation);
+                }
                 depth += 1;
                 if depth > MAX_PARSE_DELIMITER_DEPTH {
                     return Some((pos, LIMIT_DELIMITER));
+                }
+                if b == b'{' {
+                    state.in_bound_context = false;
+                    state.in_where_clause = false;
+                    state.in_trait_header = false;
+                    state.in_type_header = false;
+                    state.in_closure_binder = false;
                 }
                 state.push_delim();
                 match b {
@@ -564,6 +1067,11 @@ fn scan_preparse_limits(source: &str) -> Option<(usize, &'static str)> {
                     b'}' => {
                         state.brace_depth = state.brace_depth.saturating_sub(1);
                         state.angle_stack.clear();
+                        state.in_bound_context = false;
+                        state.in_where_clause = false;
+                        state.in_trait_header = false;
+                        state.in_type_header = false;
+                        state.in_closure_binder = false;
                         if state.else_if_depth > 0 && state.brace_depth < state.else_if_base {
                             state.else_if_depth = 0;
                         }
@@ -572,6 +1080,9 @@ fn scan_preparse_limits(source: &str) -> Option<(usize, &'static str)> {
                 }
                 if let Some(violation) = state.pop_delim(pos) {
                     return Some(violation);
+                }
+                if b == b'}' && next_token_starts_statement(bytes, pos + 1) {
+                    state.reset_chains();
                 }
                 i += 1;
             }
@@ -586,19 +1097,48 @@ fn scan_preparse_limits(source: &str) -> Option<(usize, &'static str)> {
                 state.reset_chains();
                 state.prev_expr_end = false;
                 state.reset_unary();
+                state.in_bound_context = false;
+                state.in_where_clause = false;
+                state.in_trait_header = false;
+                state.in_type_header = false;
+                state.in_closure_binder = false;
+                state.pending_macro_rules_name = false;
                 i += 1;
             }
             b',' => {
                 state.clear_pending_else();
-                state.reset_chains();
+                let strong_generic = state.angle_stack.iter().any(|strong| *strong);
+                if !strong_generic && !state.in_closure_binder {
+                    state.reset_chains();
+                }
                 state.prev_expr_end = false;
                 state.reset_unary();
+                state.in_bound_context = false;
                 // Ambiguous/comparison angle openers reset at `,`; definite
-                // generic openers (`Vec<A, B>`) keep nesting accounting.
-                if !state.angle_stack.iter().any(|strong| *strong) {
+                // generic openers (`Vec<A, B>`, `for<'a, 'b>`) keep nesting
+                // accounting (and their prefix/control nesting).
+                if !strong_generic {
                     state.angle_stack.clear();
                 }
                 i += 1;
+            }
+            b':' => {
+                state.clear_pending_else();
+                state.reset_unary();
+                if next == Some(b':') {
+                    state.prev_expr_end = false;
+                    i += 2;
+                } else {
+                    if state.in_where_clause
+                        || state.in_trait_header
+                        || state.in_type_header
+                        || !state.angle_stack.is_empty()
+                    {
+                        state.in_bound_context = true;
+                    }
+                    state.prev_expr_end = false;
+                    i += 1;
+                }
             }
             b'<' => {
                 state.clear_pending_else();
@@ -608,10 +1148,25 @@ fn scan_preparse_limits(source: &str) -> Option<(usize, &'static str)> {
                     if let Some(violation) = state.record_binary(pos) {
                         return Some(violation);
                     }
-                    i += if next == Some(b'<') { 2 } else { 1 };
-                    if next == Some(b'=') {
-                        i += 1;
+                    if next == Some(b'<') {
+                        i += if bytes.get(pos + 2) == Some(&b'=') {
+                            3
+                        } else {
+                            2
+                        };
+                    } else {
+                        i += 2;
                     }
+                    continue;
+                }
+                if for_generic {
+                    state.angle_stack.push(true);
+                    if state.angle_stack.len() > MAX_PARSE_ANGLE_DEPTH {
+                        return Some((pos, LIMIT_ANGLE));
+                    }
+                    state.reset_unary();
+                    state.prev_expr_end = false;
+                    i += 1;
                     continue;
                 }
                 if let Some(strong) = angle_opener_plausible(&state, bytes, pos) {
@@ -633,6 +1188,36 @@ fn scan_preparse_limits(source: &str) -> Option<(usize, &'static str)> {
             b'>' => {
                 state.clear_pending_else();
                 state.reset_unary();
+                // Consume `>=` before consulting angle_stack: `a < b >= c` is
+                // a comparison, never a generic close followed by `=`.
+                if next == Some(b'=') {
+                    if let Some(violation) = state.record_binary(pos) {
+                        return Some(violation);
+                    }
+                    i += 2;
+                    continue;
+                }
+                // `>>` is a shift operator unless a clear generic opener is on
+                // top of the stack (nested `Vec<Vec<T>>`).
+                if next == Some(b'>') && !matches!(state.angle_stack.last(), Some(true)) {
+                    if let Some(violation) = state.record_binary(pos) {
+                        return Some(violation);
+                    }
+                    i += if bytes.get(pos + 2) == Some(&b'=') {
+                        3
+                    } else {
+                        2
+                    };
+                    continue;
+                }
+                if matches!(state.angle_stack.last(), Some(false)) {
+                    state.clear_weak_angles();
+                    if let Some(violation) = state.record_binary(pos) {
+                        return Some(violation);
+                    }
+                    i += 1;
+                    continue;
+                }
                 if !state.angle_stack.is_empty() {
                     state.angle_stack.pop();
                     state.prev_expr_end = true;
@@ -646,7 +1231,7 @@ fn scan_preparse_limits(source: &str) -> Option<(usize, &'static str)> {
                     if let Some(violation) = state.record_binary(pos) {
                         return Some(violation);
                     }
-                    i += if next == Some(b'=') { 2 } else { 1 };
+                    i += 1;
                 }
             }
             b'=' => {
@@ -659,24 +1244,45 @@ fn scan_preparse_limits(source: &str) -> Option<(usize, &'static str)> {
                     i += 2;
                 } else if next == Some(b'>') {
                     state.reset_unary();
+                    state.clear_weak_angles();
+                    state.in_closure_binder = false;
                     state.prev_expr_end = false;
                     i += 2;
                 } else {
-                    // Assignment separates expression chains (`let x = 1 + 1`).
-                    state.reset_chains();
-                    state.prev_expr_end = false;
+                    // Assignment is a nesting boundary, never a chain reset.
                     state.reset_unary();
+                    if let Some(violation) = state.record_binary(pos) {
+                        return Some(violation);
+                    }
+                    state.in_bound_context = state.in_trait_header;
+                    state.in_type_header = false;
                     i += 1;
                 }
             }
             b'!' => {
                 state.clear_pending_else();
+                if state.pending_attr {
+                    // `#!` inner attribute prefix; keep pending_attr for `[`.
+                    state.reset_unary();
+                    state.last_ident_nonkeyword = false;
+                    state.last_ident_macro_rules = false;
+                    state.prev_expr_end = false;
+                    i += 1;
+                    continue;
+                }
                 if next == Some(b'=') {
                     state.reset_unary();
                     if let Some(violation) = state.record_binary(pos) {
                         return Some(violation);
                     }
                     i += 2;
+                } else if saved_last_ident_nonkeyword {
+                    state.pending_macro = true;
+                    state.pending_macro_rules_name = saved_last_ident_macro_rules;
+                    state.pending_attr = false;
+                    state.reset_unary();
+                    state.prev_expr_end = false;
+                    i += 1;
                 } else if let Some(violation) = state.unary_operator(pos) {
                     return Some(violation);
                 } else {
@@ -688,6 +1294,9 @@ fn scan_preparse_limits(source: &str) -> Option<(usize, &'static str)> {
                 if next == Some(b'>') {
                     state.reset_unary();
                     state.prev_expr_end = false;
+                    if let Some(violation) = state.record_prefix(pos) {
+                        return Some(violation);
+                    }
                     i += 2;
                 } else if next == Some(b'=') {
                     state.reset_unary();
@@ -758,15 +1367,24 @@ fn scan_preparse_limits(source: &str) -> Option<(usize, &'static str)> {
                     } else {
                         i += 2;
                     }
+                } else if next == Some(b'=') {
+                    state.reset_unary();
+                    if let Some(violation) = state.record_binary(pos) {
+                        return Some(violation);
+                    }
+                    i += 2;
                 } else {
                     state.reset_unary();
                     if state.prev_expr_end {
+                        state.in_closure_binder = false;
                         if let Some(violation) = state.record_binary(pos) {
                             return Some(violation);
                         }
                     } else {
-                        state.chains.closure = 0;
-                        state.prev_expr_end = false;
+                        state.in_closure_binder = true;
+                        if let Some(violation) = state.record_closure(pos) {
+                            return Some(violation);
+                        }
                     }
                     i += 1;
                 }
@@ -774,7 +1392,11 @@ fn scan_preparse_limits(source: &str) -> Option<(usize, &'static str)> {
             b'+' | b'%' | b'/' | b'^' => {
                 state.clear_pending_else();
                 state.reset_unary();
-                if next == Some(b'=') {
+                if b == b'+' && state.in_bound_context && next != Some(b'=') {
+                    state.clear_weak_angles();
+                    state.prev_expr_end = false;
+                    i += 1;
+                } else if next == Some(b'=') {
                     if let Some(violation) = state.record_binary(pos) {
                         return Some(violation);
                     }
@@ -790,8 +1412,10 @@ fn scan_preparse_limits(source: &str) -> Option<(usize, &'static str)> {
                 state.clear_pending_else();
                 state.reset_unary();
                 if next == Some(b'.') {
-                    state.prev_expr_end = false;
-                    i += if bytes.get(i + 2) == Some(&b'.') {
+                    if let Some(violation) = state.record_range(pos) {
+                        return Some(violation);
+                    }
+                    i += if bytes.get(pos + 2) == Some(&b'=') || bytes.get(pos + 2) == Some(&b'.') {
                         3
                     } else {
                         2
@@ -815,6 +1439,15 @@ fn scan_preparse_limits(source: &str) -> Option<(usize, &'static str)> {
                 } else {
                     state.prev_expr_end = false;
                 }
+                i += 1;
+            }
+            b'#' => {
+                state.clear_pending_else();
+                state.reset_unary();
+                state.pending_macro = false;
+                state.pending_macro_rules_name = false;
+                state.pending_attr = true;
+                state.prev_expr_end = false;
                 i += 1;
             }
             _ => {

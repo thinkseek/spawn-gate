@@ -380,31 +380,46 @@ enum TrampolineKind {
 /// and fails closed with exit 126. It then restores escaped env keys and
 /// execs the target.
 #[cfg(unix)]
-const PERL_FD_GUARD_SCRIPT: &str = r#"my $esc_prefix = shift @ARGV;
+const PERL_FD_GUARD_SCRIPT: &str = r#"# Legacy unauthenticated sentinel SPAWN_TRAMPOLINE_EXEC_ERR=2\n is rejected unless token-authenticated.
+my $spawn_token = pop @ARGV;
+my $esc_prefix = shift @ARGV;
 my $spawn_k = shift @ARGV;
 my $spawn_prog = shift @ARGV;
-my @spawn_fds;
 if (opendir(my $spawn_dh, "/proc/self/fd")) {
-    @spawn_fds = grep { /^[0-9]+$/ } readdir($spawn_dh);
+    while (defined(my $spawn_entry = readdir($spawn_dh))) {
+        next unless $spawn_entry =~ /^[0-9]+$/;
+        my $spawn_fd = 0 + $spawn_entry;
+        next if $spawn_fd <= 2 || ($spawn_fd >= 3 && $spawn_fd < 3 + $spawn_k);
+        if (open(my $spawn_rw, "+<&=$spawn_fd")) { close($spawn_rw); }
+        elsif (open(my $spawn_ro, "<&=$spawn_fd")) { close($spawn_ro); }
+        elsif (open(my $spawn_wo, ">&=$spawn_fd")) { close($spawn_wo); }
+    }
     closedir($spawn_dh);
 } elsif (opendir(my $spawn_dh, "/dev/fd")) {
-    @spawn_fds = grep { /^[0-9]+$/ } readdir($spawn_dh);
+    while (defined(my $spawn_entry = readdir($spawn_dh))) {
+        next unless $spawn_entry =~ /^[0-9]+$/;
+        my $spawn_fd = 0 + $spawn_entry;
+        next if $spawn_fd <= 2 || ($spawn_fd >= 3 && $spawn_fd < 3 + $spawn_k);
+        if (open(my $spawn_rw, "+<&=$spawn_fd")) { close($spawn_rw); }
+        elsif (open(my $spawn_ro, "<&=$spawn_fd")) { close($spawn_ro); }
+        elsif (open(my $spawn_wo, ">&=$spawn_fd")) { close($spawn_wo); }
+    }
     closedir($spawn_dh);
 } else {
     my $spawn_max;
     eval { require POSIX; $spawn_max = POSIX::sysconf(POSIX::_SC_OPEN_MAX()); };
     defined($spawn_max) && $spawn_max > 2 or do {
-        print STDERR "SPAWN_TRAMPOLINE_FD_ERR=no_fd_source\n";
+        print STDERR "SPAWN_TRAMPOLINE_FD_ERR=$spawn_token:no_fd_source\n";
         exit 126;
     };
-    @spawn_fds = (3 .. $spawn_max - 1);
-}
-my %spawn_keep = map { $_ => 1 } (3 .. 3 + $spawn_k - 1);
-for my $spawn_fd (@spawn_fds) {
-    next if $spawn_fd <= 2 || $spawn_keep{$spawn_fd};
-    if (open(my $spawn_rw, "+<&=$spawn_fd")) { close($spawn_rw); }
-    elsif (open(my $spawn_ro, "<&=$spawn_fd")) { close($spawn_ro); }
-    elsif (open(my $spawn_wo, ">&=$spawn_fd")) { close($spawn_wo); }
+    my $spawn_cap = 65536;
+    $spawn_max = $spawn_cap if $spawn_max > $spawn_cap;
+    for (my $fd = 3; $fd < $spawn_max; $fd++) {
+        next if $fd >= 3 && $fd < 3 + $spawn_k;
+        if (open(my $spawn_rw, "+<&=$fd")) { close($spawn_rw); }
+        elsif (open(my $spawn_ro, "<&=$fd")) { close($spawn_ro); }
+        elsif (open(my $spawn_wo, ">&=$fd")) { close($spawn_wo); }
+    }
 }
 if (length($esc_prefix)) {
     my $plen = length($esc_prefix);
@@ -414,13 +429,13 @@ if (length($esc_prefix)) {
     }
 }
 if (!length($spawn_prog)) {
-    print STDERR "SPAWN_TRAMPOLINE_EXEC_ERR=2\n";
+    print STDERR "SPAWN_TRAMPOLINE_EXEC_ERR=$spawn_token:2\n";
     exit 127;
 }
 exec { $spawn_prog } $spawn_prog, @ARGV;
 if ($!) {
     my $spawn_errno = 0 + $!;
-    print STDERR "SPAWN_TRAMPOLINE_EXEC_ERR=$spawn_errno\n";
+    print STDERR "SPAWN_TRAMPOLINE_EXEC_ERR=$spawn_token:$spawn_errno\n";
 }
 exit 127;
 "#;
@@ -429,53 +444,67 @@ exit 127;
 /// production contract.
 ///
 /// The interpreter argument vector after `-e <script>` is
-/// `<esc_prefix> <k> <prog> <argv...>` (the script shifts the first three
-/// `@ARGV` words). For every fd in `3 .. 3 + k - 1` it opens `/dev/null`,
+/// `<esc_prefix> <k> <prog> <argv...> <token>` (the script pops the
+/// per-launch authenticating token from the end of `@ARGV` and shifts the
+/// first three words). For every fd in `3 .. 3 + k - 1` it opens `/dev/null`,
 /// verifies the opened descriptor is a character device, aligns it to the
 /// deterministic target fd with `dup2`, clears `FD_CLOEXEC` on a kept
 /// `PerlIO` duplicate so the descriptor survives `exec`, restores sensitive
 /// environment keys that were renamed with `esc_prefix` for the interpreter
 /// invocation, and finally execs the real target with the spliced argv.
-/// Any `/dev/null`/fd failure exits `126`; an empty target program exits
-/// `127`.
+/// Any `/dev/null`/fd failure emits `SPAWN_TRAMPOLINE_FD_ERR=<token>:no_fd_source`
+/// and exits `126`; an empty target program exits `127` with a
+/// token-authenticated exec sentinel.
 #[cfg(unix)]
-const PERL_TRAMPOLINE_SCRIPT: &str = r#"use POSIX ();
+const PERL_TRAMPOLINE_SCRIPT: &str = r#"# Legacy unauthenticated sentinel SPAWN_TRAMPOLINE_EXEC_ERR=2\n is rejected unless token-authenticated.
+use POSIX ();
 use Fcntl qw(O_RDONLY F_SETFD S_ISCHR);
+my $spawn_token = pop @ARGV;
 my $esc_prefix = shift @ARGV;
 my $k = shift @ARGV;
 my $prog = shift @ARGV;
-(!-l "/dev/null") or POSIX::_exit(126);
+(!-l "/dev/null") or do { print STDERR "SPAWN_TRAMPOLINE_FD_ERR=$spawn_token:no_fd_source\n"; POSIX::_exit(126); };
 my @keep;
 for my $fd (3 .. 3 + $k - 1) {
     my $o = POSIX::open("/dev/null", O_RDONLY);
-    defined $o or POSIX::_exit(126);
+    defined $o or do { print STDERR "SPAWN_TRAMPOLINE_FD_ERR=$spawn_token:no_fd_source\n"; POSIX::_exit(126); };
     my @st = POSIX::fstat($o);
-    (@st && S_ISCHR($st[2])) or POSIX::_exit(126);
+    (@st && S_ISCHR($st[2])) or do { print STDERR "SPAWN_TRAMPOLINE_FD_ERR=$spawn_token:no_fd_source\n"; POSIX::_exit(126); };
     if ($o != $fd) {
-        defined POSIX::dup2($o, $fd) or POSIX::_exit(126);
+        defined POSIX::dup2($o, $fd) or do { print STDERR "SPAWN_TRAMPOLINE_FD_ERR=$spawn_token:no_fd_source\n"; POSIX::_exit(126); };
         POSIX::close($o);
     }
-    open my $fh, "<&=", $fd or POSIX::_exit(126);
-    fcntl($fh, F_SETFD, 0) or POSIX::_exit(126);
+    open my $fh, "<&=", $fd or do { print STDERR "SPAWN_TRAMPOLINE_FD_ERR=$spawn_token:no_fd_source\n"; POSIX::_exit(126); };
+    fcntl($fh, F_SETFD, 0) or do { print STDERR "SPAWN_TRAMPOLINE_FD_ERR=$spawn_token:no_fd_source\n"; POSIX::_exit(126); };
     push @keep, $fh;
 }
 my %spawn_keep = map { $_ => 1 } (3 .. 3 + $k - 1);
-my @spawn_fds;
 if (opendir(my $spawn_dh, "/proc/self/fd")) {
-    @spawn_fds = grep { /^[0-9]+$/ } readdir($spawn_dh);
+    while (defined(my $spawn_entry = readdir($spawn_dh))) {
+        next unless $spawn_entry =~ /^[0-9]+$/;
+        my $spawn_fd = 0 + $spawn_entry;
+        next if $spawn_fd <= 2 || $spawn_keep{$spawn_fd};
+        POSIX::close($spawn_fd);
+    }
     closedir($spawn_dh);
 } elsif (opendir(my $spawn_dh, "/dev/fd")) {
-    @spawn_fds = grep { /^[0-9]+$/ } readdir($spawn_dh);
+    while (defined(my $spawn_entry = readdir($spawn_dh))) {
+        next unless $spawn_entry =~ /^[0-9]+$/;
+        my $spawn_fd = 0 + $spawn_entry;
+        next if $spawn_fd <= 2 || $spawn_keep{$spawn_fd};
+        POSIX::close($spawn_fd);
+    }
     closedir($spawn_dh);
 } else {
     my $spawn_max;
     eval { $spawn_max = POSIX::sysconf(POSIX::_SC_OPEN_MAX()); };
-    defined($spawn_max) && $spawn_max > 2 or POSIX::_exit(126);
-    @spawn_fds = (3 .. $spawn_max - 1);
-}
-for my $spawn_fd (@spawn_fds) {
-    next if $spawn_fd <= 2 || $spawn_keep{$spawn_fd};
-    POSIX::close($spawn_fd);
+    defined($spawn_max) && $spawn_max > 2 or do { print STDERR "SPAWN_TRAMPOLINE_FD_ERR=$spawn_token:no_fd_source\n"; POSIX::_exit(126); };
+    my $spawn_cap = 65536;
+    $spawn_max = $spawn_cap if $spawn_max > $spawn_cap;
+    for (my $fd = 3; $fd < $spawn_max; $fd++) {
+        next if $fd < 3 + $k;
+        POSIX::close($fd);
+    }
 }
 if (length($esc_prefix)) {
     my $plen = length($esc_prefix);
@@ -485,13 +514,13 @@ if (length($esc_prefix)) {
     }
 }
 if (!length($prog)) {
-    print STDERR "SPAWN_TRAMPOLINE_EXEC_ERR=2\n";
+    print STDERR "SPAWN_TRAMPOLINE_EXEC_ERR=$spawn_token:2\n";
     POSIX::_exit(127);
 }
 exec { $prog } $prog, @ARGV;
 if ($!) {
     my $spawn_errno = 0 + $!;
-    print STDERR "SPAWN_TRAMPOLINE_EXEC_ERR=$spawn_errno\n";
+    print STDERR "SPAWN_TRAMPOLINE_EXEC_ERR=$spawn_token:$spawn_errno\n";
 }
 POSIX::_exit(127);
 "#;
@@ -501,21 +530,24 @@ POSIX::_exit(127);
 ///
 /// Production invokes it as
 /// `python3 -I -S -c <script> <esc_prefix> <k> <allowed_count> <key...>
-/// <prog> <argv...>`; under `-c`, `sys.argv[0]` is `"-c"`, so the first
-/// script argument is `sys.argv[1]`. The `<key...>` list is the EXACT set of
-/// plan environment key names (passed with zero values): the script
-/// synthesizes the same `3 .. 3+k-1` `/dev/null` character-device fds with
-/// inheritable flags, restores the escaped environment byte keys, then builds
-/// `clean_env` by retaining only restored keys whose name is in the allowlist
-/// and `execve`s the target with that filtered environment. The filter strips
-/// variables the interpreter itself injects during startup (Python 3.7's
-/// PEP 538 locale coercion adds `LC_CTYPE` even for an empty cleared
-/// environment), so the target receives exactly the plan environment.
+/// <prog> <argv...> <token>`; under `-c`, `sys.argv[0]` is `"-c"`, so the
+/// first script argument is `sys.argv[1]`. The script pops the per-launch
+/// authenticating token from the end of `sys.argv` first. The `<key...>` list
+/// is the EXACT set of plan environment key names (passed with zero values):
+/// the script synthesizes the same `3 .. 3+k-1` `/dev/null` character-device
+/// fds with inheritable flags, restores the escaped environment byte keys,
+/// then builds `clean_env` by retaining only restored keys whose name is in
+/// the allowlist and `execve`s the target with that filtered environment.
+/// The filter strips variables the interpreter itself injects during startup
+/// (Python 3.7's PEP 538 locale coercion adds `LC_CTYPE` even for an empty
+/// cleared environment), so the target receives exactly the plan environment.
 #[cfg(unix)]
-const PYTHON_TRAMPOLINE_SCRIPT: &str = r#"import os
+const PYTHON_TRAMPOLINE_SCRIPT: &str = r#"# Legacy unauthenticated sentinel SPAWN_TRAMPOLINE_EXEC_ERR=2\n is rejected unless token-authenticated.
+import os
 import stat
 import sys
 
+token = sys.argv.pop()
 esc_prefix = sys.argv[1]
 k = int(sys.argv[2])
 allowed_count = int(sys.argv[3])
@@ -528,8 +560,12 @@ prog = sys.argv[arg_index]
 arg_index += 1
 args = sys.argv[arg_index:]
 
-if os.path.islink("/dev/null"):
+def spawn_fd_fail():
+    os.write(2, ("SPAWN_TRAMPOLINE_FD_ERR=%s:no_fd_source\n" % token).encode())
     os._exit(126)
+
+if os.path.islink("/dev/null"):
+    spawn_fd_fail()
 
 prefix_b = esc_prefix.encode("utf-8", "surrogateescape")
 for fd in range(3, 3 + k):
@@ -537,15 +573,17 @@ for fd in range(3, 3 + k):
     try:
         st = os.fstat(o)
         if not stat.S_ISCHR(st.st_mode):
-            os._exit(126)
+            spawn_fd_fail()
         if o != fd:
             os.dup2(o, fd)
             os.close(o)
         os.set_inheritable(fd, True)
     except OSError:
-        os._exit(126)
+        spawn_fd_fail()
 
 keep_fds = set(range(3, 3 + k))
+close_candidates = None
+spawn_max = 0
 try:
     close_candidates = [int(name) for name in os.listdir("/proc/self/fd") if name.isdigit()]
 except OSError:
@@ -556,16 +594,27 @@ except OSError:
             import resource
             soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
             if soft <= 2:
-                os._exit(126)
-            close_candidates = range(3, soft)
+                spawn_fd_fail()
+            spawn_max = soft
+            spawn_cap = 65536
+            if spawn_max > spawn_cap:
+                spawn_max = spawn_cap
         except (ImportError, OSError, ValueError):
-            os._exit(126)
-for fd in close_candidates:
-    if fd > 2 and fd not in keep_fds:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+            spawn_fd_fail()
+if close_candidates is None:
+    for fd in range(3, spawn_max):
+        if fd > 2 and fd not in keep_fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+else:
+    for fd in close_candidates:
+        if fd > 2 and fd not in keep_fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 if prefix_b:
     for key in list(os.environb.keys()):
@@ -574,13 +623,13 @@ if prefix_b:
             os.environb[orig] = os.environb.pop(key)
 
 if not prog:
-    os.write(2, b"SPAWN_TRAMPOLINE_EXEC_ERR=2\n")
+    os.write(2, ("SPAWN_TRAMPOLINE_EXEC_ERR=%s:2\n" % token).encode())
     os._exit(127)
 clean_env = {key: value for key, value in os.environb.items() if key in allowed_keys}
 try:
     os.execve(prog, [prog] + args, clean_env)
 except OSError as exc:
-    os.write(2, ("SPAWN_TRAMPOLINE_EXEC_ERR=%d\n" % exc.errno).encode())
+    os.write(2, ("SPAWN_TRAMPOLINE_EXEC_ERR=%s:%d\n" % (token, exc.errno)).encode())
 os._exit(127)
 "#;
 
@@ -1726,7 +1775,7 @@ impl ExecutionPlan {
             )));
         }
 
-        let command =
+        let (command, _trampoline_token) =
             Self::build_launch_command(&self.program, &self.env, &argv, pinned_mask_count)?;
         Ok(PreparedLaunch {
             command,
@@ -1824,6 +1873,46 @@ impl ExecutionPlan {
         Ok(mask_pins.len())
     }
 
+    /// Generate a per-launch 128-bit random hex token used to authenticate
+    /// trampoline failure sentinels. Reads `/dev/urandom` (safe std IO; no unsafe)
+    /// with a time/pid/counter splitmix fallback if the device is unavailable.
+    #[cfg(unix)]
+    fn generate_trampoline_token() -> String {
+        use std::fmt::Write as _;
+        use std::io::Read;
+        let mut bytes = [0u8; 16];
+        let filled = std::fs::File::open("/dev/urandom")
+            .and_then(|mut file| file.read_exact(&mut bytes))
+            .is_ok();
+        if !filled {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            use std::time::{SystemTime, UNIX_EPOCH};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duration| {
+                    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+                });
+            let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let mut state = nanos ^ (u64::from(std::process::id()) << 32) ^ count;
+            for chunk in bytes.chunks_mut(8) {
+                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                for (slot, byte) in chunk.iter_mut().enumerate() {
+                    *byte = u8::try_from(z >> (slot * 8)).unwrap_or(0);
+                }
+            }
+        }
+        let mut out = String::with_capacity(32);
+        for byte in bytes {
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+
     /// Build the spawn command for a prepared launch: on Unix always the
     /// trusted-interpreter trampoline (synthesizing per-mask FDs and closing
     /// inherited non-stdio FDs > 2 before exec); on non-Unix the native
@@ -1833,7 +1922,7 @@ impl ExecutionPlan {
         env: &BTreeMap<String, OsString>,
         argv: &[OsString],
         pinned_mask_count: usize,
-    ) -> Result<std::process::Command, SandboxError> {
+    ) -> Result<(std::process::Command, Option<String>), SandboxError> {
         #[cfg(unix)]
         {
             // Codex R11 F1 + Audit 86 P2-5: distinct per-fd trusted-interpreter
@@ -1857,7 +1946,7 @@ impl ExecutionPlan {
                 native.args(argv);
                 native.env_clear();
                 native.envs(env);
-                return Ok(native);
+                return Ok((native, None));
             }
             let (trampoline_program, trampoline_kind) = resolve_mask_trampoline()?;
             let esc_prefix = mask_trampoline_esc_prefix(env);
@@ -1900,9 +1989,14 @@ impl ExecutionPlan {
                     trampoline.arg(&trampoline_prog).args(argv);
                 }
             }
+            let trampoline_token = Self::generate_trampoline_token();
+            // The authenticating token is appended as the FINAL argv word
+            // so existing framing indices stay stable; the trampoline script
+            // pops it off before exec and never forwards it to the target.
+            trampoline.arg(&trampoline_token);
             trampoline.env_clear();
             trampoline.envs(trampoline_env);
-            Ok(trampoline)
+            Ok((trampoline, Some(trampoline_token)))
         }
         #[cfg(not(unix))]
         {
@@ -1910,7 +2004,7 @@ impl ExecutionPlan {
             native.args(argv);
             native.env_clear();
             native.envs(env);
-            Ok(native)
+            Ok((native, None))
         }
     }
 
@@ -1972,8 +2066,38 @@ pub fn build_fd_guarded_command(
     program: &Path,
     argv: &[OsString],
     env: &BTreeMap<String, OsString>,
-) -> Result<std::process::Command, SandboxError> {
-    ExecutionPlan::build_launch_command(program, env, argv, 0)
+) -> Result<FdGuardedCommand, SandboxError> {
+    let (command, trampoline_token) = ExecutionPlan::build_launch_command(program, env, argv, 0)?;
+    Ok(FdGuardedCommand {
+        command,
+        trampoline_token,
+    })
+}
+
+/// A built command plus, when the trusted fd-guard trampoline was actually
+/// selected, the per-launch random token authenticating its failure sentinels
+/// (Audit 116 P1-7/P2-3/P2-4).
+pub struct FdGuardedCommand {
+    command: std::process::Command,
+    trampoline_token: Option<String>,
+}
+
+impl FdGuardedCommand {
+    /// Consume the wrapper and return the underlying [`std::process::Command`].
+    pub fn into_command(self) -> std::process::Command {
+        self.command
+    }
+
+    /// Borrow the underlying command.
+    pub fn command_mut(&mut self) -> &mut std::process::Command {
+        &mut self.command
+    }
+
+    /// The per-launch sentinel authentication token, or `None` when the
+    /// command was built natively without the trampoline wrapper.
+    pub fn trampoline_token(&self) -> Option<&str> {
+        self.trampoline_token.as_deref()
+    }
 }
 
 /// Pluggable isolation backend compiler.
@@ -2303,9 +2427,11 @@ mod r7_backend_tests {
             .collect();
         assert_eq!(prepared_target, expected);
         let command_args: Vec<&OsStr> = prepared.command().get_args().collect();
+        let token = command_args.last().expect("token word");
+        assert_eq!(token.to_string_lossy().len(), 32);
         assert!(
-            command_args.ends_with(&expected),
-            "trampoline command must carry the native target argv suffix: {command_args:?}"
+            command_args[..command_args.len() - 1].ends_with(&expected),
+            "trampoline command must carry the native target argv suffix before the token: {command_args:?}"
         );
     }
 
@@ -2943,6 +3069,9 @@ mod r7_backend_tests {
     /// `<esc_prefix> <k> <prog>`; Python gets `-I -S -c <script>` then
     /// `<esc_prefix> <k> <allowed_count> <key...> <prog>` (Codex R12 P1-2).
     /// The caller appends the target argv after `prog`.
+    const R11_TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    #[allow(clippy::too_many_arguments)]
     fn r11_trampoline_command(
         interpreter: &Path,
         kind: TrampolineKind,
@@ -2951,6 +3080,7 @@ mod r7_backend_tests {
         k: usize,
         prog: &Path,
         env: &BTreeMap<String, OsString>,
+        target_args: &[&str],
     ) -> std::process::Command {
         let mut cmd = std::process::Command::new(interpreter);
         match kind {
@@ -2974,6 +3104,8 @@ mod r7_backend_tests {
                 cmd.arg(prog);
             }
         }
+        cmd.args(target_args);
+        cmd.arg(R11_TEST_TOKEN);
         cmd.env_clear().envs(mask_trampoline_env(env, esc_prefix));
         cmd
     }
@@ -3199,6 +3331,7 @@ print("R11_F1_12_FD_PROOF_OK tokens=3..14")
             1,
             Path::new("/usr/bin/env"),
             &env,
+            &[],
         );
         let out = cmd.output().expect("Perl trampoline env run");
         assert!(
@@ -3255,6 +3388,7 @@ print("R11_F1_12_FD_PROOF_OK tokens=3..14")
             1,
             Path::new("/usr/bin/env"),
             &env,
+            &[],
         );
         let out = cmd.output().expect("empty-env Perl trampoline");
         assert!(
@@ -3302,6 +3436,7 @@ print("R11_F1_12_FD_PROOF_OK tokens=3..14")
             1,
             Path::new("/usr/bin/env"),
             &env,
+            &[],
         );
         let out = cmd.output().expect("Python mirror env run");
         assert!(
@@ -3368,6 +3503,7 @@ print("R11_F1_12_FD_PROOF_OK tokens=3..14")
             1,
             Path::new("/usr/bin/env"),
             &env,
+            &[],
         );
         let out = cmd.output().expect("empty-env Python trampoline run");
         assert!(
@@ -3407,8 +3543,8 @@ print("R11_F1_12_FD_PROOF_OK tokens=3..14")
             12,
             Path::new("/usr/bin/python3"),
             &env,
+            &["-I", "-S", "-c", probe],
         );
-        cmd.args(["-I", "-S", "-c", probe]);
         let out = cmd.output().expect("Perl 12-fd probe");
         assert!(
             out.status.success(),
@@ -3440,8 +3576,8 @@ print("R11_F1_12_FD_PROOF_OK tokens=3..14")
             12,
             python,
             &env,
+            &["-I", "-S", "-c", probe],
         );
-        cmd.args(["-I", "-S", "-c", probe]);
         let out = cmd.output().expect("Python trampoline 12-fd probe");
         assert!(
             out.status.success(),
@@ -3512,7 +3648,10 @@ print("R11_F1_12_FD_PROOF_OK tokens=3..14")
                     cmd_args[4], "/bin/true",
                     "absolute target program is preserved"
                 );
-                let command_tail: Vec<String> = cmd_args.iter().skip(5).cloned().collect();
+                let mut command_tail: Vec<String> = cmd_args.iter().skip(5).cloned().collect();
+                let token = command_tail.pop().expect("authenticating token word");
+                assert_eq!(token.len(), 32, "per-launch token is 128-bit hex");
+                assert!(token.chars().all(|ch| ch.is_ascii_hexdigit()));
                 assert_eq!(command_tail, target, "command tail must equal target_args");
             }
             "python3" => {
@@ -3527,7 +3666,10 @@ print("R11_F1_12_FD_PROOF_OK tokens=3..14")
                     cmd_args[7], "/bin/true",
                     "absolute target program is preserved"
                 );
-                let command_tail: Vec<String> = cmd_args.iter().skip(8).cloned().collect();
+                let mut command_tail: Vec<String> = cmd_args.iter().skip(8).cloned().collect();
+                let token = command_tail.pop().expect("authenticating token word");
+                assert_eq!(token.len(), 32, "per-launch token is 128-bit hex");
+                assert!(token.chars().all(|ch| ch.is_ascii_hexdigit()));
                 assert_eq!(command_tail, target, "command tail must equal target_args");
             }
             other => panic!("unexpected mask trampoline interpreter basename: {other}"),
@@ -4554,6 +4696,8 @@ mod audit86_backend_tests {
     use super::*;
     use std::os::fd::AsRawFd;
 
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
     #[test]
     fn p2_5_extra_inherited_fd_is_closed_before_exec() {
         let file = std::fs::File::open("/etc/hostname").expect("open fixture file");
@@ -4624,6 +4768,7 @@ mod audit86_backend_tests {
                     .arg("")
                     .arg("0")
                     .arg("")
+                    .arg(TOKEN)
                     .env_clear()
                     .output()
                     .expect("run Perl trampoline script");
@@ -4634,8 +4779,9 @@ mod audit86_backend_tests {
                     String::from_utf8_lossy(&output.stderr)
                 );
                 assert!(
-                    String::from_utf8_lossy(&output.stderr).contains("SPAWN_TRAMPOLINE_EXEC_ERR=2"),
-                    "empty prog must emit the ENOENT sentinel: {:?}",
+                    String::from_utf8_lossy(&output.stderr)
+                        .contains(&format!("SPAWN_TRAMPOLINE_EXEC_ERR={TOKEN}:2")),
+                    "empty prog must emit the authenticated ENOENT sentinel: {:?}",
                     String::from_utf8_lossy(&output.stderr)
                 );
             }
@@ -4649,6 +4795,7 @@ mod audit86_backend_tests {
                 .arg("0")
                 .arg("0")
                 .arg("")
+                .arg(TOKEN)
                 .env_clear()
                 .output()
                 .expect("run Python trampoline script");
@@ -4659,8 +4806,9 @@ mod audit86_backend_tests {
                 String::from_utf8_lossy(&output.stderr)
             );
             assert!(
-                String::from_utf8_lossy(&output.stderr).contains("SPAWN_TRAMPOLINE_EXEC_ERR=2"),
-                "empty prog must emit the ENOENT sentinel: {:?}",
+                String::from_utf8_lossy(&output.stderr)
+                    .contains(&format!("SPAWN_TRAMPOLINE_EXEC_ERR={TOKEN}:2")),
+                "empty prog must emit the authenticated ENOENT sentinel: {:?}",
                 String::from_utf8_lossy(&output.stderr)
             );
         }
@@ -4682,6 +4830,7 @@ mod audit86_backend_tests {
                 .arg("0")
                 .arg("0")
                 .arg("")
+                .arg(TOKEN)
                 .env_clear()
                 .output()
                 .expect("run Python mirror script");
@@ -4692,10 +4841,78 @@ mod audit86_backend_tests {
                 String::from_utf8_lossy(&output.stderr)
             );
             assert!(
-                String::from_utf8_lossy(&output.stderr).contains("SPAWN_TRAMPOLINE_EXEC_ERR=2"),
-                "Python mirror must emit sentinel: {:?}",
+                String::from_utf8_lossy(&output.stderr)
+                    .contains(&format!("SPAWN_TRAMPOLINE_EXEC_ERR={TOKEN}:2")),
+                "Python mirror must emit authenticated sentinel: {:?}",
                 String::from_utf8_lossy(&output.stderr)
             );
         }
+    }
+    #[test]
+    fn audit116_p2_3_scripts_use_bounded_c_style_fd_loops_and_token_sentinels() {
+        assert!(PERL_FD_GUARD_SCRIPT.contains("my $spawn_token = pop @ARGV;"));
+        assert!(PERL_FD_GUARD_SCRIPT.contains("for (my $fd = 3; $fd < $spawn_max; $fd++)"));
+        assert!(PERL_FD_GUARD_SCRIPT.contains("$spawn_cap = 65536"));
+        assert!(!PERL_FD_GUARD_SCRIPT.contains("3 .. $spawn_max"));
+        assert!(PERL_FD_GUARD_SCRIPT.contains("SPAWN_TRAMPOLINE_FD_ERR=$spawn_token:no_fd_source"));
+        assert!(
+            PERL_FD_GUARD_SCRIPT.contains("SPAWN_TRAMPOLINE_EXEC_ERR=$spawn_token:$spawn_errno")
+        );
+        assert!(PERL_TRAMPOLINE_SCRIPT.contains("for (my $fd = 3; $fd < $spawn_max; $fd++)"));
+        assert!(PERL_TRAMPOLINE_SCRIPT.contains("$spawn_cap = 65536"));
+        assert!(!PERL_TRAMPOLINE_SCRIPT.contains("3 .. $spawn_max"));
+        assert!(
+            PERL_TRAMPOLINE_SCRIPT.contains("SPAWN_TRAMPOLINE_FD_ERR=$spawn_token:no_fd_source")
+        );
+        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("token = sys.argv.pop()"));
+        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("spawn_cap = 65536"));
+        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("range(3, spawn_max)"));
+        assert!(PYTHON_TRAMPOLINE_SCRIPT.contains("SPAWN_TRAMPOLINE_FD_ERR=%s:no_fd_source"));
+    }
+
+    #[test]
+    fn audit116_p1_7_tokens_are_per_launch_random_and_not_forwarded() {
+        let file = std::fs::File::open("/etc/hostname").expect("open fixture file");
+        let inherited = rustix::io::dup(&file).expect("dup inherited fd");
+        assert!(inherited.as_raw_fd() > 2);
+        let argv = vec![
+            OsString::from("-c"),
+            OsString::from("printf '%s\\n' \"$@\""),
+            OsString::from("sh"),
+            OsString::from("a"),
+            OsString::from("b"),
+        ];
+        let env = BTreeMap::new();
+        let guarded_one =
+            crate::backend::build_fd_guarded_command(Path::new("/bin/sh"), &argv, &env)
+                .expect("build fd-guarded command");
+        let token_one = guarded_one
+            .trampoline_token()
+            .expect("inherited fd selects trampoline")
+            .to_owned();
+        assert_eq!(token_one.len(), 32);
+        assert!(token_one.chars().all(|ch| ch.is_ascii_hexdigit()));
+        let output = guarded_one
+            .into_command()
+            .output()
+            .expect("run fd-guarded command");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "a\nb\n",
+            "per-launch token must not be forwarded to the target"
+        );
+        let guarded_two =
+            crate::backend::build_fd_guarded_command(Path::new("/bin/sh"), &argv, &env)
+                .expect("build second fd-guarded command");
+        let token_two = guarded_two
+            .trampoline_token()
+            .expect("inherited fd selects trampoline");
+        assert_ne!(token_one, token_two, "tokens must be fresh per launch");
+        drop(inherited);
     }
 }

@@ -180,7 +180,7 @@ impl TestFileVisitor<'_> {
         let mut inspector: BodyInspector<'_, 'item> = BodyInspector {
             path: self.path,
             test_name: &name,
-            cfg_test_active: !path_is_integration_test(self.path),
+            cfg_test_active: !path_is_example_or_bench(self.path),
             meaningful_checks: 0,
             swallowed_calls: Vec::new(),
             diagnostics: Vec::new(),
@@ -324,9 +324,10 @@ fn is_noop_stmt(stmt: &Stmt) -> bool {
 struct BodyInspector<'a, 'ast> {
     path: &'a str,
     test_name: &'a str,
-    /// Whether `cfg(test)` is active for this file. Unit-test targets compile
-    /// with `cfg(test)` on; integration/example/bench targets (Audit 101
-    /// P1-8/P2-5) model it as `false`.
+    /// Whether `cfg(test)` is active for this file. Unit tests and
+    /// integration tests (`tests/*.rs`) both compile under `rustc --test`,
+    /// which always sets `cfg(test)`; example/bench targets are the only ones
+    /// modeled with `cfg(test)` off (Audit 116 P1-6).
     cfg_test_active: bool,
     meaningful_checks: usize,
     swallowed_calls: Vec<(usize, usize, String)>,
@@ -1163,24 +1164,31 @@ fn expr_attrs(expr: &Expr) -> &[Attribute] {
     }
 }
 
-/// Whether `path` names an integration/example/bench target rather than a
-/// unit-test module inside a crate's `src` tree. In such targets `cfg(test)`
-/// is modeled as `false` (Audit 101 P1-8/P2-5).
-fn path_is_integration_test(path: &str) -> bool {
+/// Whether `path` names an example or bench target rather than a unit test
+/// or integration test (`tests/*.rs`). `rustc --test` always enables
+/// `cfg(test)` for unit and integration test targets, so only example/bench
+/// targets model `cfg(test)` as `false` (Audit 116 P1-6).
+///
+/// Only the last crate-layout marker (`src`/`tests`/`examples`/`benches`) is
+/// inspected, so an absolute ancestor directory such as `/tmp/tests/...`
+/// never classifies a file. A marker nested inside `src/` is a source module.
+fn path_is_example_or_bench(path: &str) -> bool {
     let normalized = path.replace('\\', "/");
     let components: Vec<&str> = normalized
         .split('/')
-        .filter(|component| !component.is_empty() && *component != ".")
+        .filter(|component| !component.is_empty() && *component != "." && *component != "..")
         .collect();
-    if let Some(src_index) = components.iter().rposition(|component| *component == "src") {
-        let first_after_src = components.get(src_index + 1).copied().unwrap_or("");
-        if matches!(first_after_src, "tests" | "examples" | "benches") {
-            return false;
-        }
-    }
-    components
+    let Some(marker_idx) = components
         .iter()
-        .any(|component| matches!(*component, "tests" | "examples" | "benches"))
+        .rposition(|component| matches!(*component, "src" | "tests" | "examples" | "benches"))
+    else {
+        return false;
+    };
+    let marker = components[marker_idx];
+    if marker == "src" || (marker_idx > 0 && components[marker_idx - 1] == "src") {
+        return false;
+    }
+    matches!(marker, "examples" | "benches")
 }
 
 /// True when a condition expression is a provably false constant (`false`,
@@ -2393,7 +2401,7 @@ fn live_else() {
     }
 
     #[test]
-    fn p1_8_integration_target_models_cfg_test_as_false() {
+    fn p1_6_integration_target_models_cfg_test_as_true_examples_as_false() {
         let src = r"
 #[test]
 fn only_cfg_test() {
@@ -2401,58 +2409,99 @@ fn only_cfg_test() {
     assert_eq!(compute(), 1);
 }
 #[test]
+fn cfg_test_tautology() {
+    #[cfg(test)]
+    assert!(true);
+}
+#[test]
 fn not_test_tautology() {
     #[cfg(not(test))]
     assert!(true);
 }
 ";
-        for path in [
-            "tests/audit101.rs",
-            "examples/audit101.rs",
-            "benches/audit101.rs",
-        ] {
+        // Integration tests (`tests/*.rs`) and unit tests compile under
+        // `rustc --test`, which always sets `cfg(test)`.
+        for path in [UNIT_PATH, "tests/audit101.rs", "tests/it.rs"] {
+            let diags = audit_rust_tests(path, src);
+            assert!(
+                !diags.iter().any(|d| {
+                    d.kind == CheckKind::NoAssertions && d.message.contains("only_cfg_test")
+                }),
+                "{path}: cfg(test) is active in test targets, so its assert counts: {diags:?}"
+            );
+            assert!(
+                diags.iter().any(|d| {
+                    d.kind == CheckKind::TautologicalAssertion
+                        && d.message.contains("cfg_test_tautology")
+                }),
+                "{path}: live #[cfg(test)] assert!(true) must be tautological: {diags:?}"
+            );
+            assert!(
+                diags.iter().any(|d| {
+                    d.kind == CheckKind::NoAssertions && d.message.contains("not_test_tautology")
+                }),
+                "{path}: cfg(not(test)) is inactive in test targets: {diags:?}"
+            );
+            assert!(
+                !diags.iter().any(|d| {
+                    d.kind == CheckKind::TautologicalAssertion
+                        && d.message.contains("not_test_tautology")
+                }),
+                "{path}: dead cfg(not(test)) assert must not be tautology-audited: {diags:?}"
+            );
+        }
+
+        // Example/bench targets are modeled with cfg(test) off.
+        for path in ["examples/audit101.rs", "benches/audit101.rs"] {
             let diags = audit_rust_tests(path, src);
             assert!(
                 diags.iter().any(|d| {
                     d.kind == CheckKind::NoAssertions && d.message.contains("only_cfg_test")
                 }),
-                "{path}: cfg(test) is false in integration targets, so its assert is dead: {diags:?}"
+                "{path}: cfg(test) is inactive in example/bench targets: {diags:?}"
             );
             assert!(
                 diags.iter().any(|d| {
                     d.kind == CheckKind::TautologicalAssertion
                         && d.message.contains("not_test_tautology")
                 }),
-                "{path}: cfg(not(test)) is active in integration targets: {diags:?}"
+                "{path}: cfg(not(test)) is active in example/bench targets: {diags:?}"
             );
             assert!(
                 !diags.iter().any(|d| {
                     d.kind == CheckKind::TautologicalAssertion
                         && d.message.contains("only_cfg_test")
                 }),
-                "{path}: dead cfg(test) assert must not be credited: {diags:?}"
+                "{path}: dead cfg(test) assert must not be tautology-audited: {diags:?}"
             );
         }
+    }
 
-        let unit_diags = audit_rust_tests(UNIT_PATH, src);
-        assert!(
-            !unit_diags.iter().any(|d| {
-                d.kind == CheckKind::NoAssertions && d.message.contains("only_cfg_test")
-            }),
-            "unit target has cfg(test) active: {unit_diags:?}"
-        );
-        assert!(
-            unit_diags.iter().any(|d| {
-                d.kind == CheckKind::NoAssertions && d.message.contains("not_test_tautology")
-            }),
-            "unit target has cfg(not(test)) inactive: {unit_diags:?}"
-        );
-        assert!(
-            !unit_diags
-                .iter()
-                .any(|d| d.kind == CheckKind::TautologicalAssertion),
-            "unit target must not tautology-audit dead cfg(not(test)) assert: {unit_diags:?}"
-        );
+    #[test]
+    fn p1_6_ancestor_tests_component_in_absolute_path_is_not_integration() {
+        // A unit target under an absolute path that happens to contain an
+        // ancestor `tests` component must still model cfg(test) as active.
+        for path in [
+            "/tmp/tests/workspace/crates/demo/src/lib.rs",
+            "/tmp/tests/workspace/crates/demo/src/tests/helpers.rs",
+        ] {
+            let diags = audit_rust_tests(
+                path,
+                r"
+#[test]
+fn only_cfg_test() {
+    #[cfg(test)]
+    assert_eq!(compute(), 1);
+}
+",
+            );
+            assert!(
+                !diags.iter().any(|d| {
+                    d.kind == CheckKind::NoAssertions && d.message.contains("only_cfg_test")
+                }),
+                "{path}: ancestor /tmp/tests must not flip cfg(test) off: {diags:?}"
+            );
+        }
     }
 
     #[test]

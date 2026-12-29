@@ -244,23 +244,56 @@ fn apply_sandbox_wrapper_classification(result: &mut StageExecResult, token: &st
     result.host_fault = true;
 }
 
-/// Parse the fd-guard trampoline exec-failure sentinel
-/// (`SPAWN_TRAMPOLINE_EXEC_ERR=<errno>`) from captured stderr and return
-/// `(stderr_without_sentinel_line, Some(errno))`. Audit 101 P1-10.
-fn parse_and_strip_trampoline_exec_err(stderr: &str) -> (String, Option<i32>) {
+/// Authenticated fd-guard trampoline failure class (Audit 116 P1-7/P2-4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrampolineFailure {
+    /// `SPAWN_TRAMPOLINE_EXEC_ERR=<token>:<errno>` on exit 127 with errno > 0.
+    ExecErrno(i32),
+    /// `SPAWN_TRAMPOLINE_FD_ERR=<token>:no_fd_source` on exit 126.
+    FdPrepare,
+}
+
+/// Parse the authenticated fd-guard trampoline sentinels from captured stderr.
+/// Audit 116 P1-7/P2-4: a sentinel is recognized ONLY for a matching
+/// per-launch token, the exact exit code that pairs with it (`127` for an
+/// `EXEC_ERR` with `errno > 0`, `126` for `FD_ERR`), and only the matching
+/// line is stripped; unmatched guest stderr is returned byte-for-byte.
+fn parse_and_strip_trampoline_sentinel(
+    stderr: &str,
+    token: &str,
+    exit_code: i32,
+) -> (String, Option<TrampolineFailure>) {
+    if exit_code != 127 && exit_code != 126 {
+        return (stderr.to_string(), None);
+    }
+    let exec_prefix = format!("SPAWN_TRAMPOLINE_EXEC_ERR={token}:");
+    let fd_needle = format!("SPAWN_TRAMPOLINE_FD_ERR={token}:no_fd_source");
     let mut filtered = String::with_capacity(stderr.len());
-    let mut errno = None;
+    let mut failure = None;
+    let mut stripped_any = false;
     for segment in stderr.split_inclusive('\n') {
         let line = segment.trim_end_matches(['\n', '\r']);
-        if let Some(value) = line.strip_prefix("SPAWN_TRAMPOLINE_EXEC_ERR=")
+        if exit_code == 127
+            && let Some(value) = line.strip_prefix(&exec_prefix)
             && let Ok(parsed) = value.trim().parse::<i32>()
+            && parsed > 0
         {
-            errno = Some(parsed);
+            failure.get_or_insert(TrampolineFailure::ExecErrno(parsed));
+            stripped_any = true;
+            continue;
+        }
+        if exit_code == 126 && line == fd_needle {
+            failure.get_or_insert(TrampolineFailure::FdPrepare);
+            stripped_any = true;
             continue;
         }
         filtered.push_str(segment);
     }
-    (filtered, errno)
+    if stripped_any {
+        (filtered, failure)
+    } else {
+        (stderr.to_string(), None)
+    }
 }
 
 /// Errors raised while loading or reloading the plugin registry.
@@ -1939,12 +1972,14 @@ impl SubprocessStageExecutor {
             env_map.insert(key.clone(), OsString::from(value));
         }
         let argv_tail: Vec<OsString> = request.argv[1..].iter().map(OsString::from).collect();
-        let mut command = spawn_sandbox::build_fd_guarded_command(
+        let guarded = spawn_sandbox::build_fd_guarded_command(
             Path::new(&request.argv[0]),
             &argv_tail,
             &env_map,
         )
         .map_err(|err| StageExecError::Spawn(err.to_string()))?;
+        let trampoline_token = guarded.trampoline_token().map(str::to_owned);
+        let mut command = guarded.into_command();
         command.current_dir(&request.work_dir);
         command.stdin(Stdio::null());
         command.stdout(Stdio::piped());
@@ -1962,19 +1997,30 @@ impl SubprocessStageExecutor {
             .map_err(|err| StageExecError::Spawn(err.to_string()))?;
         let mut result =
             self.capture_child(child, Duration::from_secs(request.timeout_s.max(1)))?;
-        // Audit 101 P1-10: an fd-guard trampoline exec failure (e.g. an
-        // unresolved/empty target program) exits 127 with the sentinel errno
-        // line. Map it to a host Spawn error and strip the sentinel from any
-        // stderr carried in the message rather than reporting it as a guest
-        // exit 127.
-        let (stripped_stderr, trampoline_errno) =
-            parse_and_strip_trampoline_exec_err(&result.stderr);
-        if let Some(errno) = trampoline_errno {
-            result.stderr = stripped_stderr;
-            return Err(StageExecError::Spawn(format!(
-                "fd-guard trampoline failed to exec stage program (errno {errno}): {}",
-                result.stderr.trim()
-            )));
+        // Audit 101 P1-10 + Audit 116 P1-7/P2-4: an fd-guard trampoline
+        // exec/FD failure exits 127/126 with a token-authenticated sentinel.
+        // Map it to a host Spawn error ONLY when the trampoline was actually
+        // used, the token matches, and the exit code pairs with the sentinel;
+        // unmatched guest stderr is never stripped or reclassified.
+        if let Some(token) = trampoline_token.as_deref()
+            && (result.exit_code == 127 || result.exit_code == 126)
+        {
+            let (stripped_stderr, failure) =
+                parse_and_strip_trampoline_sentinel(&result.stderr, token, result.exit_code);
+            if let Some(failure) = failure {
+                result.stderr = stripped_stderr;
+                let message = match failure {
+                    TrampolineFailure::ExecErrno(errno) => format!(
+                        "fd-guard trampoline failed to exec stage program (errno {errno}): {}",
+                        result.stderr.trim()
+                    ),
+                    TrampolineFailure::FdPrepare => format!(
+                        "fd-guard trampoline failed to prepare descriptors: {}",
+                        result.stderr.trim()
+                    ),
+                };
+                return Err(StageExecError::Spawn(message));
+            }
         }
         // Round 4 Fix 4: in direct (`sandbox: none`) mode there is no bind
         // protecting the snapshot inode, so re-verify `(dev,ino)` + SHA-256
@@ -3429,16 +3475,70 @@ mod audit101_plugin_tests {
 
     #[test]
     fn p1_10_trampoline_sentinel_is_parsed_and_stripped() {
-        let (stripped, errno) =
-            parse_and_strip_trampoline_exec_err("before\nSPAWN_TRAMPOLINE_EXEC_ERR=2\nafter\n");
-        assert_eq!(errno, Some(2));
+        let (stripped, failure) = parse_and_strip_trampoline_sentinel(
+            "before\nSPAWN_TRAMPOLINE_EXEC_ERR=tok:2\nafter\n",
+            "tok",
+            127,
+        );
+        assert_eq!(failure, Some(TrampolineFailure::ExecErrno(2)));
         assert!(!stripped.contains("SPAWN_TRAMPOLINE_EXEC_ERR"));
         assert!(stripped.contains("before"));
         assert!(stripped.contains("after"));
         assert_eq!(
-            parse_and_strip_trampoline_exec_err("plain stderr\n"),
+            parse_and_strip_trampoline_sentinel("plain stderr\n", "tok", 127),
             ("plain stderr\n".to_string(), None)
         );
+    }
+
+    #[test]
+    fn p1_7_forged_and_wrong_exit_sentinels_are_never_stripped() {
+        let forged = "plain\nSPAWN_TRAMPOLINE_EXEC_ERR=2\nafter\n";
+        for (exit_code, token) in [(0, "tok"), (127, "tok"), (127, "other")] {
+            let (stripped, failure) = parse_and_strip_trampoline_sentinel(forged, token, exit_code);
+            assert_eq!(failure, None, "forged sentinel must not authenticate");
+            assert_eq!(stripped, forged, "unmatched stderr must not be stripped");
+        }
+        let fd_err = "SPAWN_TRAMPOLINE_FD_ERR=tok:no_fd_source\n";
+        let (stripped, failure) = parse_and_strip_trampoline_sentinel(fd_err, "tok", 126);
+        assert_eq!(failure, Some(TrampolineFailure::FdPrepare));
+        assert_eq!(stripped, "");
+        let (stripped, failure) = parse_and_strip_trampoline_sentinel(fd_err, "tok", 127);
+        assert_eq!(failure, None);
+        assert_eq!(stripped, fd_err);
+    }
+
+    #[test]
+    fn p1_7_forged_guest_sentinel_exit_zero_is_not_spawn_error_or_stripped() {
+        // Force the fd-guard trampoline so the authenticated path is active.
+        let file = fs::File::open("/etc/hostname").expect("open fixture file");
+        let inherited = rustix::io::dup(&file).expect("dup inherited fd");
+        assert!(inherited.as_raw_fd() > 2);
+        let dir = std::env::temp_dir();
+        let executor = SubprocessStageExecutor::new(PathBuf::from("bwrap"), dir.clone());
+        for (exit, script) in [
+            (0, "printf 'SPAWN_TRAMPOLINE_EXEC_ERR=2\\n' >&2; exit 0"),
+            (127, "printf 'SPAWN_TRAMPOLINE_EXEC_ERR=2\\n' >&2; exit 127"),
+        ] {
+            let request = StageExecRequest {
+                argv: vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()],
+                work_dir: dir.clone(),
+                env: BTreeMap::new(),
+                timeout_s: 5,
+                sandbox: SandboxLevel::None,
+                ro_binds: Vec::new(),
+                pre_spawn_verify: None,
+            };
+            let result = executor
+                .execute(&request)
+                .expect("forged guest sentinel must not become StageExecError::Spawn");
+            assert_eq!(result.exit_code, exit);
+            assert!(
+                result.stderr.contains("SPAWN_TRAMPOLINE_EXEC_ERR=2"),
+                "unmatched guest stderr must not be stripped: {:?}",
+                result.stderr
+            );
+        }
+        drop(inherited);
     }
 
     #[test]
