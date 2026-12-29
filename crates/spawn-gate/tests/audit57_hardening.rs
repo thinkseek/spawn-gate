@@ -30,7 +30,8 @@ impl Repo {
         let repo = root.join("repo");
         fs::create_dir_all(&repo).expect("create repo");
         let fx = Self { root, repo };
-        fx.git(&["init", "-q", "-b", "main"]);
+        fx.git(&["init", "-q"]);
+        fx.git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
         fx.git(&["config", "user.email", "gate-test@example.com"]);
         fx.git(&["config", "user.name", "Gate Test"]);
         fx

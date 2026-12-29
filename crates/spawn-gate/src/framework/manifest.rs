@@ -407,19 +407,6 @@ pub fn parse_manifest_policy_snapshot(
     })
 }
 
-/// List the stage ids declared with `paired_ab` in the full manifest,
-/// regardless of profile/`--only` selection. Used to fail closed when a
-/// paired benchmark stage is excluded from the compiled IR.
-pub fn parse_manifest_paired_stage_ids(toml_text: &str) -> Result<Vec<String>, ManifestError> {
-    let manifest = parse_manifest_dto(toml_text)?;
-    Ok(manifest
-        .stage
-        .iter()
-        .filter(|stage| stage.paired_ab.is_some())
-        .map(|stage| stage.id.clone())
-        .collect())
-}
-
 /// Enforce base-anchored stage contracts between a base manifest and the
 /// candidate manifest.
 ///

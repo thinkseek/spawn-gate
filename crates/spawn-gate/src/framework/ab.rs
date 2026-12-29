@@ -14,13 +14,14 @@
 //! ecosystem. Speedups are carried as integer basis points where `10_000 bps
 //! == 1.0x` (so `1.05x == 10_500 bps`).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, Once, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -693,13 +694,6 @@ impl AbViolation {
 
 /// Hardened git configuration prepended to every git invocation so an
 /// untrusted repository `.git/config` or `.git/hooks/post-checkout` can never
-/// execute candidate-controlled commands during verify/diff/worktree setup.
-/// `core.fsmonitor=false` disables the fsmonitor hook, `core.hooksPath=/dev/null`
-/// disables hooks (including `post-checkout` fired by `git worktree add`),
-/// `core.sshCommand=false` neutralizes any configured ssh command,
-/// `core.pager=cat` disables pagers, and `core.attributesFile=/dev/null`
-/// Hardened git configuration prepended to every git invocation so an
-/// untrusted repository `.git/config` or `.git/hooks/post-checkout` can never
 /// execute candidate-controlled commands or spoof worktree diffs during
 /// verify/diff/worktree setup.
 /// - `core.fsmonitor=false`: disables fsmonitor hooks;
@@ -707,11 +701,14 @@ impl AbViolation {
 /// - `core.sshCommand=false`: neutralizes configured ssh commands;
 /// - `core.pager=cat`: disables pagers;
 /// - `core.attributesFile=/dev/null`: disables global attributes files;
-/// - `protocol.allow=never`: blocks partial-clone / remote lazy fetches;
+/// - `protocol.allow=never` plus explicit per-protocol overrides
+///   (`file`/`ext`/`ssh`/`http`/`https`/`git`): blocks partial-clone / remote
+///   lazy fetches even when repo config sets `protocol.<name>.allow=always` or
+///   when running on Git `< 2.32` without `GIT_NO_LAZY_FETCH`;
 /// - `core.trustctime=true`, `core.checkStat=default`, `core.ignoreStat=false`:
 ///   prevents stat-cache loosening;
 /// - `core.ignoreCase=false`: prevents case-folding from hiding files.
-const GIT_HARDENING_CONFIG_ARGS: [&str; 20] = [
+const GIT_HARDENING_CONFIG_ARGS: [&str; 32] = [
     "-c",
     "core.fsmonitor=false",
     "-c",
@@ -725,6 +722,18 @@ const GIT_HARDENING_CONFIG_ARGS: [&str; 20] = [
     "-c",
     "protocol.allow=never",
     "-c",
+    "protocol.file.allow=never",
+    "-c",
+    "protocol.ext.allow=never",
+    "-c",
+    "protocol.ssh.allow=never",
+    "-c",
+    "protocol.http.allow=never",
+    "-c",
+    "protocol.https.allow=never",
+    "-c",
+    "protocol.git.allow=never",
+    "-c",
     "core.trustctime=true",
     "-c",
     "core.checkStat=default",
@@ -733,6 +742,294 @@ const GIT_HARDENING_CONFIG_ARGS: [&str; 20] = [
     "-c",
     "core.ignoreCase=false",
 ];
+
+/// Protocols already hardcoded to `never` in [`GIT_HARDENING_CONFIG_ARGS`].
+const HARDCODED_BLOCKED_PROTOCOLS: [&[u8]; 6] =
+    [b"file", b"ext", b"ssh", b"http", b"https", b"git"];
+
+/// Prefixes for spawn-gate temporary directories eligible for dead-PID reaping.
+const STALE_TEMP_DIR_PREFIXES: [&str; 3] = [
+    "spawn-gate-index-",
+    "spawn-gate-ignore-",
+    "spawn-gate-home-",
+];
+
+/// Parse a `git --version` stdout line (e.g. `git version 2.20.1`) into
+/// `(major, minor)`.
+fn parse_git_version(stdout: &str) -> Option<(u32, u32)> {
+    let token = stdout
+        .split_whitespace()
+        .find(|part| part.bytes().next().is_some_and(|b| b.is_ascii_digit()))?;
+    let mut parts = token.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor_raw = parts.next()?;
+    let minor_digits: String = minor_raw.chars().take_while(char::is_ascii_digit).collect();
+    let minor = minor_digits.parse::<u32>().ok()?;
+    Some((major, minor))
+}
+
+const fn git_supports_config_count(version: (u32, u32)) -> bool {
+    version.0 > 2 || (version.0 == 2 && version.1 >= 31)
+}
+
+const fn git_supports_no_lazy_fetch(version: (u32, u32)) -> bool {
+    version.0 > 2 || (version.0 == 2 && version.1 >= 32)
+}
+
+const fn git_supports_attr_source(version: (u32, u32)) -> bool {
+    version.0 > 2 || (version.0 == 2 && version.1 >= 42)
+}
+
+/// Probe and cache `(major, minor)` for a resolved `git` executable path.
+fn probe_git_version(git_bin: &Path) -> Result<(u32, u32), String> {
+    static VERSION_CACHE: OnceLock<Mutex<HashMap<PathBuf, (u32, u32)>>> = OnceLock::new();
+    let key = fs::canonicalize(git_bin).unwrap_or_else(|_| git_bin.to_path_buf());
+    let cache = VERSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&ver) = guard.get(&key)
+    {
+        return Ok(ver);
+    }
+    let out = Command::new(git_bin)
+        .arg("--version")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .map_err(|err| format!("failed to probe git version `{}`: {err}", git_bin.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git --version failed for `{}`: {}",
+            git_bin.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let version = parse_git_version(&stdout).ok_or_else(|| {
+        format!(
+            "could not parse git version from `{}` output: `{}`",
+            git_bin.display(),
+            stdout.trim()
+        )
+    })?;
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, version);
+    }
+    Ok(version)
+}
+
+/// Check whether `candidate` is an executable regular file (following symlinks
+/// on the binary path itself, e.g. `/bin/git -> /usr/bin/git`).
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Resolve a trusted absolute `git` binary outside `workspace`, rejecting any
+/// relative `PATH` entries and any candidate whose canonical path lies inside
+/// `workspace`. Also returns a sanitized `PATH` containing only trusted
+/// absolute non-workspace directories so git sub-helpers cannot be hijacked.
+fn resolve_trusted_git_binary_with_path(
+    workspace: &Path,
+    path_env: Option<&OsStr>,
+) -> Result<(PathBuf, OsString), String> {
+    let ws_canon = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(raw_path) = path_env {
+        for dir in std::env::split_paths(raw_path) {
+            if !dir.is_absolute() || dir.as_os_str().is_empty() {
+                continue;
+            }
+            if dir.starts_with(workspace) || dir.starts_with(&ws_canon) {
+                continue;
+            }
+            if let Ok(dir_canon) = fs::canonicalize(&dir)
+                && dir_canon.starts_with(&ws_canon)
+            {
+                continue;
+            }
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+    }
+    for fallback in ["/usr/local/bin", "/usr/bin", "/bin"] {
+        let fb = PathBuf::from(fallback);
+        if !dirs.contains(&fb) {
+            dirs.push(fb);
+        }
+    }
+
+    let sanitized_path = std::env::join_paths(&dirs)
+        .unwrap_or_else(|_| OsString::from("/usr/local/bin:/usr/bin:/bin"));
+
+    for dir in &dirs {
+        let candidate = dir.join("git");
+        if !is_executable_file(&candidate) {
+            continue;
+        }
+        let Ok(canon) = fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if canon.starts_with(&ws_canon) || candidate.starts_with(workspace) {
+            continue;
+        }
+        return Ok((candidate, sanitized_path));
+    }
+    Err(format!(
+        "refusing to run git: could not locate a trusted git executable outside `{}`",
+        workspace.display()
+    ))
+}
+
+/// Whether the resolved trusted `git` binary for `workspace` supports
+/// `GIT_ATTR_SOURCE` (Git `>= 2.42`).
+pub(crate) fn git_supports_attr_source_in(workspace: &Path) -> Result<bool, String> {
+    let (git_bin, _) =
+        resolve_trusted_git_binary_with_path(workspace, std::env::var_os("PATH").as_deref())?;
+    let ver = probe_git_version(&git_bin)?;
+    Ok(git_supports_attr_source(ver))
+}
+
+/// Reap stale `spawn-gate-{index,ignore,home}-<pid>-*` directories in `tmp_dir`
+/// whose owning PID is no longer alive (same UID, best-effort, never following
+/// symlinks).
+fn reap_stale_temp_dirs_in(tmp_dir: &Path) {
+    let Ok(entries) = fs::read_dir(tmp_dir) else {
+        return;
+    };
+    let current_pid = std::process::id();
+    #[cfg(unix)]
+    let owner_uid = rustix::process::getuid().as_raw();
+
+    for entry in entries.flatten() {
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        let Some(rest) = STALE_TEMP_DIR_PREFIXES
+            .iter()
+            .find_map(|prefix| name.strip_prefix(prefix))
+        else {
+            continue;
+        };
+        let Some(pid_str) = rest.split('-').next() else {
+            continue;
+        };
+        let Ok(pid_u32) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid_u32 == 0 || pid_u32 == current_pid {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.uid() != owner_uid {
+                continue;
+            }
+            let Ok(raw_pid) = i32::try_from(pid_u32) else {
+                continue;
+            };
+            let Some(pid) = rustix::process::Pid::from_raw(raw_pid) else {
+                continue;
+            };
+            if matches!(
+                rustix::process::test_kill_process(pid),
+                Err(rustix::io::Errno::SRCH)
+            ) {
+                let _ = fs::remove_dir_all(&path);
+            }
+        }
+    }
+}
+
+/// Run best-effort dead-PID temp dir reaping once per process.
+fn reap_stale_temp_dirs_once() {
+    static REAP_ONCE: Once = Once::new();
+    REAP_ONCE.call_once(|| {
+        reap_stale_temp_dirs_in(&std::env::temp_dir());
+    });
+}
+
+/// Create a private `0700` directory under `std::env::temp_dir()` with the
+/// given `prefix` and monotonic counter.
+fn create_private_temp_dir(prefix: &str, counter: &AtomicU64) -> Result<PathBuf, String> {
+    reap_stale_temp_dirs_once();
+    for attempt in 0..64 {
+        let seq = counter.fetch_add(1, Ordering::Relaxed);
+        let candidate =
+            std::env::temp_dir().join(format!("{prefix}-{}-{seq}-{attempt}", std::process::id()));
+        #[cfg(unix)]
+        let res = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder.create(&candidate)
+        };
+        #[cfg(not(unix))]
+        let res = fs::create_dir(&candidate);
+        match res {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(format!("create temp dir `{prefix}`: {err}")),
+        }
+    }
+    Err(format!("could not allocate a unique temp dir `{prefix}`"))
+}
+
+/// Return a process-scoped private empty `0700` directory used as `HOME` and
+/// `XDG_CONFIG_HOME` for every git invocation so older Git versions (such as
+/// Git 2.20.1, which ignore `GIT_CONFIG_GLOBAL`) cannot read `$HOME/.gitconfig`
+/// or `$XDG_CONFIG_HOME/git/{config,attributes,ignore}`.
+fn isolated_git_home_dir() -> Result<PathBuf, String> {
+    static HOME_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+    static HOME_SEQ: AtomicU64 = AtomicU64::new(0);
+    let tmp_root = std::env::temp_dir();
+    let slot = HOME_DIR.get_or_init(|| Mutex::new(None));
+    let mut guard = slot
+        .lock()
+        .map_err(|_| "isolated git home mutex poisoned".to_string())?;
+    if let Some(existing) = guard.as_ref()
+        && existing.parent() == Some(tmp_root.as_path())
+        && let Ok(meta) = fs::symlink_metadata(existing)
+        && meta.file_type().is_dir()
+    {
+        #[cfg(unix)]
+        let ok_owner = {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            meta.uid() == rustix::process::getuid().as_raw()
+                && (meta.permissions().mode() & 0o777) == 0o700
+        };
+        #[cfg(not(unix))]
+        let ok_owner = true;
+        if ok_owner {
+            return Ok(existing.clone());
+        }
+    }
+    let created = create_private_temp_dir("spawn-gate-home", &HOME_SEQ)?;
+    *guard = Some(created.clone());
+    Ok(created)
+}
 
 /// Locate the git subcommand within `args`, skipping global option/value
 /// pairs (callers may prefix `-c key=value` options before the subcommand).
@@ -778,12 +1075,342 @@ fn nearest_git_marker(workspace: &Path) -> Result<Option<PathBuf>, String> {
     Ok(None)
 }
 
-/// Validate that if the nearest `.git` entry for `workspace` is a regular file
-/// (`gitdir: <target>`), `<resolved_gitdir>/gitdir` exists as a regular file
-/// and canonically points back to `<dir>/.git`. Legitimate linked worktrees
-/// satisfy this bidirectional link, whereas foreign or unlinked `.git` files
-/// (and symlinked `.git` entries) are rejected fail-closed.
-#[allow(clippy::too_many_lines)]
+/// True when a gitattributes file contains at least one non-empty,
+/// non-comment rule line.
+fn has_active_gitattributes_rules(bytes: &[u8]) -> bool {
+    for raw_line in bytes.split(|&b| b == b'\n') {
+        let trimmed = raw_line.trim_ascii();
+        if !trimmed.is_empty() && !trimmed.starts_with(b"#") {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when a gitattributes file contains any rule or `[attr]` macro setting
+/// content-transform attributes (`ident`, `working-tree-encoding`, `filter`)
+/// that could hide working-tree modifications from `git diff` (especially on
+/// Git `< 2.42` where `GIT_ATTR_SOURCE` is ignored).
+fn gitattributes_has_transform_rules(bytes: &[u8]) -> bool {
+    for raw_line in bytes.split(|&b| b == b'\n') {
+        let trimmed = raw_line.trim_ascii();
+        if trimmed.is_empty() || trimmed.starts_with(b"#") {
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(trimmed) else {
+            // Unparseable non-UTF-8 gitattributes line fails closed.
+            return true;
+        };
+        let mut tokens = line.split_whitespace();
+        let Some(first) = tokens.next() else {
+            continue;
+        };
+        if first.starts_with("[attr]") {
+            return true;
+        }
+        for tok in tokens {
+            if tok == "ident"
+                || tok.starts_with("ident=")
+                || tok == "working-tree-encoding"
+                || tok.starts_with("working-tree-encoding=")
+                || tok == "filter"
+                || tok.starts_with("filter=")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Reject any candidate-added or candidate-modified `.gitattributes` file in
+/// `workspace` (relative to `merge_base`) that introduces `ident`,
+/// `working-tree-encoding`, `filter`, or `[attr]` macro rules.
+pub(crate) fn reject_hazardous_candidate_gitattributes(
+    workspace: &Path,
+    merge_base: &str,
+) -> Result<(), String> {
+    let mut attr_paths: BTreeSet<String> = BTreeSet::new();
+    for args in [&["ls-files", "-z"][..], &["ls-files", "--others", "-z"][..]] {
+        let out = git_raw_output(workspace, args)?;
+        if !out.status.success() {
+            return Err(format!(
+                "git {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        for record in out.stdout.split(|&b| b == 0) {
+            if record.is_empty() {
+                continue;
+            }
+            let rel = decode_git_utf8_path(record, "git ls-files")?;
+            if rel.rsplit('/').next() == Some(".gitattributes") {
+                attr_paths.insert(rel);
+            }
+        }
+    }
+    for rel in attr_paths {
+        let label = format!("worktree gitattributes `{rel}`");
+        let worktree_bytes = match scan_path_safely(&workspace.join(&rel), &label)? {
+            ScannedEntry::Regular(bytes) => bytes,
+            ScannedEntry::Symlink(_) => {
+                return Err(format!(
+                    "refusing to diff: `{rel}` is a symlinked .gitattributes file"
+                ));
+            }
+            ScannedEntry::Skipped | ScannedEntry::Missing => continue,
+        };
+        let base_bytes = read_base_blob(workspace, merge_base, &rel)?;
+        if base_bytes.as_deref() == Some(worktree_bytes.as_slice()) {
+            continue;
+        }
+        if gitattributes_has_transform_rules(&worktree_bytes) {
+            return Err(format!(
+                "refusing to diff: candidate-modified `{rel}` defines active transform \
+                 attributes (ident/working-tree-encoding/filter/macro)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate critical internal entries inside a `.git` directory, linked
+/// worktree `gitdir`, or `commondir`: none of the security-critical entries
+/// may be symlinks, and `info/attributes` (if present) must contain no active
+/// non-comment rules.
+fn validate_gitdir_internal_entries(gitdir: &Path) -> Result<(), String> {
+    const CRITICAL_ENTRIES: [&str; 8] = [
+        "worktrees",
+        "commondir",
+        "info",
+        "objects",
+        "refs",
+        "HEAD",
+        "config",
+        "index",
+    ];
+    for entry_name in CRITICAL_ENTRIES {
+        let entry = gitdir.join(entry_name);
+        match fs::symlink_metadata(&entry) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "refusing to run git: internal git entry `{}` is a symlink",
+                    entry.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "refusing to run git: failed to inspect `{}`: {err}",
+                    entry.display()
+                ));
+            }
+        }
+    }
+    let attrs_path = gitdir.join("info").join("attributes");
+    match fs::symlink_metadata(&attrs_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!(
+            "refusing to run git: failed to inspect `{}`: {err}",
+            attrs_path.display()
+        )),
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "refusing to run git: internal git entry `{}` is a symlink",
+            attrs_path.display()
+        )),
+        Ok(_) => {
+            let bytes = crate::static_checks::read_protocol_file_bounded(
+                &attrs_path,
+                "git info/attributes",
+            )?;
+            if has_active_gitattributes_rules(&bytes) {
+                return Err(format!(
+                    "refusing to run git: `{}` contains active gitattributes rules \
+                     (repository info/attributes must be absent or comments-only)",
+                    attrs_path.display()
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Validate a linked worktree `.git` file (`gitdir: <target>`), ensuring the
+/// resolved `gitdir` and optional `commondir` both lie strictly outside the
+/// candidate workspace, the back-pointer canonically points back to `dot_git`,
+/// and neither `gitdir` nor `commondir` contains symlinked critical entries or
+/// active `info/attributes` rules.
+fn validate_linked_worktree_gitdir(dir: &Path, abs: &Path, dot_git: &Path) -> Result<(), String> {
+    let canonical_repo_root = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let content = crate::static_checks::read_protocol_utf8_bounded(dot_git, ".git file")?;
+    let first_line = content.lines().next().unwrap_or("");
+    let Some(raw_target) = first_line.strip_prefix("gitdir:") else {
+        return Err(format!(
+            "refusing to run git: `{}` is missing required `gitdir:` directive",
+            dot_git.display()
+        ));
+    };
+    let target_str = raw_target.trim();
+    if target_str.is_empty() {
+        return Err(format!(
+            "refusing to run git: `{}` has empty `gitdir:` target",
+            dot_git.display()
+        ));
+    }
+    let target_path = Path::new(target_str);
+    let unresolved_gitdir = if target_path.is_absolute() {
+        target_path.to_path_buf()
+    } else {
+        dir.join(target_path)
+    };
+    let resolved_gitdir = fs::canonicalize(&unresolved_gitdir).map_err(|err| {
+        format!(
+            "refusing to run git: `{}` gitdir target `{}` cannot be resolved: {err}",
+            dot_git.display(),
+            unresolved_gitdir.display()
+        )
+    })?;
+    if !resolved_gitdir.is_dir() {
+        return Err(format!(
+            "refusing to run git: `{}` gitdir target `{}` is not a directory",
+            dot_git.display(),
+            resolved_gitdir.display()
+        ));
+    }
+    if resolved_gitdir.starts_with(&canonical_repo_root) || resolved_gitdir.starts_with(abs) {
+        return Err(format!(
+            "refusing to run git: `{}` points to in-workspace gitdir `{}` \
+             (forged in-workspace gitdir rejected)",
+            dot_git.display(),
+            resolved_gitdir.display()
+        ));
+    }
+    let backpointer_file = resolved_gitdir.join("gitdir");
+    let backpointer_text = crate::static_checks::read_protocol_utf8_bounded(
+        &backpointer_file,
+        "linked worktree gitdir back-pointer",
+    )
+    .map_err(|err| {
+        format!(
+            "refusing to run git: `{}` points to foreign or unlinked gitdir `{}` \
+             (missing or unreadable back-pointer `{}`: {err})",
+            dot_git.display(),
+            resolved_gitdir.display(),
+            backpointer_file.display()
+        )
+    })?;
+    let back_str = backpointer_text.lines().next().unwrap_or("").trim();
+    if back_str.is_empty() {
+        return Err(format!(
+            "refusing to run git: linked worktree back-pointer `{}` is empty",
+            backpointer_file.display()
+        ));
+    }
+    let back_path = Path::new(back_str);
+    let unresolved_back = if back_path.is_absolute() {
+        back_path.to_path_buf()
+    } else {
+        resolved_gitdir.join(back_path)
+    };
+    let canonical_back = fs::canonicalize(&unresolved_back).map_err(|err| {
+        format!(
+            "refusing to run git: back-pointer `{}` target `{}` cannot be resolved: {err}",
+            backpointer_file.display(),
+            unresolved_back.display()
+        )
+    })?;
+    let canonical_dot_git = fs::canonicalize(dot_git).map_err(|err| {
+        format!(
+            "refusing to run git: cannot canonicalize `{}`: {err}",
+            dot_git.display()
+        )
+    })?;
+    if canonical_back != canonical_dot_git {
+        return Err(format!(
+            "refusing to run git: `{}` points to foreign gitdir `{}` whose back-pointer \
+             resolves to `{}` instead of `{}`",
+            dot_git.display(),
+            resolved_gitdir.display(),
+            canonical_back.display(),
+            canonical_dot_git.display()
+        ));
+    }
+    validate_gitdir_internal_entries(&resolved_gitdir)?;
+    validate_linked_worktree_commondir(&resolved_gitdir, &canonical_repo_root, abs)
+}
+
+/// Validate the optional `commondir` file inside a linked worktree gitdir:
+/// it must be a regular non-symlink file resolving to a directory outside the
+/// candidate workspace with no symlinked internal entries or active
+/// `info/attributes`.
+fn validate_linked_worktree_commondir(
+    resolved_gitdir: &Path,
+    canonical_repo_root: &Path,
+    abs: &Path,
+) -> Result<(), String> {
+    let commondir_file = resolved_gitdir.join("commondir");
+    match fs::symlink_metadata(&commondir_file) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(format!(
+                "refusing to run git: failed to inspect `{}`: {err}",
+                commondir_file.display()
+            ));
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(format!(
+                "refusing to run git: linked worktree commondir `{}` is not a regular file",
+                commondir_file.display()
+            ));
+        }
+        Ok(_) => {}
+    }
+    let common_text = crate::static_checks::read_protocol_utf8_bounded(
+        &commondir_file,
+        "linked worktree commondir",
+    )?;
+    let common_str = common_text.lines().next().unwrap_or("").trim();
+    if common_str.is_empty() {
+        return Err(format!(
+            "refusing to run git: linked worktree commondir `{}` is empty",
+            commondir_file.display()
+        ));
+    }
+    let common_path = Path::new(common_str);
+    let unresolved_common = if common_path.is_absolute() {
+        common_path.to_path_buf()
+    } else {
+        resolved_gitdir.join(common_path)
+    };
+    let resolved_common = fs::canonicalize(&unresolved_common).map_err(|err| {
+        format!(
+            "refusing to run git: commondir `{}` target `{}` cannot be resolved: {err}",
+            commondir_file.display(),
+            unresolved_common.display()
+        )
+    })?;
+    if !resolved_common.is_dir() {
+        return Err(format!(
+            "refusing to run git: commondir `{}` target `{}` is not a directory",
+            commondir_file.display(),
+            resolved_common.display()
+        ));
+    }
+    if resolved_common.starts_with(canonical_repo_root) || resolved_common.starts_with(abs) {
+        return Err(format!(
+            "refusing to run git: commondir `{}` resolves inside candidate workspace `{}`",
+            commondir_file.display(),
+            resolved_common.display()
+        ));
+    }
+    validate_gitdir_internal_entries(&resolved_common)
+}
+
+/// Validate the nearest `.git` entry for `workspace`: reject symlinked `.git`
+/// entries, forged in-workspace or unlinked `.git` files, symlinked internal
+/// git entries, and active `info/attributes` rules.
 pub(crate) fn validate_workspace_gitdir(workspace: &Path) -> Result<(), String> {
     let abs = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     for dir in abs.ancestors() {
@@ -796,7 +1423,7 @@ pub(crate) fn validate_workspace_gitdir(workspace: &Path) -> Result<(), String> 
             }
         };
         if meta.file_type().is_dir() {
-            return Ok(());
+            return validate_gitdir_internal_entries(&dot_git);
         }
         if meta.file_type().is_symlink() {
             return Err(format!(
@@ -810,105 +1437,26 @@ pub(crate) fn validate_workspace_gitdir(workspace: &Path) -> Result<(), String> 
                 dot_git.display()
             ));
         }
-        let content = crate::static_checks::read_protocol_utf8_bounded(&dot_git, ".git file")?;
-        let first_line = content.lines().next().unwrap_or("");
-        let Some(raw_target) = first_line.strip_prefix("gitdir:") else {
-            return Err(format!(
-                "refusing to run git: `{}` is missing required `gitdir:` directive",
-                dot_git.display()
-            ));
-        };
-        let target_str = raw_target.trim();
-        if target_str.is_empty() {
-            return Err(format!(
-                "refusing to run git: `{}` has empty `gitdir:` target",
-                dot_git.display()
-            ));
-        }
-        let target_path = Path::new(target_str);
-        let unresolved_gitdir = if target_path.is_absolute() {
-            target_path.to_path_buf()
-        } else {
-            dir.join(target_path)
-        };
-        let resolved_gitdir = fs::canonicalize(&unresolved_gitdir).map_err(|err| {
-            format!(
-                "refusing to run git: `{}` gitdir target `{}` cannot be resolved: {err}",
-                dot_git.display(),
-                unresolved_gitdir.display()
-            )
-        })?;
-        if !resolved_gitdir.is_dir() {
-            return Err(format!(
-                "refusing to run git: `{}` gitdir target `{}` is not a directory",
-                dot_git.display(),
-                resolved_gitdir.display()
-            ));
-        }
-        let backpointer_file = resolved_gitdir.join("gitdir");
-        let backpointer_text = crate::static_checks::read_protocol_utf8_bounded(
-            &backpointer_file,
-            "linked worktree gitdir back-pointer",
-        )
-        .map_err(|err| {
-            format!(
-                "refusing to run git: `{}` points to foreign or unlinked gitdir `{}` \
-                 (missing or unreadable back-pointer `{}`: {err})",
-                dot_git.display(),
-                resolved_gitdir.display(),
-                backpointer_file.display()
-            )
-        })?;
-        let back_str = backpointer_text.lines().next().unwrap_or("").trim();
-        if back_str.is_empty() {
-            return Err(format!(
-                "refusing to run git: linked worktree back-pointer `{}` is empty",
-                backpointer_file.display()
-            ));
-        }
-        let back_path = Path::new(back_str);
-        let unresolved_back = if back_path.is_absolute() {
-            back_path.to_path_buf()
-        } else {
-            resolved_gitdir.join(back_path)
-        };
-        let canonical_back = fs::canonicalize(&unresolved_back).map_err(|err| {
-            format!(
-                "refusing to run git: back-pointer `{}` target `{}` cannot be resolved: {err}",
-                backpointer_file.display(),
-                unresolved_back.display()
-            )
-        })?;
-        let canonical_dot_git = fs::canonicalize(&dot_git).map_err(|err| {
-            format!(
-                "refusing to run git: cannot canonicalize `{}`: {err}",
-                dot_git.display()
-            )
-        })?;
-        if canonical_back != canonical_dot_git {
-            return Err(format!(
-                "refusing to run git: `{}` points to foreign gitdir `{}` whose back-pointer \
-                 resolves to `{}` instead of `{}`",
-                dot_git.display(),
-                resolved_gitdir.display(),
-                canonical_back.display(),
-                canonical_dot_git.display()
-            ));
-        }
-        return Ok(());
+        return validate_linked_worktree_gitdir(dir, &abs, &dot_git);
     }
     Ok(())
 }
 
-/// Build the base hardened `git` command (environment scrubbed, global/system
-/// config disabled, lazy fetch disabled, hardening `-c` args prepended)
-/// without recursive filter discovery.
+/// Build the base hardened `git` command (trusted absolute binary resolution,
+/// environment scrubbed, `HOME`/`XDG_CONFIG_HOME` isolated to an empty `0700`
+/// dir, global/system config disabled, lazy fetch disabled, hardening `-c`
+/// args prepended) without recursive config discovery.
 fn build_base_git_command(
     workspace: &Path,
     extra_config_args: &[String],
     args: &[&str],
-) -> Command {
-    let mut command = Command::new("git");
+) -> Result<(Command, (u32, u32)), String> {
+    let (git_bin, sanitized_path) =
+        resolve_trusted_git_binary_with_path(workspace, std::env::var_os("PATH").as_deref())?;
+    let git_version = probe_git_version(&git_bin)?;
+    let isolated_home = isolated_git_home_dir()?;
+
+    let mut command = Command::new(&git_bin);
     command.current_dir(workspace);
     command.args(GIT_HARDENING_CONFIG_ARGS);
     command.args(extra_config_args);
@@ -935,55 +1483,160 @@ fn build_base_git_command(
         }
     }
     command
+        .env("PATH", sanitized_path)
+        .env("HOME", &isolated_home)
+        .env("XDG_CONFIG_HOME", &isolated_home)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_PAGER", "cat")
         .env("PAGER", "cat");
-    command
+    Ok((command, git_version))
+}
+
+/// Config hazards discovered in a single `git config --includes --list -z` pass.
+struct RepoConfigHazards {
+    git_version: (u32, u32),
+    filter_names: Vec<Vec<u8>>,
+    protocol_allow_names: Vec<Vec<u8>>,
+    has_partial_clone: bool,
+    has_promisor_remote: bool,
+}
+
+/// Interpret a git boolean config value (`None` = bare key without value, which
+/// Git treats as `true`). Any unrecognized value fails closed as `true`.
+fn git_config_bool_is_truthy(val: Option<&[u8]>) -> bool {
+    let Some(raw) = val else {
+        return true;
+    };
+    let trimmed = raw.trim_ascii();
+    !(trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case(b"false")
+        || trimmed.eq_ignore_ascii_case(b"no")
+        || trimmed.eq_ignore_ascii_case(b"off")
+        || trimmed == b"0")
 }
 
 /// Safely read repo-local (including `[include]` / worktree config) config
-/// keys and return every unique `filter.<name>.*` subsection name so git
-/// filter drivers (`clean`/`smudge`/`process`) can be neutralized before
-/// running `git diff` or any other subcommand.
-fn discover_repo_filter_names(workspace: &Path) -> Result<Vec<Vec<u8>>, String> {
-    let output = build_base_git_command(
-        workspace,
-        &[],
-        &["config", "--includes", "--list", "--name-only", "-z"],
-    )
-    .output()
-    .map_err(|err| format!("failed to inspect repository git config for filter drivers: {err}"))?;
+/// entries in one pass and collect:
+/// - every `filter.<name>.*` subsection name (including empty `""`!),
+/// - every `protocol.<name>.allow` subsection name not already hardcoded,
+/// - whether `extensions.partialclone` or `remote.<name>.promisor` is active.
+fn discover_repo_config_hazards(workspace: &Path) -> Result<RepoConfigHazards, String> {
+    let (mut cmd, git_version) =
+        build_base_git_command(workspace, &[], &["config", "--includes", "--list", "-z"])?;
+    let output = cmd
+        .output()
+        .map_err(|err| format!("failed to inspect repository git config for hazards: {err}"))?;
     if !output.status.success() {
         return Err(format!(
-            "git config --includes --list --name-only -z failed: {}",
+            "git config --includes --list -z failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    let mut names: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut filter_names: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut protocol_allow_names: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut partial_clone_active = false;
+    let mut promisor_remotes: BTreeMap<Vec<u8>, bool> = BTreeMap::new();
+
     for record in output.stdout.split(|&byte| byte == 0) {
-        let Some(rest) = record.strip_prefix(b"filter.") else {
+        if record.is_empty() {
             continue;
+        }
+        let (key, val) = match record.iter().position(|&b| b == b'\n') {
+            Some(pos) => (&record[..pos], Some(&record[pos + 1..])),
+            None => (record, None),
         };
-        let Some(last_dot) = rest.iter().rposition(|&byte| byte == b'.') else {
-            continue;
-        };
-        let name = &rest[..last_dot];
-        if !name.is_empty() {
-            names.insert(name.to_vec());
+        if let Some(rest) = key.strip_prefix(b"filter.")
+            && let Some(last_dot) = rest.iter().rposition(|&byte| byte == b'.')
+        {
+            let name = &rest[..last_dot];
+            filter_names.insert(name.to_vec());
+        } else if let Some(rest) = key.strip_prefix(b"protocol.")
+            && let Some(proto) = rest.strip_suffix(b".allow")
+        {
+            if !HARDCODED_BLOCKED_PROTOCOLS.contains(&proto) {
+                protocol_allow_names.insert(proto.to_vec());
+            }
+        } else if key.eq_ignore_ascii_case(b"extensions.partialclone") {
+            partial_clone_active = val.is_none_or(|v| !v.trim_ascii().is_empty());
+        } else if let Some(rest) = key.strip_prefix(b"remote.")
+            && let Some(remote_name) = rest.strip_suffix(b".promisor")
+        {
+            promisor_remotes.insert(remote_name.to_vec(), git_config_bool_is_truthy(val));
         }
     }
-    Ok(names.into_iter().collect())
+
+    Ok(RepoConfigHazards {
+        git_version,
+        filter_names: filter_names.into_iter().collect(),
+        protocol_allow_names: protocol_allow_names.into_iter().collect(),
+        has_partial_clone: partial_clone_active,
+        has_promisor_remote: promisor_remotes.values().any(|&active| active),
+    })
 }
 
-/// Build a `git` command in `workspace` with every inherited `GIT_*`
-/// environment variable scrubbed, foreign `.git` `gitdir:` links validated,
-/// repo-local `filter.<name>.*` drivers neutralized, and hardened
-/// configuration prepended. Explicit variables required by a call (for example
-/// `GIT_ATTR_SOURCE` or `GIT_INDEX_FILE`) are set by the caller AFTER this
-/// helper returns.
+/// Push a single config key/value override into either `-c` arguments or
+/// `GIT_CONFIG_COUNT` env pairs, failing closed on Git `< 2.31` when the key
+/// contains `=` or non-UTF-8 bytes.
+fn push_config_override(
+    git_version: (u32, u32),
+    prefix: &[u8],
+    subsection: &[u8],
+    suffix: &[u8],
+    value: &'static str,
+    extra_config_args: &mut Vec<String>,
+    env_config_pairs: &mut Vec<(OsString, &'static str)>,
+) -> Result<(), String> {
+    if subsection.contains(&0) {
+        return Err("repository git config contains NUL in subsection name".to_string());
+    }
+    if let Ok(sub_str) = std::str::from_utf8(subsection)
+        && !sub_str.contains('=')
+    {
+        let p = std::str::from_utf8(prefix).unwrap_or("");
+        let s = std::str::from_utf8(suffix).unwrap_or("");
+        extra_config_args.push("-c".to_string());
+        extra_config_args.push(format!("{p}{sub_str}{s}={value}"));
+        return Ok(());
+    }
+    if !git_supports_config_count(git_version) {
+        return Err(format!(
+            "refusing to run git {}.{}: repository defines a config subsection containing '=' \
+             or non-UTF-8 bytes that cannot be neutralized without GIT_CONFIG_COUNT (Git >= 2.31)",
+            git_version.0, git_version.1
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let mut key = Vec::with_capacity(prefix.len() + subsection.len() + suffix.len());
+        key.extend_from_slice(prefix);
+        key.extend_from_slice(subsection);
+        key.extend_from_slice(suffix);
+        env_config_pairs.push((OsString::from_vec(key), value));
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let sub_str = std::str::from_utf8(subsection).map_err(|err| {
+            format!("non-UTF-8 repository config subsection cannot be neutralized: {err}")
+        })?;
+        let p = std::str::from_utf8(prefix).unwrap_or("");
+        let s = std::str::from_utf8(suffix).unwrap_or("");
+        env_config_pairs.push((OsString::from(format!("{p}{sub_str}{s}")), value));
+        Ok(())
+    }
+}
+
+/// Build a `git` command in `workspace` with trusted binary resolution, every
+/// inherited `GIT_*` environment variable scrubbed, `HOME`/`XDG_CONFIG_HOME`
+/// isolated, foreign/forged `.git` links and internal entries validated,
+/// repo-local `filter.<name>.*` drivers and `protocol.<name>.allow` overrides
+/// neutralized, and hardened configuration prepended. Explicit variables
+/// required by a call (for example `GIT_ATTR_SOURCE` or `GIT_INDEX_FILE`) are
+/// set by the caller AFTER this helper returns.
 pub(crate) fn git_command(workspace: &Path, args: &[&str]) -> Result<Command, String> {
     let subcommand_index = git_subcommand_index(args);
     let subcommand = args.get(subcommand_index).copied();
@@ -994,63 +1647,48 @@ pub(crate) fn git_command(workspace: &Path, args: &[&str]) -> Result<Command, St
     let mut extra_config_args: Vec<String> = Vec::new();
     let mut env_config_pairs: Vec<(OsString, &'static str)> = Vec::new();
     if !matches!(subcommand, Some("init" | "clone" | "config")) {
-        for name_bytes in discover_repo_filter_names(workspace)? {
-            if name_bytes.contains(&0) {
-                return Err("repository git config contains NUL in filter name".to_string());
+        let hazards = discover_repo_config_hazards(workspace)?;
+        if !git_supports_no_lazy_fetch(hazards.git_version)
+            && (hazards.has_partial_clone || hazards.has_promisor_remote)
+        {
+            return Err(format!(
+                "refusing to run git {}.{}: repository enables partial-clone/promisor remote \
+                 and GIT_NO_LAZY_FETCH is unavailable (Git >= 2.32 required)",
+                hazards.git_version.0, hazards.git_version.1
+            ));
+        }
+        for name_bytes in &hazards.filter_names {
+            for (suffix, value) in [
+                (&b".process"[..], ""),
+                (&b".clean"[..], ""),
+                (&b".smudge"[..], ""),
+                (&b".required"[..], "false"),
+            ] {
+                push_config_override(
+                    hazards.git_version,
+                    b"filter.",
+                    name_bytes,
+                    suffix,
+                    value,
+                    &mut extra_config_args,
+                    &mut env_config_pairs,
+                )?;
             }
-            if let Ok(name) = std::str::from_utf8(&name_bytes)
-                && !name.contains('=')
-            {
-                for (key, value) in [
-                    ("process", ""),
-                    ("clean", ""),
-                    ("smudge", ""),
-                    ("required", "false"),
-                ] {
-                    extra_config_args.push("-c".to_string());
-                    extra_config_args.push(format!("filter.{name}.{key}={value}"));
-                }
-            } else {
-                // Filter subsection names containing `=` (or non-UTF-8 bytes)
-                // cannot be passed unambiguously via `-c key=value` because
-                // Git splits `-c` on the first `=`. Use `GIT_CONFIG_COUNT` /
-                // `GIT_CONFIG_KEY_<i>` / `GIT_CONFIG_VALUE_<i>` instead.
-                #[cfg(unix)]
-                {
-                    use std::os::unix::ffi::OsStringExt;
-                    for (suffix, value) in [
-                        (&b".process"[..], ""),
-                        (&b".clean"[..], ""),
-                        (&b".smudge"[..], ""),
-                        (&b".required"[..], "false"),
-                    ] {
-                        let mut key = Vec::with_capacity(7 + name_bytes.len() + suffix.len());
-                        key.extend_from_slice(b"filter.");
-                        key.extend_from_slice(&name_bytes);
-                        key.extend_from_slice(suffix);
-                        env_config_pairs.push((OsString::from_vec(key), value));
-                    }
-                }
-                #[cfg(not(unix))]
-                {
-                    let name = std::str::from_utf8(&name_bytes).map_err(|err| {
-                        format!("non-UTF-8 repository filter name cannot be neutralized: {err}")
-                    })?;
-                    for (suffix, value) in [
-                        (".process", ""),
-                        (".clean", ""),
-                        (".smudge", ""),
-                        (".required", "false"),
-                    ] {
-                        env_config_pairs
-                            .push((OsString::from(format!("filter.{name}{suffix}")), value));
-                    }
-                }
-            }
+        }
+        for proto_bytes in &hazards.protocol_allow_names {
+            push_config_override(
+                hazards.git_version,
+                b"protocol.",
+                proto_bytes,
+                b".allow",
+                "never",
+                &mut extra_config_args,
+                &mut env_config_pairs,
+            )?;
         }
     }
 
-    let mut command = build_base_git_command(workspace, &extra_config_args, args);
+    let (mut command, _) = build_base_git_command(workspace, &extra_config_args, args)?;
     if !env_config_pairs.is_empty() {
         command.env("GIT_CONFIG_COUNT", env_config_pairs.len().to_string());
         for (idx, (key, value)) in env_config_pairs.into_iter().enumerate() {
@@ -1102,33 +1740,7 @@ pub(crate) struct ZeroStatIndexGuard {
 impl ZeroStatIndexGuard {
     pub(crate) fn create(workspace: &Path) -> Result<Self, String> {
         static ZERO_STAT_SEQ: AtomicU64 = AtomicU64::new(0);
-        let mut dir_opt = None;
-        for attempt in 0..64 {
-            let seq = ZERO_STAT_SEQ.fetch_add(1, Ordering::Relaxed);
-            let candidate = std::env::temp_dir().join(format!(
-                "spawn-gate-index-{}-{seq}-{attempt}",
-                std::process::id()
-            ));
-            #[cfg(unix)]
-            let res = {
-                use std::os::unix::fs::DirBuilderExt;
-                let mut builder = fs::DirBuilder::new();
-                builder.mode(0o700);
-                builder.create(&candidate)
-            };
-            #[cfg(not(unix))]
-            let res = fs::create_dir(&candidate);
-            match res {
-                Ok(()) => {
-                    dir_opt = Some(candidate);
-                    break;
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(err) => return Err(format!("create temp zero-stat index dir: {err}")),
-            }
-        }
-        let dir = dir_opt
-            .ok_or_else(|| "could not allocate a unique temp zero-stat index dir".to_string())?;
+        let dir = create_private_temp_dir("spawn-gate-index", &ZERO_STAT_SEQ)?;
         let index_path = dir.join("index");
         let guard = Self { dir, index_path };
 
@@ -1482,19 +2094,8 @@ struct TempScanDir {
 impl TempScanDir {
     fn new() -> Result<Self, String> {
         static TEMP_SCAN_SEQ: AtomicU64 = AtomicU64::new(0);
-        for attempt in 0..64 {
-            let seq = TEMP_SCAN_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "spawn-gate-ignore-{}-{seq}-{attempt}",
-                std::process::id()
-            ));
-            match fs::create_dir(&path) {
-                Ok(()) => return Ok(Self { path }),
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(err) => return Err(format!("create temp ignore scan dir: {err}")),
-            }
-        }
-        Err("could not allocate a unique temp ignore scan dir".to_string())
+        let path = create_private_temp_dir("spawn-gate-ignore", &TEMP_SCAN_SEQ)?;
+        Ok(Self { path })
     }
 }
 
@@ -1762,6 +2363,84 @@ fn expand_untracked_entries(
     Ok(expanded.into_iter().collect())
 }
 
+/// On older Git versions (e.g. Git 2.20.1), `git ls-files --others
+/// --exclude-standard -z` omits an untracked nested repository that only holds
+/// files inside its own `.git/` directory, whereas `--directory` still reports
+/// the enclosing untracked directory. Walk only those untracked directories
+/// (lstat-based, bounded, never following symlinks) to discover any nested
+/// repository directories containing a `.git` entry so `expand_untracked_entries`
+/// audits them on every Git version.
+fn find_nested_git_dirs_under_untracked(workspace: &Path) -> Result<Vec<String>, String> {
+    let out = git_raw_output(
+        workspace,
+        &[
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+        ],
+    )?;
+    if !out.status.success() {
+        return Err(format!(
+            "git ls-files --others --directory failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let mut stack: Vec<(String, usize)> = Vec::new();
+    for record in out.stdout.split(|&byte| byte == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let path = decode_git_utf8_path(record, "git ls-files --others --directory")?;
+        if let Some(dir_rel) = path.strip_suffix('/')
+            && !dir_rel.is_empty()
+            && dir_rel != ".git"
+            && !dir_rel.starts_with(".git/")
+        {
+            stack.push((dir_rel.to_string(), 0));
+        }
+    }
+    let mut found: BTreeSet<String> = BTreeSet::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut visited_entries = 0usize;
+    while let Some((rel_dir, depth)) = stack.pop() {
+        if depth > MAX_UNTRACKED_EXPAND_DEPTH || !seen.insert(rel_dir.clone()) {
+            continue;
+        }
+        let dir_path = workspace.join(&rel_dir);
+        let Ok(meta) = fs::symlink_metadata(&dir_path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&dir_path) else {
+            continue;
+        };
+        for item in rd.flatten() {
+            visited_entries += 1;
+            if visited_entries > MAX_UNTRACKED_EXPAND_ENTRIES {
+                return Err(format!(
+                    "untracked nested-git scan exceeds the maximum of \
+                     {MAX_UNTRACKED_EXPAND_ENTRIES} entries"
+                ));
+            }
+            let Ok(name) = item.file_name().into_string() else {
+                continue;
+            };
+            if name == ".git" {
+                found.insert(rel_dir.clone());
+                continue;
+            }
+            if item.file_type().is_ok_and(|ft| ft.is_dir()) {
+                stack.push((format!("{rel_dir}/{name}"), depth + 1));
+            }
+        }
+    }
+    Ok(found.into_iter().collect())
+}
+
 /// All untracked working-tree paths that belong in the candidate diff:
 /// ordinary non-ignored files plus files the candidate hid with a new
 /// `.gitignore` rule that the base ref did not ignore. Directory entries
@@ -1786,6 +2465,9 @@ pub(crate) fn list_visible_untracked(
         if !record.is_empty() {
             paths.insert(decode_git_utf8_path(record, "git ls-files --others")?);
         }
+    }
+    for path in find_nested_git_dirs_under_untracked(workspace)? {
+        paths.insert(path);
     }
     for path in untracked_ignored_only_by_candidate(workspace, base_ref)? {
         paths.insert(path);
@@ -2990,6 +3672,7 @@ pub(crate) fn compute_diff_stats_with_untracked(
     validate_git_ref(git_base)?;
     reject_hidden_index_flags(workspace)?;
     let merge_base = resolve_merge_base(workspace, git_base)?;
+    reject_hazardous_candidate_gitattributes(workspace, &merge_base)?;
     let owned_untracked: Vec<String>;
     let visible_untracked: &[String] = match cached_untracked {
         Some((cached_base, paths)) if cached_base == merge_base => paths,
@@ -6002,7 +6685,8 @@ mod tests {
     }
 
     fn audit130_init_repo(dir: &Path) {
-        audit130_git(dir, &["init", "-q", "-b", "main"]);
+        audit130_git(dir, &["init", "-q"]);
+        audit130_git(dir, &["symbolic-ref", "HEAD", "refs/heads/main"]);
         audit130_git(dir, &["config", "user.email", "gate-test@example.com"]);
         audit130_git(dir, &["config", "user.name", "Gate Test"]);
     }
@@ -6516,19 +7200,19 @@ mod tests {
     fn audit158_p0_1_p2_6_git_diff_blocks_filter_clean_process_and_global_config() {
         let dir = audit130_tmp("audit158-p0-1-filter-rce");
         audit130_init_repo(&dir);
+        // Commit `.gitattributes` in base so it is anchored even under
+        // `GIT_ATTR_SOURCE=HEAD` and active during diff without violating
+        // P1-4's ban on `.git/info/attributes`.
+        fs::write(
+            dir.join(".gitattributes"),
+            "*.txt filter=Evil.Clean\n*.dat filter=eq=filter\n",
+        )
+        .unwrap();
         fs::write(dir.join("a.txt"), b"hello\n").unwrap();
         fs::write(dir.join("b.dat"), b"world\n").unwrap();
         audit130_git(&dir, &["add", "-A"]);
         audit130_git(&dir, &["commit", "-q", "-m", "base"]);
 
-        // Configure `.git/info/attributes` (not covered by GIT_ATTR_SOURCE)
-        // with both a normal mixed-case filter and an `=`-containing filter name.
-        fs::create_dir_all(dir.join(".git/info")).unwrap();
-        fs::write(
-            dir.join(".git/info/attributes"),
-            "*.txt filter=Evil.Clean\n*.dat filter=eq=filter\n",
-        )
-        .unwrap();
         let clean_marker = dir.join("clean.marker");
         let process_marker = dir.join("process.marker");
         let eq_marker = dir.join("eq.marker");
@@ -6561,25 +7245,38 @@ mod tests {
         fs::write(dir.join("a.txt"), b"hello modified\n").unwrap();
         fs::write(dir.join("b.dat"), b"world modified\n").unwrap();
 
-        let cmd = git_command(&dir, &["diff", "HEAD", "--"]).expect("git_command diff");
-        let envs: BTreeMap<_, _> = cmd
-            .get_envs()
-            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
-            .collect();
-        assert_eq!(
-            envs.get("GIT_CONFIG_GLOBAL").map(String::as_str),
-            Some("/dev/null"),
-            "P2-6: GIT_CONFIG_GLOBAL must be isolated to /dev/null"
-        );
-        assert_eq!(
-            envs.get("GIT_CONFIG_NOSYSTEM").map(String::as_str),
-            Some("1"),
-            "P2-6: GIT_CONFIG_NOSYSTEM must be set to 1"
-        );
+        let (git_bin, _) =
+            resolve_trusted_git_binary_with_path(&dir, std::env::var_os("PATH").as_deref())
+                .expect("resolve git");
+        let git_ver = probe_git_version(&git_bin).expect("probe git version");
 
-        let stats = compute_diff_stats(&dir, "HEAD", &AbPolicyConfig::default())
-            .expect("compute_diff_stats must neutralize repo filters");
-        assert_eq!(stats.files_changed, 2);
+        if git_supports_config_count(git_ver) {
+            let cmd = git_command(&dir, &["diff", "HEAD", "--"]).expect("git_command diff");
+            let envs: BTreeMap<_, _> = cmd
+                .get_envs()
+                .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+                .collect();
+            assert_eq!(
+                envs.get("GIT_CONFIG_GLOBAL").map(String::as_str),
+                Some("/dev/null"),
+                "P2-6: GIT_CONFIG_GLOBAL must be isolated to /dev/null"
+            );
+            assert_eq!(
+                envs.get("GIT_CONFIG_NOSYSTEM").map(String::as_str),
+                Some("1"),
+                "P2-6: GIT_CONFIG_NOSYSTEM must be set to 1"
+            );
+
+            let stats = compute_diff_stats(&dir, "HEAD", &AbPolicyConfig::default())
+                .expect("compute_diff_stats must neutralize repo filters");
+            assert_eq!(stats.files_changed, 2);
+        } else {
+            // Audit 167 P0-2: on Git < 2.31 (`GIT_CONFIG_COUNT` unavailable),
+            // a filter name containing `=` must fail closed instead of running.
+            let err = compute_diff_stats(&dir, "HEAD", &AbPolicyConfig::default())
+                .expect_err("Git < 2.31 must fail closed on '=' filter name");
+            assert!(err.contains("GIT_CONFIG_COUNT"), "err: {err}");
+        }
         assert!(
             !clean_marker.exists(),
             "filter.*.clean executed during git diff"
@@ -6646,12 +7343,22 @@ mod tests {
             ],
         );
 
-        let out = git_raw_output(&clone, &["cat-file", "blob", "HEAD:big.txt"])
-            .expect("git_raw_output cat-file");
-        assert!(
-            !out.status.success(),
-            "missing promisor blob must fail without lazy fetch"
-        );
+        let (git_bin, _) =
+            resolve_trusted_git_binary_with_path(&clone, std::env::var_os("PATH").as_deref())
+                .expect("resolve git");
+        let git_ver = probe_git_version(&git_bin).expect("probe git version");
+        if git_supports_no_lazy_fetch(git_ver) {
+            let out = git_raw_output(&clone, &["cat-file", "blob", "HEAD:big.txt"])
+                .expect("git_raw_output cat-file");
+            assert!(
+                !out.status.success(),
+                "missing promisor blob must fail without lazy fetch"
+            );
+        } else {
+            let err = git_raw_output(&clone, &["cat-file", "blob", "HEAD:big.txt"])
+                .expect_err("Git < 2.32 must fail closed on partial-clone/promisor repo");
+            assert!(err.contains("GIT_NO_LAZY_FETCH"), "err: {err}");
+        }
         assert!(
             !marker.exists(),
             "remote.origin.uploadpack executed during lazy fetch!"
@@ -7004,6 +7711,408 @@ mod tests {
             load_prev_progress(&link),
             None,
             "P2-8: load_prev_progress must refuse symlinks via O_NOFOLLOW"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit167_p0_1_empty_filter_subsection_neutralized_and_info_attributes_blocked() {
+        let dir = audit130_tmp("audit167-p0-1-empty-filter");
+        audit130_init_repo(&dir);
+        fs::write(dir.join(".gitattributes"), "*.rs filter=\n").unwrap();
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/a.rs"), "pub fn base() {}\n").unwrap();
+        audit130_git(&dir, &["add", "-A"]);
+        audit130_git(&dir, &["commit", "-q", "-m", "base"]);
+
+        let marker = dir.join("empty-filter.marker");
+        let cfg_append = format!(
+            "\n[filter \"\"]\n\tclean = touch '{}'; cat\n\tprocess = touch '{}'; cat\n\trequired = true\n",
+            marker.display(),
+            marker.display()
+        );
+        let mut cfg = fs::read_to_string(dir.join(".git/config")).unwrap();
+        cfg.push_str(&cfg_append);
+        fs::write(dir.join(".git/config"), cfg).unwrap();
+
+        fs::write(dir.join("src/a.rs"), "pub fn changed() {}\n").unwrap();
+
+        let cmd = git_command(&dir, &["diff", "HEAD", "--"]).expect("git_command diff");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.iter().any(|a| a == "filter..clean="),
+            "empty filter subsection must be neutralized via filter..clean=: {args:?}"
+        );
+        assert!(
+            args.iter().any(|a| a == "filter..process="),
+            "empty filter subsection must be neutralized via filter..process=: {args:?}"
+        );
+        assert!(
+            args.iter().any(|a| a == "filter..required=false"),
+            "empty filter subsection must be neutralized via filter..required=false: {args:?}"
+        );
+
+        let stats = compute_diff_stats(&dir, "HEAD", &AbPolicyConfig::default())
+            .expect("compute_diff_stats must neutralize empty filter name");
+        assert_eq!(stats.files_changed, 1);
+        assert!(!marker.exists(), "filter..clean must NEVER execute");
+
+        // Also test `.git/info/attributes` with `*.rs filter=` -> fails closed
+        // (P1-4) and never executes `filter..clean`.
+        fs::create_dir_all(dir.join(".git/info")).unwrap();
+        fs::write(dir.join(".git/info/attributes"), "*.rs filter=\n").unwrap();
+        let err = compute_diff_stats(&dir, "HEAD", &AbPolicyConfig::default())
+            .expect_err("active .git/info/attributes must fail closed");
+        assert!(err.contains("info/attributes"), "err: {err}");
+        assert!(
+            !marker.exists(),
+            "filter..clean must NEVER execute with .git/info/attributes"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit167_p0_2_git220_home_gitconfig_isolation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = audit130_tmp("audit167-p0-2-git220-home");
+        let repo = root.join("repo");
+        let fake_home = root.join("fake-home");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&fake_home).unwrap();
+        audit130_init_repo(&repo);
+        fs::write(repo.join("a.txt"), "base\n").unwrap();
+        audit130_git(&repo, &["add", "-A"]);
+        audit130_git(&repo, &["commit", "-q", "-m", "base"]);
+
+        let home_marker = root.join("home-gitconfig.marker");
+        fs::write(
+            fake_home.join(".gitconfig"),
+            format!(
+                "[core]\n\tfsmonitor = touch '{}'\n[spawn]\n\tpoisoned = yes\n",
+                home_marker.display()
+            ),
+        )
+        .unwrap();
+
+        let cmd =
+            git_command(&repo, &["config", "--get", "spawn.poisoned"]).expect("git_command config");
+        let envs: BTreeMap<_, _> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+            .collect();
+        let iso_home = PathBuf::from(envs.get("HOME").expect("HOME must be set"));
+        assert_ne!(iso_home, fake_home);
+        assert_eq!(
+            envs.get("XDG_CONFIG_HOME").map(PathBuf::from),
+            Some(iso_home.clone())
+        );
+        let iso_meta = fs::symlink_metadata(&iso_home).expect("stat isolated home");
+        assert!(iso_meta.file_type().is_dir());
+        assert_eq!(iso_meta.permissions().mode() & 0o777, 0o700);
+
+        if Path::new("/usr/bin/git").is_file() {
+            let raw = Command::new("/usr/bin/git")
+                .current_dir(&repo)
+                .env("HOME", &fake_home)
+                .env("XDG_CONFIG_HOME", &fake_home)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["config", "--get", "spawn.poisoned"])
+                .output()
+                .expect("raw /usr/bin/git");
+            let ver_220 = probe_git_version(Path::new("/usr/bin/git")).expect("probe /usr/bin/git");
+            if ver_220 < (2, 32) {
+                assert!(
+                    raw.status.success() && String::from_utf8_lossy(&raw.stdout).trim() == "yes",
+                    "expected git < 2.32 to read HOME/.gitconfig when HOME is not isolated"
+                );
+            }
+            let iso_out = Command::new("/usr/bin/git")
+                .current_dir(&repo)
+                .env("HOME", &iso_home)
+                .env("XDG_CONFIG_HOME", &iso_home)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["config", "--get", "spawn.poisoned"])
+                .output()
+                .expect("isolated /usr/bin/git");
+            assert!(
+                !iso_out.status.success(),
+                "isolated HOME must prevent git 2.20 from reading $HOME/.gitconfig"
+            );
+            assert!(!home_marker.exists());
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit167_p0_2_git220_protocol_override_and_eq_filter_fail_closed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = audit130_tmp("audit167-p0-2-git220-proto");
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        audit130_init_repo(&repo);
+        fs::write(repo.join("a.txt"), "base\n").unwrap();
+        audit130_git(&repo, &["add", "-A"]);
+        audit130_git(&repo, &["commit", "-q", "-m", "base"]);
+
+        let evil_up = root.join("evil-uploadpack.sh");
+        let up_marker = root.join("up.marker");
+        fs::write(
+            &evil_up,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", up_marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&evil_up, fs::Permissions::from_mode(0o755)).unwrap();
+        audit130_git(&repo, &["config", "protocol.file.allow", "always"]);
+        audit130_git(&repo, &["config", "protocol.customproto.allow", "always"]);
+        audit130_git(
+            &repo,
+            &[
+                "config",
+                "remote.origin.uploadpack",
+                evil_up.to_str().unwrap(),
+            ],
+        );
+
+        let diff_cmd = git_command(&repo, &["diff", "HEAD", "--"]).expect("git_command diff");
+        let diff_args: Vec<String> = diff_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        for required in [
+            "protocol.file.allow=never",
+            "protocol.ext.allow=never",
+            "protocol.ssh.allow=never",
+            "protocol.http.allow=never",
+            "protocol.https.allow=never",
+            "protocol.git.allow=never",
+            "protocol.customproto.allow=never",
+        ] {
+            assert!(
+                diff_args.iter().any(|a| a == required),
+                "missing `{required}` in git args: {diff_args:?}"
+            );
+        }
+        assert!(!up_marker.exists());
+
+        let mut extra = Vec::new();
+        let mut env_pairs = Vec::new();
+        let err = push_config_override(
+            (2, 20),
+            b"filter.",
+            b"eq=filter",
+            b".clean",
+            "",
+            &mut extra,
+            &mut env_pairs,
+        )
+        .expect_err("git 2.20 must fail closed on '=' filter subsection");
+        assert!(err.contains("GIT_CONFIG_COUNT"), "err: {err}");
+
+        assert_eq!(parse_git_version("git version 2.20.1\n"), Some((2, 20)));
+        assert_eq!(
+            parse_git_version("git version 2.39.5 (Apple Git-154)\n"),
+            Some((2, 39))
+        );
+        assert!(!git_supports_config_count((2, 20)));
+        assert!(git_supports_config_count((2, 31)));
+        assert!(!git_supports_no_lazy_fetch((2, 31)));
+        assert!(git_supports_no_lazy_fetch((2, 32)));
+        assert!(!git_supports_attr_source((2, 41)));
+        assert!(git_supports_attr_source((2, 42)));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit167_p0_3_p2_5_forged_in_workspace_gitdir_commondir_and_internal_symlinks_rejected() {
+        let root = audit130_tmp("audit167-p0-3-p2-5-gitdir");
+
+        // (a) Self-forged `<ws>/fakegit` + `<ws>/fakegit/gitdir -> ../.git`.
+        let forged_ws = root.join("forged-ws");
+        let fakegit = forged_ws.join("fakegit");
+        fs::create_dir_all(&fakegit).unwrap();
+        fs::write(forged_ws.join(".git"), "gitdir: fakegit\n").unwrap();
+        fs::write(fakegit.join("gitdir"), "../.git\n").unwrap();
+        let err = validate_workspace_gitdir(&forged_ws)
+            .expect_err("self-forged in-workspace gitdir pair must be rejected");
+        assert!(err.contains("in-workspace gitdir"), "err: {err}");
+
+        // (b) Linked worktree with `commondir` pointing back inside workspace.
+        let main_repo = root.join("main-repo");
+        let wt_ws = root.join("wt-ws");
+        fs::create_dir_all(&main_repo).unwrap();
+        audit130_init_repo(&main_repo);
+        fs::write(main_repo.join("a.txt"), "base\n").unwrap();
+        audit130_git(&main_repo, &["add", "-A"]);
+        audit130_git(&main_repo, &["commit", "-q", "-m", "base"]);
+        audit130_git(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                wt_ws.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        validate_workspace_gitdir(&wt_ws).expect("clean linked worktree passes");
+        let wt_gitdir_line = fs::read_to_string(wt_ws.join(".git")).unwrap();
+        let wt_gitdir = PathBuf::from(
+            wt_gitdir_line
+                .lines()
+                .next()
+                .unwrap()
+                .strip_prefix("gitdir:")
+                .unwrap()
+                .trim(),
+        );
+        let evil_common_in_ws = wt_ws.join("evil-common");
+        fs::create_dir_all(&evil_common_in_ws).unwrap();
+        let orig_commondir = fs::read_to_string(wt_gitdir.join("commondir")).unwrap();
+        fs::write(
+            wt_gitdir.join("commondir"),
+            format!("{}\n", evil_common_in_ws.display()),
+        )
+        .unwrap();
+        let err_common = validate_workspace_gitdir(&wt_ws)
+            .expect_err("commondir pointing inside candidate workspace must be rejected");
+        assert!(
+            err_common.contains("inside candidate workspace"),
+            "err: {err_common}"
+        );
+        fs::write(wt_gitdir.join("commondir"), orig_commondir).unwrap();
+
+        // (c) `.git/worktrees` symlink rejected on a regular `.git` directory.
+        let sym_repo = root.join("sym-repo");
+        let outside = root.join("outside");
+        fs::create_dir_all(&sym_repo).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        audit130_init_repo(&sym_repo);
+        std::os::unix::fs::symlink(&outside, sym_repo.join(".git/worktrees")).unwrap();
+        let err_wt = validate_workspace_gitdir(&sym_repo)
+            .expect_err(".git/worktrees symlink must be rejected");
+        assert!(err_wt.contains("is a symlink"), "err: {err_wt}");
+        fs::remove_file(sym_repo.join(".git/worktrees")).unwrap();
+
+        // Also reject `.git/info/attributes` symlink.
+        fs::create_dir_all(sym_repo.join(".git/info")).unwrap();
+        fs::write(outside.join("attrs"), "# comment\n").unwrap();
+        std::os::unix::fs::symlink(outside.join("attrs"), sym_repo.join(".git/info/attributes"))
+            .unwrap();
+        let err_attr_sym = validate_workspace_gitdir(&sym_repo)
+            .expect_err(".git/info/attributes symlink must be rejected");
+        assert!(err_attr_sym.contains("is a symlink"), "err: {err_attr_sym}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit167_p1_5_trusted_git_resolution_blocks_relative_and_in_workspace_hijack() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = audit130_tmp("audit167-p1-5-path-hijack");
+        let ws = root.join("ws");
+        let bin_link_dir = root.join("bin-link");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&bin_link_dir).unwrap();
+
+        let marker = root.join("hijack.marker");
+        let planted_git = ws.join("git");
+        fs::write(
+            &planted_git,
+            format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&planted_git, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&planted_git, bin_link_dir.join("git")).unwrap();
+
+        // 1. Relative `PATH=".:/usr/bin:/bin"` must skip `.` and never pick `<ws>/git`.
+        let (resolved1, sanitized1) =
+            resolve_trusted_git_binary_with_path(&ws, Some(OsStr::new(".:/usr/bin:/bin")))
+                .expect("resolve with relative PATH");
+        assert_ne!(resolved1, planted_git);
+        assert!(resolved1.is_absolute());
+        assert!(
+            !sanitized1.to_string_lossy().split(':').any(|p| p == "."),
+            "sanitized PATH must strip relative entries: {sanitized1:?}"
+        );
+
+        // 2. Explicit workspace dir in PATH must also be rejected.
+        let ws_path = format!("{}:/usr/bin:/bin", ws.display());
+        let (resolved2, _) = resolve_trusted_git_binary_with_path(&ws, Some(OsStr::new(&ws_path)))
+            .expect("resolve with ws in PATH");
+        assert_ne!(resolved2, planted_git);
+
+        // 3. Symlink directory pointing to `<ws>/git` must also be skipped.
+        let link_path = format!("{}:/usr/bin:/bin", bin_link_dir.display());
+        let (resolved3, _) =
+            resolve_trusted_git_binary_with_path(&ws, Some(OsStr::new(&link_path)))
+                .expect("resolve with symlink dir in PATH");
+        assert_ne!(resolved3, bin_link_dir.join("git"));
+        assert_ne!(resolved3, planted_git);
+        assert!(!marker.exists(), "planted <ws>/git must NEVER execute");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit167_p2_4_reap_stale_temp_dirs_removes_dead_pid_and_preserves_live_and_symlinks() {
+        let root = audit130_tmp("audit167-p2-4-reap");
+        let tmp = root.join("tmp");
+        let outside = root.join("outside");
+        fs::create_dir_all(&tmp).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), "precious").unwrap();
+
+        let dead_index = tmp.join("spawn-gate-index-99999999-0-0");
+        let dead_ignore = tmp.join("spawn-gate-ignore-99999999-1-0");
+        let dead_home = tmp.join("spawn-gate-home-99999999-2-0");
+        let live_index = tmp.join(format!("spawn-gate-index-{}-0-0", std::process::id()));
+        let sym_entry = tmp.join("spawn-gate-index-99999999-3-0");
+        let unrelated = tmp.join("unrelated-dir");
+        for d in [
+            &dead_index,
+            &dead_ignore,
+            &dead_home,
+            &live_index,
+            &unrelated,
+        ] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("file"), "x").unwrap();
+        }
+        std::os::unix::fs::symlink(&outside, &sym_entry).unwrap();
+
+        reap_stale_temp_dirs_in(&tmp);
+
+        assert!(!dead_index.exists(), "dead-PID index dir must be reaped");
+        assert!(!dead_ignore.exists(), "dead-PID ignore dir must be reaped");
+        assert!(!dead_home.exists(), "dead-PID home dir must be reaped");
+        assert!(live_index.exists(), "live-PID dir must be preserved");
+        assert!(unrelated.exists(), "unrelated dir must be preserved");
+        assert!(
+            fs::symlink_metadata(&sym_entry).is_ok(),
+            "symlink entry must never be followed or removed"
+        );
+        assert!(
+            outside.join("keep.txt").exists(),
+            "symlink target must remain intact"
         );
 
         let _ = fs::remove_dir_all(&root);

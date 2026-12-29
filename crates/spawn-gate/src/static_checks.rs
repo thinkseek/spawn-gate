@@ -431,8 +431,7 @@ impl TreeSnapshot {
         let mut malformed_manifests = Vec::new();
         for rel in cargo_rels {
             let stripped = rel.strip_prefix("./").unwrap_or(&rel);
-            let full = root.join(stripped);
-            let bytes = read_protocol_file_bounded(&full, "Cargo.toml")?;
+            let bytes = read_confined_file_bounded(root, stripped, "Cargo.toml")?;
             let Ok(text) = std::str::from_utf8(&bytes) else {
                 malformed_manifests.push((
                     stripped.to_string(),
@@ -968,8 +967,8 @@ fn malformed_manifest_rejection(mut malformed: Vec<(String, String)>) -> StaticR
 fn collect_clippy_lines_from_files(root: &Path, rels: &[String]) -> Result<Vec<String>, String> {
     let mut lines = Vec::new();
     for rel in rels {
-        let full = root.join(rel.strip_prefix("./").unwrap_or(rel));
-        let content = read_protocol_utf8_bounded(&full, "clippy.toml")?;
+        let stripped = rel.strip_prefix("./").unwrap_or(rel);
+        let content = read_confined_utf8_bounded(root, stripped, "clippy.toml")?;
         for raw_line in content.lines() {
             lines.push(format!("{rel}: {raw_line}"));
         }
@@ -1758,8 +1757,8 @@ fn collect_crate_lints_from_snapshot(
     let mut initial_rels: Vec<String> = Vec::with_capacity(snap.rs_files.len());
     let mut seeded_rels: BTreeSet<String> = BTreeSet::new();
     for rel in &snap.rs_files {
-        let full = root.join(rel.strip_prefix("./").unwrap_or(rel));
-        let content = read_protocol_utf8_bounded(&full, "Rust source")?;
+        let stripped = rel.strip_prefix("./").unwrap_or(rel);
+        let content = read_confined_utf8_bounded(root, stripped, "Rust source")?;
         seeded_rels.insert(rel.clone());
         file_cache.insert(rel.clone(), Arc::from(content));
         initial_rels.push(rel.clone());
@@ -5598,9 +5597,9 @@ fn open_confined_portable(root: &Path, parts: &[String], rel: &str) -> Result<Fi
     }
 }
 
-/// Read one confined regular file as bounded UTF-8 text. `label` prefixes the
-/// diagnostic (for example `touched file`).
-fn read_confined_utf8_bounded(root: &Path, rel: &str, label: &str) -> Result<String, String> {
+/// Read one confined regular file as bounded raw bytes. `label` prefixes the
+/// diagnostic (for example `Cargo.toml` or `touched file`).
+fn read_confined_file_bounded(root: &Path, rel: &str, label: &str) -> Result<Vec<u8>, String> {
     let file = open_confined_regular_file(root, rel)?;
     let meta = file
         .metadata()
@@ -5626,6 +5625,13 @@ fn read_confined_utf8_bounded(root: &Path, rel: &str, label: &str) -> Result<Str
             "{label} `{rel}` exceeds the {MAX_AUDIT_FILE_BYTES} byte audit bound"
         ));
     }
+    Ok(bytes)
+}
+
+/// Read one confined regular file as bounded UTF-8 text. `label` prefixes the
+/// diagnostic (for example `touched file`).
+fn read_confined_utf8_bounded(root: &Path, rel: &str, label: &str) -> Result<String, String> {
+    let bytes = read_confined_file_bounded(root, rel, label)?;
     String::from_utf8(bytes)
         .map_err(|err| format!("cannot read {label} `{rel}`: not valid UTF-8: {err}"))
 }
@@ -5708,21 +5714,108 @@ fn check_touched_rust_tests(
     audit_touched_entries(candidate_dir, &entries)
 }
 
-/// Recursively walk `dir` in sorted entry order. Each entry's type is taken
-/// from [`std::fs::DirEntry::file_type`] (an lstat-style call that does not
-/// follow symlinks): directories are recursed into only when that reports a
-/// real directory; symlinks are reported as [`WalkEntryKind::Symlink`] and
-/// never followed. Only `.git` directories and the repository-root Cargo build
-/// (`target`) directory are skipped; candidate-controlled `.gitignore` files
-/// are never consulted by security walks.
+/// Recursively walk `dir` in sorted entry order. On Unix each directory is
+/// opened fd-relatively with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` and
+/// entries are classified with `fstatat(..., AT_SYMLINK_NOFOLLOW)` when needed
+/// so concurrent intermediate symlink swaps cannot redirect the walk. Only
+/// `.git` directories and the repository-root Cargo build (`target`) directory
+/// are skipped; candidate-controlled `.gitignore` files are never consulted by
+/// security walks.
 fn walk_tree(
     root: &Path,
     dir: &Path,
     visit: &mut impl FnMut(&str, &str, WalkEntryKind),
 ) -> Result<(), String> {
-    walk_tree_filtered(root, dir, visit)
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags};
+        let root_fd = rustix::fs::open(
+            dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|err| format!("cannot open dir `{}`: {err}", dir.display()))?;
+        let prefix = if dir == root {
+            String::new()
+        } else {
+            rel_path_string(root, dir)?
+        };
+        walk_tree_unix(&root_fd, &prefix, dir == root, visit)
+    }
+    #[cfg(not(unix))]
+    {
+        walk_tree_filtered(root, dir, visit)
+    }
 }
 
+#[cfg(unix)]
+fn walk_tree_unix(
+    dir_fd: &rustix::fd::OwnedFd,
+    rel_prefix: &str,
+    is_root: bool,
+    visit: &mut impl FnMut(&str, &str, WalkEntryKind),
+) -> Result<(), String> {
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
+    use std::ffi::CString;
+
+    let mut dir =
+        Dir::read_from(dir_fd).map_err(|err| format!("cannot read dir `{rel_prefix}`: {err}"))?;
+    let mut entries: Vec<(CString, String, FileType)> = Vec::new();
+    for item in &mut dir {
+        let entry = item.map_err(|err| format!("dir entry `{rel_prefix}`: {err}"))?;
+        let raw_name = entry.file_name().to_bytes();
+        if raw_name == b"." || raw_name == b".." {
+            continue;
+        }
+        let raw_cstr = entry.file_name().to_owned();
+        let display_name = String::from_utf8_lossy(raw_name).into_owned();
+        let ft = match entry.file_type() {
+            FileType::Unknown => {
+                let st = rustix::fs::statat(dir_fd, &raw_cstr, AtFlags::SYMLINK_NOFOLLOW)
+                    .map_err(|err| format!("statat `{rel_prefix}/{display_name}`: {err}"))?;
+                FileType::from_raw_mode(st.st_mode)
+            }
+            known => known,
+        };
+        entries.push((raw_cstr, display_name, ft));
+    }
+    entries.sort_by(|a, b| a.1.cmp(&b.1));
+
+    for (raw_cstr, name, ft) in entries {
+        if name == ".git" || (is_root && name == "target") {
+            continue;
+        }
+        let rel_str = if rel_prefix.is_empty() {
+            format!("./{name}")
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        match ft {
+            FileType::Directory => {
+                let child_fd = rustix::fs::openat(
+                    dir_fd,
+                    &raw_cstr,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|err| {
+                    if err == rustix::io::Errno::LOOP {
+                        format!("directory `{rel_str}` became a symlink during traversal")
+                    } else {
+                        format!("cannot open dir `{rel_str}`: {err}")
+                    }
+                })?;
+                walk_tree_unix(&child_fd, &rel_str, false, visit)?;
+            }
+            FileType::RegularFile => visit(&rel_str, &name, WalkEntryKind::File),
+            FileType::Symlink => visit(&rel_str, &name, WalkEntryKind::Symlink),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
 fn walk_tree_filtered(
     root: &Path,
     dir: &Path,
@@ -9563,6 +9656,45 @@ mod diff_audit_tests {
         assert!(
             err.contains("claimed by more than"),
             "expected multi-owner cap error, got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit167_p2_2_confined_reads_reject_intermediate_directory_symlinks() {
+        let root = scratch("audit167-p2-2-confined-reads");
+        let cand = root.join("cand");
+        let outside = root.join("outside");
+        fs::create_dir_all(cand.join("src")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("Cargo.toml"), "[package]\nname = \"evil\"\n").unwrap();
+        fs::write(outside.join("lib.rs"), "pub fn evil() {}\n").unwrap();
+        fs::write(cand.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        std::os::unix::fs::symlink(&outside, cand.join("sub_link")).unwrap();
+
+        // `read_confined_file_bounded` / `read_confined_utf8_bounded` must
+        // refuse any intermediate directory symlink via fd-relative traversal.
+        assert!(
+            read_confined_file_bounded(&cand, "sub_link/Cargo.toml", "Cargo.toml").is_err(),
+            "intermediate symlink for Cargo.toml must fail closed"
+        );
+        assert!(
+            read_confined_utf8_bounded(&cand, "sub_link/lib.rs", "Rust source").is_err(),
+            "intermediate symlink for Rust source must fail closed"
+        );
+        assert_eq!(
+            read_confined_utf8_bounded(&cand, "src/lib.rs", "Rust source")
+                .expect("regular confined source reads"),
+            "pub fn ok() {}\n"
+        );
+
+        // `TreeSnapshot::scan` uses fd-relative `walk_tree` and flags watched
+        // symlinked directory without traversing into it.
+        let snap = TreeSnapshot::scan(&cand).expect("scan candidate");
+        assert!(
+            snap.symlink_hits.iter().any(|h| h == "./sub_link"),
+            "watched directory symlink must be reported: {:?}",
+            snap.symlink_hits
         );
     }
 }

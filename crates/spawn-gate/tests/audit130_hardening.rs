@@ -33,7 +33,8 @@ impl Fixture {
         fs::create_dir_all(&out).expect("create out");
         let fx = Self { root, repo, out };
         if init_git {
-            fx.git(&["init", "-q", "-b", "main"]);
+            fx.git(&["init", "-q"]);
+            fx.git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
             fx.git(&["config", "user.email", "gate-test@example.com"]);
             fx.git(&["config", "user.name", "Gate Test"]);
         }
